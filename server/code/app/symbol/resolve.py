@@ -14,7 +14,7 @@ from server.code.api.models_common import _safe_path
 from server.code.app.common import repo_relative
 from server.code.app.index import symbol_forms
 from server.code.domain.symbol_body import complete_source_span
-from server.code.store.index import CodeRepo
+from server.code.store.index import CodeRepo, bare_name
 from server.embedding.embedder import served_model_label
 from server.observability import degradations
 from server.settings import settings
@@ -103,65 +103,87 @@ async def _symbols_at_location(
     repo: CodeRepo, org: str, ns: str, path: str, line: int
 ) -> list[dict[str, Any]]:
     """The innermost function span containing `path:line` (a lambda, then its enclosing
-    function), one row per definition. scip-clang emits single-line spans, so containment
-    finds the tree-sitter row; the compiler row of the same definition carries the edges
-    and joins it. Other definitions of the name, such as overloads or a declaration in a
-    header, are not the code at that line."""
+    function), one row per definition. Other definitions of the name, such as overloads
+    or a declaration in a header, are not the code at that line.
+
+    `functions_for_paths` already joins the two tiers' rows of one definition when they
+    come from one commit (`_prefer_scip`). The rows left in both tiers came from different
+    commits: the compiler index runs less often than the parser, which re-reads every
+    changed file, so the parser rows describe the live file. The compiler row carries the
+    edges, so it still joins its parser twin (`_twins`). A compiler row that is no twin of
+    a parser row of another commit holding the line yields to it, even when the compiler
+    row is the current one: the line then answers with the parser's enclosing definition
+    rather than with two."""
     rows = await repo.functions_for_paths(org, ns, [path], limit=2000, with_revision=True)
+    twins = _twins(rows)
     inside = _containing(rows, line)
-    parsed = [row for row in inside if str(row["tier"]) != "scip"]
+    parsed = [row for row in inside if not _is_compiler(row)]
     picked: list[dict[str, Any]] = []
+    used: set[int] = set()
     for row in inside:
-        if any(_same_definition(row, kept) for kept in picked):
+        twin = twins.get(id(row))
+        if id(row) in used:
             continue
-        if str(row["tier"]) == "scip" and _older_revision(row, parsed):
+        if _is_compiler(row) and any(
+            _commit(other) not in ("", _commit(row)) and other is not twin for other in parsed
+        ):
             continue
-        compiler = next((other for other in rows if _same_definition(other, row)), None)
-        picked.append(_with_compiler_row(row, compiler) if compiler else row)
+        used.update((id(row), id(twin)))
+        picked.append(_joined(row, twin) if twin else row)
         if len(picked) == 2:
             break
     return picked
 
 
-def _same_definition(a: dict[str, Any], b: dict[str, Any]) -> bool:
-    """Two tiers' rows of one definition: one compiler and one parser row in the same
-    file, with the same bare name (scip qualifies file-local names differently), one
-    starting inside the other. The rows may come from different indexed commits."""
-    if (str(a["tier"]) == "scip") == (str(b["tier"]) == "scip"):
-        return False
-    if str(a["path"]) != str(b["path"]) or _bare_name(a) != _bare_name(b):
-        return False
-    a_start, a_end = int(a.get("start_line") or 0), int(a.get("end_line") or 0)
-    b_start, b_end = int(b.get("start_line") or 0), int(b.get("end_line") or 0)
-    return a_start <= b_start <= a_end or b_start <= a_start <= b_end
+def _twins(rows: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """Each unjoined row's row of the other tier and another commit for the same
+    definition, by `id`. A name whose unjoined parser and compiler rows in the file are as
+    many pairs them in line order: lines added or removed since the compiler ran shift
+    both tiers' rows of a name alike, and a name with a definition added or removed since
+    pairs none."""
+    by_name: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]]]] = {}
+    for row in rows:
+        if len(row.get("tier_ids") or ()) > 1:
+            continue  # already joined to its twin of the same commit
+        parsers, compilers = by_name.setdefault(bare_name(row), ([], []))
+        (compilers if _is_compiler(row) else parsers).append(row)
+    twins: dict[int, dict[str, Any]] = {}
+    for parsers, compilers in by_name.values():
+        if len(parsers) != len(compilers):
+            continue
+        for parser, compiler in zip(
+            sorted(parsers, key=_start), sorted(compilers, key=_start), strict=True
+        ):
+            # Rows of one commit that `_prefer_scip` left apart are two definitions.
+            if _commit(parser) != _commit(compiler):
+                twins[id(parser)], twins[id(compiler)] = compiler, parser
+    return twins
 
 
-def _older_revision(compiler: dict[str, Any], parsed: list[dict[str, Any]]) -> bool:
-    """A compiler row that is not the definition of a parser row holding the line, when
-    the two come from different commits. The parser reads every changed file, so its rows
-    describe the live file; the compiler row's line belongs to the revision it indexed."""
-    commit = _indexed_commit(compiler.get("extent_commit"))
-    return bool(commit) and any(
-        _indexed_commit(row.get("extent_commit")) not in ("", commit)
-        and not _same_definition(compiler, row)
-        for row in parsed
-    )
+def _start(row: dict[str, Any]) -> int:
+    return int(row.get("start_line") or 0)
 
 
-def _with_compiler_row(row: dict[str, Any], other: dict[str, Any]) -> dict[str, Any]:
-    """The compiler row with the parser row's extent, as `_prefer_scip` collapses rows of
-    one commit: the parser id stays in `tier_ids` for the edges only the parser saw."""
-    compiler, parser = (row, other) if str(row["tier"]) == "scip" else (other, row)
-    merged = {**compiler, "tier_ids": [str(compiler["symbol_id"]), str(parser["symbol_id"])]}
-    if int(parser.get("end_line") or 0) > int(parser.get("start_line") or 0):
-        merged["start_line"], merged["end_line"] = parser["start_line"], parser["end_line"]
-        if "extent_commit" in parser:
-            merged["extent_commit"] = parser["extent_commit"]
-    return merged
+def _commit(row: dict[str, Any]) -> str:
+    return _indexed_commit(row.get("extent_commit"))
 
 
-def _bare_name(row: dict[str, Any]) -> str:
-    return str(row.get("name") or str(row.get("qualified_name") or "").rsplit("::", 1)[-1])
+def _is_compiler(row: dict[str, Any]) -> bool:
+    return str(row["tier"]) == "scip"
+
+
+def _joined(row: dict[str, Any], twin: dict[str, Any]) -> dict[str, Any]:
+    """The compiler row with the parser row's extent and its commit, as `_prefer_scip`
+    joins rows of one commit: the parser id stays in `tier_ids` for the edges only the
+    parser saw."""
+    compiler, parser = (row, twin) if _is_compiler(row) else (twin, row)
+    return {
+        **compiler,
+        "tier_ids": [str(compiler["symbol_id"]), str(parser["symbol_id"])],
+        "start_line": parser["start_line"],
+        "end_line": parser["end_line"],
+        **({"extent_commit": parser["extent_commit"]} if "extent_commit" in parser else {}),
+    }
 
 
 async def _functions_near(

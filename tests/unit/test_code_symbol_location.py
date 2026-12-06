@@ -91,7 +91,12 @@ class _FakeRepo:
 
     async def functions_for_paths(self, org, ns, paths, *, limit=400, **_kw):
         # both tiers, uncollapsed: the compiler rows were indexed at another commit
-        return [r for r in [*FUNCS, SCIP_BAR, *OVERLOAD] if r["path"] in paths]
+        rows = [*FUNCS, SCIP_BAR, *OVERLOAD]
+        return [
+            {**r, "extent_commit": "old" if r["tier"] == "scip" else "new"}
+            for r in rows
+            if r["path"] in paths
+        ]
 
     async def symbols_by_name(self, org, ns, name, limit=10):
         self.by_name.append(name)
@@ -147,7 +152,8 @@ def test_path_line_resolves_innermost_function_with_body(monkeypatch):
     _settings(monkeypatch)
     out, fake = _run("./src/Foo.cpp:22")
     got = [(u.symbol, u.tier, u.start_line, u.end_line, u.body) for u in out.definitions]
-    # innermost (lambda) first, then bar: its compiler row with the parser's extent
+    # innermost (lambda) first, then bar: its compiler row of another commit, the first
+    # of the file's two, with the parser's extent
     assert got == [
         ("DB::Foo::bar::$lambda", "treesitter", 20, 25, "<body b>"),
         ("DB::Foo::bar", "scip", 10, 40, "<body a2>"),
@@ -166,8 +172,8 @@ def test_path_line_inside_one_function_is_that_function_alone(monkeypatch):
     ]
     assert out.ambiguous is False
     out, _ = _run("src/Foo.cpp:85")
-    assert [(u.symbol, u.tier, u.start_line, u.end_line) for u in out.definitions] == [
-        ("DB::Foo::bar", "scip", 80, 90)
+    assert [(u.symbol, u.unit_id, u.start_line, u.end_line) for u in out.definitions] == [
+        ("DB::Foo::bar", "e2", 80, 90)
     ]
     assert out.ambiguous is False
 
@@ -208,7 +214,9 @@ def _at(rows: list[dict[str, Any]], path: str, line: int) -> list[tuple[str, str
             return [r for r in rows if r["path"] in paths]
 
     found = asyncio.run(_symbols_at_location(_Rows(), "o", "n", path, line))
-    return [(r["name"], r["tier"], r["start_line"], r["end_line"]) for r in found]
+    return [
+        (r["name"], r["tier"], r["start_line"], r["end_line"], r.get("tier_ids")) for r in found
+    ]
 
 
 def _fn(sid: str, name: str, tier: str, start: int, end: int, commit: str) -> dict[str, Any]:
@@ -228,16 +236,52 @@ def _fn(sid: str, name: str, tier: str, start: int, end: int, commit: str) -> di
 
 def test_a_compiler_row_of_another_revision_does_not_claim_the_line():
     """The compiler indexed an older revision, where `drain` started at line 12; the
-    parser's read of the live file has `enqueue` there, and its own compiler row moved."""
+    parser's read of the live file has `enqueue` there. Each compiler row still joins the
+    parser row of its own name."""
     rows = [
         _fn("p1", "enqueue", "treesitter", 12, 20, "new"),
         _fn("c1", "drain", "scip", 12, 12, "old"),
         _fn("c2", "enqueue", "scip", 4, 4, "old"),
         _fn("p2", "drain", "treesitter", 22, 30, "new"),
     ]
-    assert _at(rows, "app/jobs.cc", 12) == [("enqueue", "treesitter", 12, 20)]
-    # the older compiler row of `drain` lies outside its live span and does not join it
-    assert _at(rows, "app/jobs.cc", 25) == [("drain", "treesitter", 22, 30)]
-    # one commit: both tiers describe the same revision, so neither row is dropped
+    assert _at(rows, "app/jobs.cc", 12) == [("enqueue", "scip", 12, 20, ["c2", "p1"])]
+    assert _at(rows, "app/jobs.cc", 25) == [("drain", "scip", 22, 30, ["c1", "p2"])]
+    # one commit: both tiers describe the same revision, so neither row is dropped, and
+    # rows `_prefer_scip` left apart are not joined
     same = [{**row, "extent_commit": "new"} for row in rows]
     assert [name for name, *_ in _at(same, "app/jobs.cc", 12)] == ["drain", "enqueue"]
+
+
+def test_the_compiler_row_of_another_commit_joins_its_only_parser_twin():
+    from server.code.app.symbol.resolve import _symbols_at_location
+
+    rows = [
+        _fn("p1", "flush", "treesitter", 40, 70, "new"),
+        _fn("c1", "flush", "scip", 44, 44, "old"),
+    ]
+    assert _at(rows, "app/jobs.cc", 60) == [("flush", "scip", 40, 70, ["c1", "p1"])]
+
+    class _Rows:
+        async def functions_for_paths(self, org, ns, paths, **_kw):
+            return rows
+
+    (joined,) = asyncio.run(_symbols_at_location(_Rows(), "o", "n", "app/jobs.cc", 60))
+    # the extent is the parser's, so the body is read at the parser's commit
+    assert (joined["symbol_id"], joined["extent_commit"]) == ("c1", "new")
+
+
+def test_overloads_that_moved_since_the_compiler_ran_join_their_own_compiler_rows():
+    """The compiler saw `flush()` at 10 and `flush(int)` at 45; ten lines were added above
+    both since, so the parser has them at 20-50 and 55-65. Line 45 is in `flush()` now,
+    and each overload keeps its own compiler row."""
+    rows = [
+        _fn("c1", "flush", "scip", 10, 10, "old"),
+        _fn("c2", "flush", "scip", 45, 45, "old"),
+        _fn("p1", "flush", "treesitter", 20, 50, "new"),
+        _fn("p2", "flush", "treesitter", 55, 65, "new"),
+    ]
+    assert _at(rows, "app/jobs.cc", 45) == [("flush", "scip", 20, 50, ["c1", "p1"])]
+    assert _at(rows, "app/jobs.cc", 60) == [("flush", "scip", 55, 65, ["c2", "p2"])]
+    # an overload added since the compiler ran: the name pairs no rows
+    added = [*rows, _fn("p3", "flush", "treesitter", 70, 80, "new")]
+    assert _at(added, "app/jobs.cc", 45) == [("flush", "treesitter", 20, 50, None)]

@@ -58,6 +58,7 @@ from server.code.store.index.status import (
 )
 from server.code.store.index.symbol_rank import (
     SYMBOL_NOISE_PATH_RE,
+    bare_name,
     collapse_outline_rows,
     demote_generated_paths,
     demote_member_rows,
@@ -76,6 +77,7 @@ __all__ = [
     "CodeRepo",
     "SYMBOL_NOISE_PATH_RE",
     "VERSION_INVARIANT_COLS",
+    "bare_name",
     "build_row",
     "closest_scores",
     "collapse_outline_rows",
