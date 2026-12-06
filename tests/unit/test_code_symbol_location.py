@@ -160,6 +160,8 @@ def test_path_line_resolves_innermost_function_with_body(monkeypatch):
     ]
     assert fake.by_name == [] and fake.fuzzy == []
     assert out.candidates == []
+    # the enclosing function is the lambda's context, not a second answer to choose from
+    assert out.ambiguous is False
 
 
 def test_path_line_inside_one_function_is_that_function_alone(monkeypatch):
@@ -252,9 +254,9 @@ def test_the_compiler_row_of_another_commit_joins_its_only_parser_twin():
 
 def test_a_template_member_and_a_file_local_name_join_across_the_tiers_spellings():
     rows = [
-        {**_fn("p1", "Queue<T>::push", "treesitter", 10, 30, "new")},
-        {**_fn("c1", "Queue::push", "scip", 12, 12, "old")},
-        {**_fn("p2", "Reader::open", "treesitter", 40, 50, "new")},
+        _fn("p1", "Queue<T>::push", "treesitter", 10, 30, "new"),
+        _fn("c1", "Queue::push", "scip", 12, 12, "old"),
+        _fn("p2", "Reader::open", "treesitter", 40, 50, "new"),
         {
             **_fn("c2", "Reader::open", "scip", 40, 40, "old"),
             "qualified_name": "app::$anonymous_namespace_app/jobs.cc::Reader::open",
@@ -334,3 +336,62 @@ def test_a_compiler_row_the_parser_does_not_hold_owns_a_line_only_without_parser
     assert [r["symbol_id"] for r in _at(rows, 12)] == ["p1"]
     assert _at(rows, 30) == []
     assert _shape(_at(rows[1:], 30)) == [("app::generated_too", "scip", 30, 30, None)]
+
+
+def test_rows_the_store_joined_by_a_shared_id_own_their_lines():
+    """Both tiers can hash a definition to one id (a function without parameters); at
+    one commit `_prefer_scip` keeps the compiler row with the parser's extent and no
+    `tier_ids`. It owns its lines, and the file still counts as parsed, so a stale
+    compiler row of another function claims none."""
+    from server.code.store.index.symbol_rank import _prefer_scip
+
+    rows = _prefer_scip(
+        [
+            _fn("x", "reset", "treesitter", 10, 30, "c"),
+            _fn("x", "reset", "scip", 10, 10, "c"),
+            _fn("g", "gone", "scip", 40, 40, "b"),
+        ]
+    )
+    assert _shape(_at(rows, 20)) == [("app::reset", "scip", 10, 30, None)]
+    assert _at(rows, 40) == []
+    with_parser_row = [*rows, _fn("o", "other", "treesitter", 50, 60, "c")]
+    assert _shape(_at(with_parser_row, 20)) == [("app::reset", "scip", 10, 30, None)]
+
+
+def test_a_shared_id_across_commits_is_listed_once():
+    rows = [_fn("x", "reset", "treesitter", 10, 30, "c"), _fn("x", "reset", "scip", 10, 10, "b")]
+    assert _shape(_at(rows, 20)) == [("app::reset", "scip", 10, 30, ["x"])]
+
+
+def test_a_compiler_row_with_its_own_span_lends_to_the_parser_row_it_overlaps():
+    """Some converters write a definition's span: one of another commit that overlaps the
+    parser row of its name is that definition; one that overlaps none is its own."""
+    rows = [
+        _fn("p1", "load", "treesitter", 10, 30, "new"),
+        _fn("c1", "load", "scip", 8, 28, "old"),
+        _fn("c2", "load", "scip", 50, 60, "old"),
+    ]
+    assert _shape(_at(rows, 20)) == [("app::load", "scip", 10, 30, ["c1", "p1"])]
+    assert _shape(_at(rows, 55)) == [("app::load", "scip", 50, 60, None)]
+
+
+def test_an_enclosing_definition_is_context_and_overloads_stay_alternatives():
+    from server.code.app.symbol.symbol import _alternatives
+    from server.code.domain.units import CodeUnit
+
+    def unit(symbol, start, end, signature="", path="jobs/publish.py"):
+        return CodeUnit(
+            unit_id=f"{symbol}{signature}",
+            path=path,
+            start_line=start,
+            end_line=end,
+            symbol=symbol,
+            signature=signature,
+        )
+
+    outer, inner = unit("jobs.publish::publish", 78, 86), unit("jobs.publish::publish::run", 79, 84)
+    assert _alternatives([inner, outer]) == {("jobs.publish::publish::run", "")}
+    elsewhere = unit("jobs.publish::publish", 78, 86, path="jobs/other.py")
+    assert len(_alternatives([inner, elsewhere])) == 2
+    overloads = [unit("app::get", 10, 20, "(int)"), unit("app::get", 10, 20, "(str)")]
+    assert len(_alternatives(overloads)) == 2
