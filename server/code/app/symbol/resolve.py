@@ -112,22 +112,23 @@ async def _symbols_at_location(
     less often than the parser, which re-reads every changed file, so the span of a
     compiler row left over may describe an older file. Parser rows and joined rows
     therefore own the lines, and a compiler row left over lends its ids to the parser rows
-    of its definition (`_lenders`), since it carries the call edges. It owns lines only in
+    of its definition (`_lent`), since it carries the call edges. It owns lines only in
     a file without parser rows, so a file the parser reads loses only the lines of a
     definition the parser does not hold."""
     rows = await repo.functions_for_paths(org, ns, [path], limit=2000, with_revision=True)
     parsed = [row for row in rows if not _is_compiler(row) or _joined(row)]
-    lenders = _lenders(rows)
+    lent = _lent(rows)
     inside = _containing(parsed or rows, line)
-    return [_with_lenders(row, *lenders.get(id(row), ([], False))) for row in inside[:2]]
+    return [lent.get(id(row)) or dict(row) for row in inside[:2]]
 
 
-def _lenders(rows: list[dict[str, Any]]) -> dict[int, tuple[list[dict[str, Any]], bool]]:
-    """For each parser row, by `id`, the compiler rows `_prefer_scip` left unjoined that
-    name its definition (`_definition_key`), and whether they are its own: one row in each
-    tier. A name with several definitions in a tier lends every overload's compiler rows
-    to each of its parser rows, since line numbers cannot tell which compiler row is which
-    once the file changed, its span included where the converter wrote one."""
+def _lent(rows: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """Each parser row, by `id`, that compiler rows `_prefer_scip` left unjoined name the
+    definition of (`_definition_key`), with their ids (`_with_lenders`). A name with one
+    row in each tier is one definition. A name with several definitions in a tier lends
+    every overload's compiler rows to each of its parser rows, since line numbers cannot
+    tell which compiler row is which once the file changed, even where the converter wrote
+    a span: that span may describe an older file."""
     parsers: dict[str, list[dict[str, Any]]] = {}
     compilers: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
@@ -135,15 +136,18 @@ def _lenders(rows: list[dict[str, Any]]) -> dict[int, tuple[list[dict[str, Any]]
             continue
         group = compilers if _is_compiler(row) else parsers
         group.setdefault(_definition_key(row), []).append(row)
-    lenders: dict[int, tuple[list[dict[str, Any]], bool]] = {}
+    out: dict[int, dict[str, Any]] = {}
     for key, named in parsers.items():
-        lent = compilers.get(key, [])
-        lenders.update((id(row), (lent, len(named) == len(lent) == 1)) for row in named if lent)
-    return lenders
+        lenders = compilers.get(key, [])
+        if not lenders:
+            continue
+        own = len(named) == len(lenders) == 1
+        out.update((id(row), _with_lenders(row, lenders, own)) for row in named)
+    return out
 
 
-# One template argument list with no list inside it.
-_TEMPLATE_ARGUMENTS = re.compile(r"<[^<>]*>")
+# One template argument list with no list inside it; `<=>` names an operator.
+_TEMPLATE_ARGUMENTS = re.compile(r"<(?!=>)[^<>]*>")
 
 
 def _definition_key(row: dict[str, Any]) -> str:
@@ -162,8 +166,6 @@ def _with_lenders(row: dict[str, Any], lent: list[dict[str, Any]], own: bool) ->
     """A parser row with the ids of the compiler rows lent to it in `tier_ids`. Its own
     compiler row is the same definition: the compiler identity is kept with the parser's
     extent and commit, as `_prefer_scip` joins rows of one commit."""
-    if not lent:
-        return dict(row)
     if own:
         (compiler,) = lent
         return {

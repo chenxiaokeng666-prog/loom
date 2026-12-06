@@ -280,6 +280,13 @@ def test_a_template_member_and_a_file_local_name_join_across_the_tiers_spellings
     assert [r["tier_ids"] for r in _at(rows, 45)] == [["c2", "p2"]]
 
 
+def test_the_spaceship_operator_is_a_name_not_a_template_argument_list():
+    from server.code.app.symbol.resolve import _definition_key
+
+    assert _definition_key({"qualified_name": "app::Map<K, V<int>>::find"}) == "app::Map::find"
+    assert _definition_key({"qualified_name": "app::Key::operator<=>"}) == "app::Key::operator<=>"
+
+
 def test_overloads_keep_the_parser_identity_and_carry_every_compiler_id():
     """The compiler saw `flush()` at 10 and `flush(int)` at 45; since then lines were
     added above both, or one overload was replaced by another. Line numbers cannot tell
