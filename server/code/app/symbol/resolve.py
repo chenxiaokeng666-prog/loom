@@ -14,7 +14,7 @@ from server.code.api.models_common import _safe_path
 from server.code.app.common import repo_relative
 from server.code.app.index import symbol_forms
 from server.code.domain.symbol_body import complete_source_span
-from server.code.store.index import CodeRepo, bare_name
+from server.code.store.index import CodeRepo
 from server.embedding.embedder import served_model_label
 from server.observability import degradations
 from server.settings import settings
@@ -103,65 +103,82 @@ async def _symbols_at_location(
     repo: CodeRepo, org: str, ns: str, path: str, line: int
 ) -> list[dict[str, Any]]:
     """The innermost function span containing `path:line` (a lambda, then its enclosing
-    function), one row per definition. Other definitions of the name, such as overloads
-    or a declaration in a header, are not the code at that line.
+    function), one row per definition. Other definitions of the name in other files, such
+    as a declaration in a header, are not the code at that line.
 
     `functions_for_paths` already joins the two tiers' rows of one definition when they
-    come from one commit (`_prefer_scip`). The rows left in both tiers came from different
-    commits: the compiler index runs less often than the parser, which re-reads every
-    changed file, so the parser rows describe the live file. The compiler row carries the
-    edges, so it still joins its parser twin (`_twins`). A compiler row that is no twin of
-    a parser row of another commit holding the line yields to it, even when the compiler
-    row is the current one: the line then answers with the parser's enclosing definition
-    rather than with two."""
+    come from one commit (`_prefer_scip`). The compiler index runs less often than the
+    parser, which re-reads every changed file, so the rows left in both tiers mostly come
+    from different commits, and only the parser rows describe the live file. Parser rows
+    therefore own the lines, and a compiler row lends its ids to the parser rows of its
+    definition (`_lenders`), since it carries the call edges. A compiler row that lends
+    to none owns its line only when no parser row of the file comes from another
+    commit."""
     rows = await repo.functions_for_paths(org, ns, [path], limit=2000, with_revision=True)
-    twins = _twins(rows)
-    inside = _containing(rows, line)
-    parsed = [row for row in inside if not _is_compiler(row)]
-    picked: list[dict[str, Any]] = []
-    used: set[int] = set()
-    for row in inside:
-        twin = twins.get(id(row))
-        if id(row) in used:
-            continue
-        if _is_compiler(row) and any(
-            _commit(other) not in ("", _commit(row)) and other is not twin for other in parsed
-        ):
-            continue
-        used.update((id(row), id(twin)))
-        picked.append(_joined(row, twin) if twin else row)
-        if len(picked) == 2:
-            break
-    return picked
+    lenders = _lenders(rows)
+    lending = {id(compiler) for compilers, _ in lenders.values() for compiler in compilers}
+    parser_commits = {_commit(row) for row in rows if not _is_compiler(row)}
+
+    def owns_its_lines(row: dict[str, Any]) -> bool:
+        if not _is_compiler(row) or len(row.get("tier_ids") or ()) > 1:
+            return True
+        return id(row) not in lending and parser_commits <= {"", _commit(row)}
+
+    inside = _containing([row for row in rows if owns_its_lines(row)], line)
+    return [_with_lenders(row, *lenders.get(id(row), ([], False))) for row in inside[:2]]
 
 
-def _twins(rows: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
-    """Each unjoined row's row of the other tier and another commit for the same
-    definition, by `id`. A name whose unjoined parser and compiler rows in the file are as
-    many pairs them in line order: lines added or removed since the compiler ran shift
-    both tiers' rows of a name alike, and a name with a definition added or removed since
-    pairs none."""
-    by_name: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]]]] = {}
+def _lenders(rows: list[dict[str, Any]]) -> dict[int, tuple[list[dict[str, Any]], bool]]:
+    """For each parser row, by `id`, the compiler rows of another commit that name its
+    definition (`_definition_key`), and whether they are its own: one row in each tier.
+    A name with several definitions in a tier lends every overload's compiler rows to
+    each of its parser rows, since line numbers cannot tell which compiler row is which
+    once the file changed. A compiler row of one commit with a parser row of its name was
+    left apart by `_prefer_scip`, so it names another definition."""
+    parsers: dict[str, list[dict[str, Any]]] = {}
+    compilers: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         if len(row.get("tier_ids") or ()) > 1:
             continue  # already joined to its twin of the same commit
-        parsers, compilers = by_name.setdefault(bare_name(row), ([], []))
-        (compilers if _is_compiler(row) else parsers).append(row)
-    twins: dict[int, dict[str, Any]] = {}
-    for parsers, compilers in by_name.values():
-        if len(parsers) != len(compilers):
-            continue
-        for parser, compiler in zip(
-            sorted(parsers, key=_start), sorted(compilers, key=_start), strict=True
-        ):
-            # Rows of one commit that `_prefer_scip` left apart are two definitions.
-            if _commit(parser) != _commit(compiler):
-                twins[id(parser)], twins[id(compiler)] = compiler, parser
-    return twins
+        group = compilers if _is_compiler(row) else parsers
+        group.setdefault(_definition_key(row), []).append(row)
+    lenders: dict[int, tuple[list[dict[str, Any]], bool]] = {}
+    for key, named in parsers.items():
+        commits = {_commit(row) for row in named}
+        others = compilers.get(key, [])
+        lent = [row for row in others if _commit(row) not in commits]
+        own = len(named) == len(others) == len(lent) == 1
+        lenders.update((id(row), (lent, own)) for row in named if lent)
+    return lenders
 
 
-def _start(row: dict[str, Any]) -> int:
-    return int(row.get("start_line") or 0)
+def _definition_key(row: dict[str, Any]) -> str:
+    """The qualified name both tiers spell alike: anonymous namespaces and template
+    argument lists dropped (the compiler tier scopes a file-local name under
+    `$anonymous_namespace_<path>` and names a member of a template without its
+    arguments)."""
+    name = symbol_forms.natural_name(str(row.get("qualified_name") or ""))
+    while _TEMPLATE_ARGUMENTS.search(name):
+        name = _TEMPLATE_ARGUMENTS.sub("", name)
+    return name
+
+
+def _with_lenders(row: dict[str, Any], lent: list[dict[str, Any]], own: bool) -> dict[str, Any]:
+    """A parser row with the ids of the compiler rows lent to it in `tier_ids`. Its own
+    compiler row is the same definition: the compiler identity is kept with the parser's
+    extent and commit, as `_prefer_scip` joins rows of one commit."""
+    if not lent:
+        return dict(row)
+    if own:
+        (compiler,) = lent
+        return {
+            **compiler,
+            "tier_ids": [str(compiler["symbol_id"]), str(row["symbol_id"])],
+            "start_line": row["start_line"],
+            "end_line": row["end_line"],
+            "extent_commit": row["extent_commit"],
+        }
+    return {**row, "tier_ids": [str(row["symbol_id"]), *(str(c["symbol_id"]) for c in lent)]}
 
 
 def _commit(row: dict[str, Any]) -> str:
@@ -170,20 +187,6 @@ def _commit(row: dict[str, Any]) -> str:
 
 def _is_compiler(row: dict[str, Any]) -> bool:
     return str(row["tier"]) == "scip"
-
-
-def _joined(row: dict[str, Any], twin: dict[str, Any]) -> dict[str, Any]:
-    """The compiler row with the parser row's extent and its commit, as `_prefer_scip`
-    joins rows of one commit: the parser id stays in `tier_ids` for the edges only the
-    parser saw."""
-    compiler, parser = (row, twin) if _is_compiler(row) else (twin, row)
-    return {
-        **compiler,
-        "tier_ids": [str(compiler["symbol_id"]), str(parser["symbol_id"])],
-        "start_line": parser["start_line"],
-        "end_line": parser["end_line"],
-        **({"extent_commit": parser["extent_commit"]} if "extent_commit" in parser else {}),
-    }
 
 
 async def _functions_near(
@@ -353,4 +356,5 @@ def _seed_ids_of(seeds: list[dict[str, Any]]) -> list[str]:
 
 
 _FILE_SYMBOL = re.compile(r"^(?P<path>[\w./+-]+\.[A-Za-z0-9]+):(?P<name>[A-Za-z_~].*)$")
+_TEMPLATE_ARGUMENTS = re.compile(r"<[^<>]*>")
 _FILE_LINE = re.compile(r"^(?P<path>[\w./+-]+\.[A-Za-z0-9]+):(?P<line>\d+)$")

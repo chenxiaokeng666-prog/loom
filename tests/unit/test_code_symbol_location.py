@@ -152,11 +152,11 @@ def test_path_line_resolves_innermost_function_with_body(monkeypatch):
     _settings(monkeypatch)
     out, fake = _run("./src/Foo.cpp:22")
     got = [(u.symbol, u.tier, u.start_line, u.end_line, u.body) for u in out.definitions]
-    # innermost (lambda) first, then bar: its compiler row of another commit, the first
-    # of the file's two, with the parser's extent
+    # innermost (lambda) first, then bar's parser row: bar has two overloads in each
+    # tier, so it keeps its own identity and carries both compiler ids
     assert got == [
         ("DB::Foo::bar::$lambda", "treesitter", 20, 25, "<body b>"),
-        ("DB::Foo::bar", "scip", 10, 40, "<body a2>"),
+        ("DB::Foo::bar", "treesitter", 10, 40, "<body a>"),
     ]
     assert fake.by_name == [] and fake.fuzzy == []
     assert out.candidates == []
@@ -173,7 +173,7 @@ def test_path_line_inside_one_function_is_that_function_alone(monkeypatch):
     assert out.ambiguous is False
     out, _ = _run("src/Foo.cpp:85")
     assert [(u.symbol, u.unit_id, u.start_line, u.end_line) for u in out.definitions] == [
-        ("DB::Foo::bar", "e2", 80, 90)
+        ("DB::Foo::bar", "e", 80, 90)
     ]
     assert out.ambiguous is False
 
@@ -206,16 +206,20 @@ def test_parse_location_rejects_symbol_shapes():
     assert _parse_location("src/Foo.cpp") is None
 
 
-def _at(rows: list[dict[str, Any]], path: str, line: int) -> list[tuple[str, str, int, int]]:
+def _at(rows: list[dict[str, Any]], line: int) -> list[dict[str, Any]]:
     from server.code.app.symbol.resolve import _symbols_at_location
 
     class _Rows:
         async def functions_for_paths(self, org, ns, paths, **_kw):
             return [r for r in rows if r["path"] in paths]
 
-    found = asyncio.run(_symbols_at_location(_Rows(), "o", "n", path, line))
+    return asyncio.run(_symbols_at_location(_Rows(), "o", "n", "app/jobs.cc", line))
+
+
+def _shape(found: list[dict[str, Any]]) -> list[tuple[str, str, int, int, Any]]:
     return [
-        (r["name"], r["tier"], r["start_line"], r["end_line"], r.get("tier_ids")) for r in found
+        (r["qualified_name"], r["tier"], r["start_line"], r["end_line"], r.get("tier_ids"))
+        for r in found
     ]
 
 
@@ -223,7 +227,7 @@ def _fn(sid: str, name: str, tier: str, start: int, end: int, commit: str) -> di
     return {
         "symbol_id": sid,
         "qualified_name": f"app::{name}",
-        "name": name,
+        "name": name.rsplit("::", 1)[-1],
         "signature": "",
         "path": "app/jobs.cc",
         "start_line": start,
@@ -234,54 +238,85 @@ def _fn(sid: str, name: str, tier: str, start: int, end: int, commit: str) -> di
     }
 
 
-def test_a_compiler_row_of_another_revision_does_not_claim_the_line():
-    """The compiler indexed an older revision, where `drain` started at line 12; the
-    parser's read of the live file has `enqueue` there. Each compiler row still joins the
-    parser row of its own name."""
-    rows = [
-        _fn("p1", "enqueue", "treesitter", 12, 20, "new"),
-        _fn("c1", "drain", "scip", 12, 12, "old"),
-        _fn("c2", "enqueue", "scip", 4, 4, "old"),
-        _fn("p2", "drain", "treesitter", 22, 30, "new"),
-    ]
-    assert _at(rows, "app/jobs.cc", 12) == [("enqueue", "scip", 12, 20, ["c2", "p1"])]
-    assert _at(rows, "app/jobs.cc", 25) == [("drain", "scip", 22, 30, ["c1", "p2"])]
-    # one commit: both tiers describe the same revision, so neither row is dropped, and
-    # rows `_prefer_scip` left apart are not joined
-    same = [{**row, "extent_commit": "new"} for row in rows]
-    assert [name for name, *_ in _at(same, "app/jobs.cc", 12)] == ["drain", "enqueue"]
-
-
 def test_the_compiler_row_of_another_commit_joins_its_only_parser_twin():
-    from server.code.app.symbol.resolve import _symbols_at_location
-
+    """It keeps the compiler identity, whose call edges it carries, with the parser's
+    extent and commit, so the body is read at the parser's commit."""
     rows = [
         _fn("p1", "flush", "treesitter", 40, 70, "new"),
         _fn("c1", "flush", "scip", 44, 44, "old"),
     ]
-    assert _at(rows, "app/jobs.cc", 60) == [("flush", "scip", 40, 70, ["c1", "p1"])]
-
-    class _Rows:
-        async def functions_for_paths(self, org, ns, paths, **_kw):
-            return rows
-
-    (joined,) = asyncio.run(_symbols_at_location(_Rows(), "o", "n", "app/jobs.cc", 60))
-    # the extent is the parser's, so the body is read at the parser's commit
+    (joined,) = _at(rows, 60)
+    assert _shape([joined]) == [("app::flush", "scip", 40, 70, ["c1", "p1"])]
     assert (joined["symbol_id"], joined["extent_commit"]) == ("c1", "new")
 
 
-def test_overloads_that_moved_since_the_compiler_ran_join_their_own_compiler_rows():
-    """The compiler saw `flush()` at 10 and `flush(int)` at 45; ten lines were added above
-    both since, so the parser has them at 20-50 and 55-65. Line 45 is in `flush()` now,
-    and each overload keeps its own compiler row."""
+def test_a_template_member_and_a_file_local_name_join_across_the_tiers_spellings():
     rows = [
+        {**_fn("p1", "Queue<T>::push", "treesitter", 10, 30, "new")},
+        {**_fn("c1", "Queue::push", "scip", 12, 12, "old")},
+        {**_fn("p2", "Reader::open", "treesitter", 40, 50, "new")},
+        {
+            **_fn("c2", "Reader::open", "scip", 40, 40, "old"),
+            "qualified_name": "app::$anonymous_namespace_app/jobs.cc::Reader::open",
+        },
+    ]
+    assert [r["tier_ids"] for r in _at(rows, 20)] == [["c1", "p1"]]
+    assert [r["tier_ids"] for r in _at(rows, 45)] == [["c2", "p2"]]
+
+
+def test_overloads_keep_the_parser_identity_and_carry_every_compiler_id():
+    """The compiler saw `flush()` at 10 and `flush(int)` at 45; since then lines were
+    added above both, or one overload was replaced by another. Line numbers cannot tell
+    which compiler row is which, so the line answers with the parser row and the
+    overloads' compiler ids, which a lookup by name reaches too."""
+    compilers = [
         _fn("c1", "flush", "scip", 10, 10, "old"),
         _fn("c2", "flush", "scip", 45, 45, "old"),
+    ]
+    rows = [
+        *compilers,
         _fn("p1", "flush", "treesitter", 20, 50, "new"),
         _fn("p2", "flush", "treesitter", 55, 65, "new"),
     ]
-    assert _at(rows, "app/jobs.cc", 45) == [("flush", "scip", 20, 50, ["c1", "p1"])]
-    assert _at(rows, "app/jobs.cc", 60) == [("flush", "scip", 55, 65, ["c2", "p2"])]
-    # an overload added since the compiler ran: the name pairs no rows
-    added = [*rows, _fn("p3", "flush", "treesitter", 70, 80, "new")]
-    assert _at(added, "app/jobs.cc", 45) == [("flush", "treesitter", 20, 50, None)]
+    assert _shape(_at(rows, 45)) == [("app::flush", "treesitter", 20, 50, ["p1", "c1", "c2"])]
+    assert _shape(_at(rows, 60)) == [("app::flush", "treesitter", 55, 65, ["p2", "c1", "c2"])]
+
+
+def test_a_definition_moved_past_another_keeps_its_own_compiler_row():
+    """`B::size` moved above `A::size` since the compiler ran: each parser row still
+    takes the compiler row of its own qualified name."""
+    rows = [
+        _fn("ca", "A::size", "scip", 10, 10, "old"),
+        _fn("cb", "B::size", "scip", 40, 40, "old"),
+        _fn("pb", "B::size", "treesitter", 10, 20, "new"),
+        _fn("pa", "A::size", "treesitter", 40, 50, "new"),
+    ]
+    assert _shape(_at(rows, 15)) == [("app::B::size", "scip", 10, 20, ["cb", "pb"])]
+    assert _shape(_at(rows, 45)) == [("app::A::size", "scip", 40, 50, ["ca", "pa"])]
+
+
+def test_a_compiler_row_of_another_revision_does_not_claim_the_line():
+    """The compiler indexed an older revision, where `drain` started at line 12; the
+    parser's read of the live file has `enqueue` there, and line 35 is now blank."""
+    rows = [
+        _fn("p1", "enqueue", "treesitter", 12, 20, "new"),
+        _fn("c1", "drain", "scip", 12, 12, "old"),
+        _fn("c2", "enqueue", "scip", 4, 4, "old"),
+        _fn("c3", "gone", "scip", 35, 35, "old"),
+        _fn("p2", "drain", "treesitter", 22, 30, "new"),
+    ]
+    assert _shape(_at(rows, 12)) == [("app::enqueue", "scip", 12, 20, ["c2", "p1"])]
+    assert _shape(_at(rows, 25)) == [("app::drain", "scip", 22, 30, ["c1", "p2"])]
+    assert _at(rows, 35) == []
+
+
+def test_rows_of_one_commit_left_apart_are_two_definitions():
+    """`_prefer_scip` already joins a definition's rows of one commit; rows it left apart
+    name different definitions, and both claim their lines."""
+    rows = [
+        _fn("p1", "enqueue", "treesitter", 12, 20, "new"),
+        _fn("c1", "drain", "scip", 12, 12, "new"),
+        _fn("c2", "enqueue", "scip", 30, 30, "new"),
+    ]
+    assert [r["symbol_id"] for r in _at(rows, 12)] == ["c1", "p1"]
+    assert _shape(_at(rows, 30)) == [("app::enqueue", "scip", 30, 30, None)]

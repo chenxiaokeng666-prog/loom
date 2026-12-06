@@ -248,7 +248,7 @@ def _prefer_scip(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if (
                 s.get("extent_commit") != t.get("extent_commit")
                 or str(s.get("path")) != str(t.get("path"))
-                or bare_name(s) != bare_name(t)
+                or _bare(s) != _bare(t)
             ):
                 continue
             s_start = int(s.get("start_line") or 0)
@@ -276,5 +276,5 @@ def _carry_extent(keep: dict[str, Any], other: dict[str, Any]) -> None:
         keep["start_line"], keep["end_line"] = o_start, o_end
 
 
-def bare_name(row: dict[str, Any]) -> str:
+def _bare(row: dict[str, Any]) -> str:
     return str(row.get("name") or str(row.get("qualified_name") or "").rsplit("::", 1)[-1])
