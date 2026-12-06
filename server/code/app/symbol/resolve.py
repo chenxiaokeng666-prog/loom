@@ -167,23 +167,22 @@ def _definition_key(row: dict[str, Any]) -> str:
 
 def _twin(parser: dict[str, Any], compiler: dict[str, Any]) -> dict[str, Any]:
     """One definition's two rows as one: the compiler identity, which carries the call
-    edges, with the parser's extent and commit, as `_prefer_scip` joins rows of one
-    commit."""
+    edges, with the parser's extent, commit and signature, read from the live file (a
+    compiler signature can be an overload placeholder)."""
     return {
         **compiler,
         "tier_ids": list(dict.fromkeys((str(compiler["symbol_id"]), str(parser["symbol_id"])))),
         "start_line": parser["start_line"],
         "end_line": parser["end_line"],
         "extent_commit": parser["extent_commit"],
+        "signature": parser.get("signature") or compiler.get("signature", ""),
     }
 
 
 def _with_ids(parser: dict[str, Any], compilers: list[dict[str, Any]]) -> dict[str, Any]:
     """A parser row of an overloaded name with every overload's compiler ids."""
-    return {
-        **parser,
-        "tier_ids": [str(parser["symbol_id"]), *(str(c["symbol_id"]) for c in compilers)],
-    }
+    ids = [str(parser["symbol_id"]), *(str(c["symbol_id"]) for c in compilers)]
+    return {**parser, "tier_ids": list(dict.fromkeys(ids))}
 
 
 def _is_compiler(row: dict[str, Any]) -> bool:

@@ -258,12 +258,13 @@ def test_the_compiler_row_of_another_commit_joins_its_only_parser_twin():
     """It keeps the compiler identity, whose call edges it carries, with the parser's
     extent and commit, so the body is read at the parser's commit."""
     rows = [
-        _fn("p1", "flush", "treesitter", 40, 70, "new"),
-        _fn("c1", "flush", "scip", 44, 44, "old"),
+        {**_fn("p1", "flush", "treesitter", 40, 70, "new"), "signature": "void flush()"},
+        {**_fn("c1", "flush", "scip", 44, 44, "old"), "signature": "(scip:0a1b)"},
     ]
     (joined,) = _at(rows, 60)
     assert _shape([joined]) == [("app::flush", "scip", 40, 70, ["c1", "p1"])]
     assert (joined["symbol_id"], joined["extent_commit"]) == ("c1", "new")
+    assert joined["signature"] == "void flush()"
 
 
 def test_a_template_member_and_a_file_local_name_join_across_the_tiers_spellings():
@@ -395,6 +396,8 @@ def test_rows_the_store_joined_by_a_shared_id_own_their_lines():
 def test_a_shared_id_across_commits_is_listed_once():
     rows = [_fn("x", "reset", "treesitter", 10, 30, "c"), _fn("x", "reset", "scip", 10, 10, "b")]
     assert _shape(_at(rows, 20)) == [("app::reset", "scip", 10, 30, ["x"])]
+    overload = _fn("y", "reset", "scip", 40, 40, "b")
+    assert _shape(_at([*rows, overload], 20)) == [("app::reset", "treesitter", 10, 30, ["x", "y"])]
 
 
 def test_a_compiler_row_with_a_span_of_another_revision_claims_no_line():
