@@ -1,7 +1,7 @@
 <h1 align="center">ClickHouse Loom</h1>
 
 <p align="center">
-  <b>Shared memory, document search and code intelligence for AI agents.</b><br>
+  <b>Agent memory linked to your code.</b><br>
   For Claude Code, Codex, Cursor and your own agents.
 </p>
 
@@ -21,6 +21,7 @@
 </p>
 
 <p align="center">
+  <a href="#try-it">Try it</a> ·
   <a href="#what-loom-is-for">What Loom is for</a> ·
   <a href="#measured-results">Benchmarks</a> ·
   <a href="#get-started">Get started</a> ·
@@ -29,44 +30,86 @@
   <a href="https://loom.clickhouse.com/docs">Documentation</a>
 </p>
 
-<p>
-  <img src="./docs/assets/screenshots/memories.webp" width="32%" alt="Loom dashboard showing shared agent memories, a pinned fact and flagged conflicts">
-  <img src="./docs/assets/screenshots/document-search.webp" width="32%" alt="Library search: three passages from a refunds policy, an on-call runbook and an FX note, each cited by document, revision and lines">
-  <img src="./docs/assets/screenshots/code-callers.webp" width="32%" alt="A repository's Explore tab: payments.fx.convert with its definition and callers">
-</p>
+<!--
+30-45 second demo GIF goes here. Shot: an agent edits a function, the memory
+linked to that function appears, the code changes, and the memory is flagged
+stale. No image until that recording exists.
+-->
 
-Loom is an open-source, self-hosted MCP server that gives your agents long-term, shared
-memory: what one agent learns in a session, the next agent or tool can find.
-In an authenticated team deployment, each agent uses a token scoped to namespaces and
-read or write roles. [Check shared memory and denied access](./docs/getting-started/connect-a-coding-agent.md#share-a-team-namespace-with-separate-credentials).
+[Introducing Loom](https://clickhouse.com/blog/introducing-loom-agent-memory-that-keeps-up-with-your-code)
+describes running memory tools on a coding agent's own work: the tools stored what the
+agent had written about the code, and they could not see the code. A note stored that way
+stays as written when its function is renamed or rewritten. Loom keeps the memory and a
+code index in one store, so a memory links to the files and symbols it names, appears when
+an agent reads or edits that code, follows the code through a refactor, and is flagged when
+that code changes.
 
-Agents connect through MCP, HTTP, Python or TypeScript. Self-host with Docker or
-[on Kubernetes with the Helm chart](./docs/operations/kubernetes.md); agent context and
-index data live in [ClickHouse](https://loom.clickhouse.com/docs/use-cases/self-hosted-clickhouse), and a
-deployment can choose [Postgres at first boot](./docs/operations/postgres.md) for live
-memory and knowledge state. The dashboard brings memories, repositories, tasks and runs
-into one place.
+## Try it
+
+To try it with nothing installed, open it in a codespace:
+
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/ClickHouse/loom?quickstart=1)
+([what it runs and who can reach it](./docs/getting-started/quickstart.md#try-it-in-github-codespaces))
+
+For the default personal installation, with Docker installed (on Windows, in a WSL 2
+terminal where `docker` works: Docker Desktop with its WSL integration on, or Docker Engine
+installed in the distribution):
+
+```bash
+curl -fsSL https://github.com/ClickHouse/loom/releases/latest/download/install.sh -o loom-install.sh && sh loom-install.sh && rm loom-install.sh
+```
+
+Run it from your home directory, or another
+[directory only you can write to](./docs/getting-started/quickstart.md#fast-path-released-image-no-clone).
+The installer starts Loom and ClickHouse, applies migrations and prints the dashboard URL:
+**http://localhost:7777/**; on a new install it then checks that a memory saves and reads
+back. On a terminal it also offers to connect Claude Code, Codex and the VS Code editor
+profile when it finds them and, on a new install, opens the dashboard. The image includes
+the server, workers, dashboard and Python, TypeScript and Go compiler indexers, plus the
+C++ one on `amd64`; TypeScript dependencies are prepared automatically.
+[Quickstart and pinned releases](./docs/getting-started/quickstart.md)
+
+**Measured results.** Loom's `memory.ask` configuration scored **96.6%** answer accuracy
+on all 500 LongMemEval-S questions. This is a product evaluation with its own configured
+answer models, not the fixed-reader configuration normally submitted to the LongMemEval
+leaderboard, and it should not be compared directly with systems using a different reader.
+
+With Loom, Claude Code (`claude-sonnet-5`) on the ClickHouse codebase scored **0.84**
+against 0.78 without Loom, at **20% lower** model cost ($0.212 to $0.170 per question), on
+24 questions × 3 paired runs. File localization was **96.4%** with Loom against 91.4%
+without Loom, at **21% lower** model cost ($0.096 to $0.076 per question), on
+36 questions × 10 paired runs. Cost is the whole session's model bill, excluding Loom's
+server-side model calls, hosting and indexing. Answer quality measures coverage of a
+verified answer's key points, with a contradiction penalty. File localization counts
+whether the right file is among the up to three files the agent is asked to name.
+Results are specific to the tested workloads.
+
+[Protocols and reproducible artifacts](./docs/benchmarks/results.md) ·
+[methodology](./docs/benchmarks/methodology.md)
 
 ## What Loom is for
 
+- **Memories linked to the code they are about**, which follow it through refactors, are
+  flagged when it changes and appear when an agent reads or edits it.
+  [Memory linked to code](https://loom.clickhouse.com/docs/use-cases/memory-linked-to-code)
 - **Long-term memory shared across your coding agents**, with plugins that load context
   at session start and capture the session as it runs.
   [Memory for coding agents](https://loom.clickhouse.com/docs/use-cases/agent-memory) ·
   [Choose a memory setup](https://loom.clickhouse.com/agent-memory-selector) ·
   [Compare memory options](https://loom.clickhouse.com/docs/guides/compare-coding-agent-memory) ·
   [Connect a coding agent](./docs/getting-started/connect-a-coding-agent.md)
+- **A code index of your repositories** that coding agents query for definitions,
+  callers and change impact. [Code index](./docs/use-cases/code-intelligence.md) ·
+  [Language support and limits](./docs/features/code-index/overview.md#language-support)
+
+## More uses
+
 - **Memory for an agent application**, per user, from the Python or TypeScript
   SDK. [Your first agent](./docs/getting-started/first-agent.md)
 - **A multi-user MCP memory server** with namespaces, roles and tokens.
   [Multi-user mode](./docs/getting-started/quickstart.md#start-in-multi-user-mode) ·
   [Namespaces and sharing](./docs/features/namespaces-and-sharing.md) ·
   [MCP client setup](https://loom.clickhouse.com/docs/features/integrations/mcp-clients)
-- **A code index of your repositories** that coding agents query for definitions,
-  callers and change impact. [Code index](./docs/use-cases/code-intelligence.md) ·
-  [Language support and limits](./docs/features/code-index/overview.md#language-support)
-- **Memories linked to the code they are about**, which follow it through refactors, are
-  flagged when it changes and appear when an agent reads or edits it.
-  [Memory linked to code](https://loom.clickhouse.com/docs/use-cases/memory-linked-to-code)
 - **Lower model cost for coding agents**, as [measured](#measured-results) below.
   [Coding-agent cost](./docs/use-cases/coding-agent-cost.md)
 - **Document search with citations (RAG)**, including PDF, `.docx` and `.pptx` files the
@@ -98,6 +141,24 @@ for memory architecture choices, data ownership and operating responsibilities.
 
 Loom is not an in-process library for one agent's short-lived memory, nor an agent
 framework. [When Loom does not fit](./docs/getting-started/overview.md#when-it-does-not-fit)
+
+Loom is an open-source, self-hosted MCP server that gives your agents long-term, shared
+memory: what one agent learns in a session, the next agent or tool can find.
+In an authenticated team deployment, each agent uses a token scoped to namespaces and
+read or write roles. [Check shared memory and denied access](./docs/getting-started/connect-a-coding-agent.md#share-a-team-namespace-with-separate-credentials).
+
+Agents connect through MCP, HTTP, Python or TypeScript. Self-host with Docker or
+[on Kubernetes with the Helm chart](./docs/operations/kubernetes.md); agent context and
+index data live in [ClickHouse](https://loom.clickhouse.com/docs/use-cases/self-hosted-clickhouse), and a
+deployment can choose [Postgres at first boot](./docs/operations/postgres.md) for live
+memory and knowledge state. The dashboard brings memories, repositories, tasks and runs
+into one place.
+
+<p>
+  <img src="./docs/assets/screenshots/memories.webp" width="32%" alt="Loom dashboard showing shared agent memories, a pinned fact and flagged conflicts">
+  <img src="./docs/assets/screenshots/document-search.webp" width="32%" alt="Library search: three passages from a refunds policy, an on-call runbook and an FX note, each cited by document, revision and lines">
+  <img src="./docs/assets/screenshots/code-callers.webp" width="32%" alt="A repository's Explore tab: payments.fx.convert with its definition and callers">
+</p>
 
 ## Measured results
 
@@ -142,28 +203,7 @@ Single-user is not a reduced-feature edition. You can also
 [switch an existing installation without deleting its data](./docs/getting-started/quickstart.md);
 grant new accounts access to the existing namespaces.
 
-To try it with nothing installed, open it in a codespace:
-
-[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/ClickHouse/loom?quickstart=1)
-([what it runs and who can reach it](./docs/getting-started/quickstart.md#try-it-in-github-codespaces))
-
-For the default personal installation, with Docker installed (on Windows, in a WSL 2
-terminal where `docker` works: Docker Desktop with its WSL integration on, or Docker Engine
-installed in the distribution):
-
-```bash
-curl -fsSL https://github.com/ClickHouse/loom/releases/latest/download/install.sh -o loom-install.sh && sh loom-install.sh && rm loom-install.sh
-```
-
-Run it from your home directory, or another
-[directory only you can write to](./docs/getting-started/quickstart.md#fast-path-released-image-no-clone).
-The installer starts Loom and ClickHouse, applies migrations and prints the dashboard URL:
-**http://localhost:7777/**; on a new install it then checks that a memory saves and reads
-back. On a terminal it also offers to connect Claude Code, Codex and the VS Code editor
-profile when it finds them and, on a new install, opens the dashboard. The image includes
-the server, workers, dashboard and Python, TypeScript and Go compiler indexers, plus the
-C++ one on `amd64`; TypeScript dependencies are prepared automatically.
-[Quickstart and pinned releases](./docs/getting-started/quickstart.md)
+The install command and the Codespaces button are in [Try it](#try-it).
 
 The installation lives in `~/.loom` (`LOOM_INSTALL_DIR` chooses another directory): the
 Compose file and the startup settings in `~/.loom/.env`. Running the install command again
