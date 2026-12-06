@@ -287,6 +287,18 @@ def test_the_spaceship_operator_is_a_name_not_a_template_argument_list():
     assert _definition_key({"qualified_name": "app::Key::operator<=>"}) == "app::Key::operator<=>"
 
 
+def test_a_file_local_call_operator_joins_across_the_tiers_spellings():
+    """The anonymous namespace is dropped without cutting the name at its parentheses."""
+    rows = [
+        _fn("p", "Less::operator()", "treesitter", 10, 20, "new"),
+        {
+            **_fn("c", "Less::operator()", "scip", 10, 10, "old"),
+            "qualified_name": "app::$anonymous_namespace_app/jobs.cc::Less::operator()",
+        },
+    ]
+    assert [r["tier_ids"] for r in _at(rows, 15)] == [["c", "p"]]
+
+
 def test_overloads_keep_the_parser_identity_and_carry_every_compiler_id():
     """The compiler saw `flush()` at 10 and `flush(int)` at 45; since then lines were
     added above both, or one overload was replaced by another. Line numbers cannot tell

@@ -123,12 +123,12 @@ async def _symbols_at_location(
 
 
 def _lent(rows: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
-    """Each parser row, by `id`, that compiler rows `_prefer_scip` left unjoined name the
-    definition of (`_definition_key`), with their ids (`_with_lenders`). A name with one
-    row in each tier is one definition. A name with several definitions in a tier lends
-    every overload's compiler rows to each of its parser rows, since line numbers cannot
-    tell which compiler row is which once the file changed, even where the converter wrote
-    a span: that span may describe an older file."""
+    """The finished row for each parser row, keyed by `id(row)`, whose qualified name
+    (`_definition_key`) matches compiler rows `_prefer_scip` left unjoined. A name with
+    one row in each tier is one definition (`_twin`). A name with several definitions in
+    a tier lends every overload's compiler rows to each of its parser rows (`_with_ids`),
+    since line numbers cannot tell which compiler row is which once the file changed,
+    even where the converter wrote a span: that span may describe an older file."""
     parsers: dict[str, list[dict[str, Any]]] = {}
     compilers: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
@@ -141,8 +141,10 @@ def _lent(rows: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
         lenders = compilers.get(key, [])
         if not lenders:
             continue
-        own = len(named) == len(lenders) == 1
-        out.update((id(row), _with_lenders(row, lenders, own)) for row in named)
+        if len(named) == len(lenders) == 1:
+            out[id(named[0])] = _twin(named[0], lenders[0])
+        else:
+            out.update((id(row), _with_ids(row, lenders)) for row in named)
     return out
 
 
@@ -155,27 +157,33 @@ def _definition_key(row: dict[str, Any]) -> str:
     argument lists dropped (the compiler tier scopes a file-local name under
     `$anonymous_namespace_<path>` and names a member of a template without its
     arguments)."""
-    name = symbol_forms.natural_name(str(row.get("qualified_name") or ""))
+    segments = str(row.get("qualified_name") or "").split("::")
+    name = "::".join(part for part in segments if not symbol_forms.is_anonymous(part))
     dropped = 1
     while dropped:  # innermost first: `A<B<int>>` takes two passes
         name, dropped = _TEMPLATE_ARGUMENTS.subn("", name)
     return name
 
 
-def _with_lenders(row: dict[str, Any], lent: list[dict[str, Any]], own: bool) -> dict[str, Any]:
-    """A parser row with the ids of the compiler rows lent to it in `tier_ids`. Its own
-    compiler row is the same definition: the compiler identity is kept with the parser's
-    extent and commit, as `_prefer_scip` joins rows of one commit."""
-    if own:
-        (compiler,) = lent
-        return {
-            **compiler,
-            "tier_ids": list(dict.fromkeys((str(compiler["symbol_id"]), str(row["symbol_id"])))),
-            "start_line": row["start_line"],
-            "end_line": row["end_line"],
-            "extent_commit": row["extent_commit"],
-        }
-    return {**row, "tier_ids": [str(row["symbol_id"]), *(str(c["symbol_id"]) for c in lent)]}
+def _twin(parser: dict[str, Any], compiler: dict[str, Any]) -> dict[str, Any]:
+    """One definition's two rows as one: the compiler identity, which carries the call
+    edges, with the parser's extent and commit, as `_prefer_scip` joins rows of one
+    commit."""
+    return {
+        **compiler,
+        "tier_ids": list(dict.fromkeys((str(compiler["symbol_id"]), str(parser["symbol_id"])))),
+        "start_line": parser["start_line"],
+        "end_line": parser["end_line"],
+        "extent_commit": parser["extent_commit"],
+    }
+
+
+def _with_ids(parser: dict[str, Any], compilers: list[dict[str, Any]]) -> dict[str, Any]:
+    """A parser row of an overloaded name with every overload's compiler ids."""
+    return {
+        **parser,
+        "tier_ids": [str(parser["symbol_id"]), *(str(c["symbol_id"]) for c in compilers)],
+    }
 
 
 def _is_compiler(row: dict[str, Any]) -> bool:
