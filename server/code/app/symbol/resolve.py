@@ -106,48 +106,43 @@ async def _symbols_at_location(
     function), one row per definition. Other definitions of the name in other files, such
     as a declaration in a header, are not the code at that line.
 
-    `functions_for_paths` already joins the two tiers' rows of one definition when they
-    come from one commit (`_prefer_scip`). The compiler index runs less often than the
-    parser, which re-reads every changed file, so the rows left in both tiers mostly come
-    from different commits, and only the parser rows describe the live file. Parser rows
-    therefore own the lines, and a compiler row lends its ids to the parser rows of its
-    definition (`_lenders`), since it carries the call edges. A compiler row that lends
-    to none owns its line only when no parser row of the file comes from another
-    commit."""
+    `functions_for_paths` already joins the two tiers' rows of one definition when the
+    compiler row's line falls inside the parser row's span at one commit (`_prefer_scip`).
+    The compiler index runs less often than the parser, which re-reads every changed file,
+    so the line of a compiler row left over may have moved since. Parser rows therefore
+    own the lines, and a compiler row lends its ids to the parser rows of its definition
+    (`_lenders`), since it carries the call edges. A compiler row spans one line, its
+    definition's name, so a file with parser rows loses only that line of a definition
+    the parser does not hold; in a file without parser rows the compiler rows own their
+    lines."""
     rows = await repo.functions_for_paths(org, ns, [path], limit=2000, with_revision=True)
     lenders = _lenders(rows)
-    lending = {id(compiler) for compilers, _ in lenders.values() for compiler in compilers}
-    parser_commits = {_commit(row) for row in rows if not _is_compiler(row)}
+    parsed = any(not _is_compiler(row) for row in rows)
 
     def owns_its_lines(row: dict[str, Any]) -> bool:
-        if not _is_compiler(row) or len(row.get("tier_ids") or ()) > 1:
-            return True
-        return id(row) not in lending and parser_commits <= {"", _commit(row)}
+        return not parsed or not _is_compiler(row) or len(row.get("tier_ids") or ()) > 1
 
     inside = _containing([row for row in rows if owns_its_lines(row)], line)
     return [_with_lenders(row, *lenders.get(id(row), ([], False))) for row in inside[:2]]
 
 
 def _lenders(rows: list[dict[str, Any]]) -> dict[int, tuple[list[dict[str, Any]], bool]]:
-    """For each parser row, by `id`, the compiler rows of another commit that name its
-    definition (`_definition_key`), and whether they are its own: one row in each tier.
-    A name with several definitions in a tier lends every overload's compiler rows to
-    each of its parser rows, since line numbers cannot tell which compiler row is which
-    once the file changed. A compiler row of one commit with a parser row of its name was
-    left apart by `_prefer_scip`, so it names another definition."""
+    """For each parser row, by `id`, the compiler rows `_prefer_scip` left unjoined that
+    name its definition (`_definition_key`), and whether they are its own: one row in each
+    tier. A name with several definitions in a tier lends every overload's compiler rows
+    to each of its parser rows, since line numbers cannot tell which compiler row is which
+    once the file changed."""
     parsers: dict[str, list[dict[str, Any]]] = {}
     compilers: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         if len(row.get("tier_ids") or ()) > 1:
-            continue  # already joined to its twin of the same commit
+            continue  # already joined to its twin
         group = compilers if _is_compiler(row) else parsers
         group.setdefault(_definition_key(row), []).append(row)
     lenders: dict[int, tuple[list[dict[str, Any]], bool]] = {}
     for key, named in parsers.items():
-        commits = {_commit(row) for row in named}
-        others = compilers.get(key, [])
-        lent = [row for row in others if _commit(row) not in commits]
-        own = len(named) == len(others) == len(lent) == 1
+        lent = compilers.get(key, [])
+        own = len(named) == len(lent) == 1
         lenders.update((id(row), (lent, own)) for row in named if lent)
     return lenders
 
@@ -179,10 +174,6 @@ def _with_lenders(row: dict[str, Any], lent: list[dict[str, Any]], own: bool) ->
             "extent_commit": row["extent_commit"],
         }
     return {**row, "tier_ids": [str(row["symbol_id"]), *(str(c["symbol_id"]) for c in lent)]}
-
-
-def _commit(row: dict[str, Any]) -> str:
-    return _indexed_commit(row.get("extent_commit"))
 
 
 def _is_compiler(row: dict[str, Any]) -> bool:

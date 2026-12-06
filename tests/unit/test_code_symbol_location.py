@@ -310,13 +310,27 @@ def test_a_compiler_row_of_another_revision_does_not_claim_the_line():
     assert _at(rows, 35) == []
 
 
-def test_rows_of_one_commit_left_apart_are_two_definitions():
-    """`_prefer_scip` already joins a definition's rows of one commit; rows it left apart
-    name different definitions, and both claim their lines."""
+def test_parser_rows_of_several_commits_still_own_their_lines():
+    """Ingest keeps an unchanged definition's row, and its commit, so one file's parser
+    rows carry several commits; a compiler row of either commit lends to its own."""
+    rows = [
+        _fn("p1", "enqueue", "treesitter", 12, 20, "a"),
+        _fn("p2", "drain", "treesitter", 22, 30, "c"),
+        _fn("c1", "enqueue", "scip", 14, 14, "c"),
+        _fn("c2", "drain", "scip", 9, 9, "a"),
+    ]
+    assert _shape(_at(rows, 15)) == [("app::enqueue", "scip", 12, 20, ["c1", "p1"])]
+    assert _shape(_at(rows, 25)) == [("app::drain", "scip", 22, 30, ["c2", "p2"])]
+
+
+def test_a_compiler_row_the_parser_does_not_hold_owns_a_line_only_without_parser_rows():
+    """Its one-line span is its definition's name, which in a parsed file may have moved
+    since the compiler ran; in a file the parser does not read, it is the only row."""
     rows = [
         _fn("p1", "enqueue", "treesitter", 12, 20, "new"),
-        _fn("c1", "drain", "scip", 12, 12, "new"),
-        _fn("c2", "enqueue", "scip", 30, 30, "new"),
+        _fn("c1", "generated", "scip", 12, 12, "new"),
+        _fn("c2", "generated_too", "scip", 30, 30, "new"),
     ]
-    assert [r["symbol_id"] for r in _at(rows, 12)] == ["c1", "p1"]
-    assert _shape(_at(rows, 30)) == [("app::enqueue", "scip", 30, 30, None)]
+    assert [r["symbol_id"] for r in _at(rows, 12)] == ["p1"]
+    assert _at(rows, 30) == []
+    assert _shape(_at(rows[1:], 30)) == [("app::generated_too", "scip", 30, 30, None)]
