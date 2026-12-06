@@ -102,21 +102,66 @@ def _innermost(rows: list[dict[str, Any]], line: int) -> dict[str, Any] | None:
 async def _symbols_at_location(
     repo: CodeRepo, org: str, ns: str, path: str, line: int
 ) -> list[dict[str, Any]]:
-    """Innermost function span containing `path:line` (a lambda's enclosing
-    function, not the file), plus the compiler row for the same name when
-    the span came from tree-sitter: scip-clang emits single-line spans, so
-    line containment finds the tree-sitter row, and the scip row is what
-    carries edges and the tier the caller wants to see."""
+    """The innermost function span containing `path:line` (a lambda, then its enclosing
+    function), one row per definition. scip-clang emits single-line spans, so containment
+    finds the tree-sitter row; the compiler row of the same definition carries the edges
+    and joins it. Other definitions of the name, such as overloads or a declaration in a
+    header, are not the code at that line."""
     rows = await repo.functions_for_paths(org, ns, [path], limit=2000, with_revision=True)
-    picked = _containing(rows, line)[:2]
-    out: list[dict[str, Any]] = list(picked)
-    seen = {str(r["symbol_id"]) for r in out}
-    for r in picked:
-        for s in await repo.symbols_by_name(org, ns, str(r["qualified_name"]), limit=4):
-            if str(s["symbol_id"]) not in seen:
-                seen.add(str(s["symbol_id"]))
-                out.append(s)
-    return out
+    inside = _containing(rows, line)
+    parsed = [row for row in inside if str(row["tier"]) != "scip"]
+    picked: list[dict[str, Any]] = []
+    for row in inside:
+        if any(_same_definition(row, kept) for kept in picked):
+            continue
+        if str(row["tier"]) == "scip" and _older_revision(row, parsed):
+            continue
+        compiler = next((other for other in rows if _same_definition(other, row)), None)
+        picked.append(_with_compiler_row(row, compiler) if compiler else row)
+        if len(picked) == 2:
+            break
+    return picked
+
+
+def _same_definition(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Two tiers' rows of one definition: one compiler and one parser row in the same
+    file, with the same bare name (scip qualifies file-local names differently), one
+    starting inside the other. The rows may come from different indexed commits."""
+    if (str(a["tier"]) == "scip") == (str(b["tier"]) == "scip"):
+        return False
+    if str(a["path"]) != str(b["path"]) or _bare_name(a) != _bare_name(b):
+        return False
+    a_start, a_end = int(a.get("start_line") or 0), int(a.get("end_line") or 0)
+    b_start, b_end = int(b.get("start_line") or 0), int(b.get("end_line") or 0)
+    return a_start <= b_start <= a_end or b_start <= a_start <= b_end
+
+
+def _older_revision(compiler: dict[str, Any], parsed: list[dict[str, Any]]) -> bool:
+    """A compiler row that is not the definition of a parser row holding the line, when
+    the two come from different commits. The parser reads every changed file, so its rows
+    describe the live file; the compiler row's line belongs to the revision it indexed."""
+    commit = _indexed_commit(compiler.get("extent_commit"))
+    return bool(commit) and any(
+        _indexed_commit(row.get("extent_commit")) not in ("", commit)
+        and not _same_definition(compiler, row)
+        for row in parsed
+    )
+
+
+def _with_compiler_row(row: dict[str, Any], other: dict[str, Any]) -> dict[str, Any]:
+    """The compiler row with the parser row's extent, as `_prefer_scip` collapses rows of
+    one commit: the parser id stays in `tier_ids` for the edges only the parser saw."""
+    compiler, parser = (row, other) if str(row["tier"]) == "scip" else (other, row)
+    merged = {**compiler, "tier_ids": [str(compiler["symbol_id"]), str(parser["symbol_id"])]}
+    if int(parser.get("end_line") or 0) > int(parser.get("start_line") or 0):
+        merged["start_line"], merged["end_line"] = parser["start_line"], parser["end_line"]
+        if "extent_commit" in parser:
+            merged["extent_commit"] = parser["extent_commit"]
+    return merged
+
+
+def _bare_name(row: dict[str, Any]) -> str:
+    return str(row.get("name") or str(row.get("qualified_name") or "").rsplit("::", 1)[-1])
 
 
 async def _functions_near(

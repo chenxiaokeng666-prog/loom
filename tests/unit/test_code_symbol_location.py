@@ -56,6 +56,32 @@ SCIP_BAR = {
     "tier": "scip",
     "kind": "method",
 }
+# another overload of bar in the same file, both tiers, and a declaration in the header
+OVERLOAD = [
+    {
+        "symbol_id": "e",
+        "qualified_name": "DB::Foo::bar",
+        "name": "bar",
+        "signature": "void bar()",
+        "path": "src/Foo.cpp",
+        "start_line": 80,
+        "end_line": 90,
+        "tier": "treesitter",
+        "kind": "method",
+    },
+    {
+        "symbol_id": "e2",
+        "qualified_name": "DB::Foo::bar",
+        "name": "bar",
+        "signature": "",
+        "path": "src/Foo.cpp",
+        "start_line": 80,
+        "end_line": 80,
+        "tier": "scip",
+        "kind": "method",
+    },
+]
+HEADER_BAR = {**SCIP_BAR, "symbol_id": "h", "path": "src/Foo.h", "start_line": 5, "end_line": 5}
 
 
 class _FakeRepo:
@@ -64,13 +90,14 @@ class _FakeRepo:
         self.fuzzy: list[str] = []
 
     async def functions_for_paths(self, org, ns, paths, *, limit=400, **_kw):
-        return [r for r in FUNCS if r["path"] in paths]
+        # both tiers, uncollapsed: the compiler rows were indexed at another commit
+        return [r for r in [*FUNCS, SCIP_BAR, *OVERLOAD] if r["path"] in paths]
 
     async def symbols_by_name(self, org, ns, name, limit=10):
         self.by_name.append(name)
-        rows = [r for r in FUNCS if r["qualified_name"] == name]
+        rows = [r for r in [*FUNCS, *OVERLOAD] if r["qualified_name"] == name]
         if name == "DB::Foo::bar":
-            rows = [SCIP_BAR, *rows]
+            rows = [SCIP_BAR, HEADER_BAR, *rows]
         return rows
 
     async def symbols_fuzzy(self, org, ns, needle, *, limit=25):
@@ -119,13 +146,30 @@ def _settings(monkeypatch) -> None:
 def test_path_line_resolves_innermost_function_with_body(monkeypatch):
     _settings(monkeypatch)
     out, fake = _run("./src/Foo.cpp:22")
-    got = [(u.symbol, u.tier, u.body) for u in out.definitions]
-    # innermost (lambda) first, then bar's tree-sitter row, then bar's compiler row by name
-    assert got[0] == ("DB::Foo::bar::$lambda", "treesitter", "<body b>")
-    assert got[1] == ("DB::Foo::bar", "treesitter", "<body a>")
-    assert ("DB::Foo::bar", "scip", "<body a2>") in got
-    assert "DB::Foo::bar" in fake.by_name and fake.fuzzy == []
+    got = [(u.symbol, u.tier, u.start_line, u.end_line, u.body) for u in out.definitions]
+    # innermost (lambda) first, then bar: its compiler row with the parser's extent
+    assert got == [
+        ("DB::Foo::bar::$lambda", "treesitter", 20, 25, "<body b>"),
+        ("DB::Foo::bar", "scip", 10, 40, "<body a2>"),
+    ]
+    assert fake.by_name == [] and fake.fuzzy == []
     assert out.candidates == []
+
+
+def test_path_line_inside_one_function_is_that_function_alone(monkeypatch):
+    """The other overload in the file and the header declaration share the name but are
+    not the code at the line, so the line does not read as ambiguous."""
+    _settings(monkeypatch)
+    out, _ = _run("src/Foo.cpp:30")
+    assert [(u.symbol, u.start_line, u.end_line) for u in out.definitions] == [
+        ("DB::Foo::bar", 10, 40)
+    ]
+    assert out.ambiguous is False
+    out, _ = _run("src/Foo.cpp:85")
+    assert [(u.symbol, u.tier, u.start_line, u.end_line) for u in out.definitions] == [
+        ("DB::Foo::bar", "scip", 80, 90)
+    ]
+    assert out.ambiguous is False
 
 
 def test_path_line_at_file_scope_lists_nearest_functions(monkeypatch):
@@ -143,6 +187,7 @@ def test_plain_names_still_take_the_name_path(monkeypatch):
     out, fake = _run("DB::Foo::bar")
     assert fake.by_name == ["DB::Foo::bar"]
     assert {u.tier for u in out.definitions} == {"scip", "treesitter"}
+    assert {u.path for u in out.definitions} == {"src/Foo.cpp", "src/Foo.h"}
 
 
 def test_parse_location_rejects_symbol_shapes():
@@ -153,3 +198,46 @@ def test_parse_location_rejects_symbol_shapes():
     assert _parse_location("DB::Foo::bar") is None
     assert _parse_location("Foo:12") is None, "no extension -> not a location"
     assert _parse_location("src/Foo.cpp") is None
+
+
+def _at(rows: list[dict[str, Any]], path: str, line: int) -> list[tuple[str, str, int, int]]:
+    from server.code.app.symbol.resolve import _symbols_at_location
+
+    class _Rows:
+        async def functions_for_paths(self, org, ns, paths, **_kw):
+            return [r for r in rows if r["path"] in paths]
+
+    found = asyncio.run(_symbols_at_location(_Rows(), "o", "n", path, line))
+    return [(r["name"], r["tier"], r["start_line"], r["end_line"]) for r in found]
+
+
+def _fn(sid: str, name: str, tier: str, start: int, end: int, commit: str) -> dict[str, Any]:
+    return {
+        "symbol_id": sid,
+        "qualified_name": f"app::{name}",
+        "name": name,
+        "signature": "",
+        "path": "app/jobs.cc",
+        "start_line": start,
+        "end_line": end,
+        "tier": tier,
+        "kind": "function",
+        "extent_commit": commit,
+    }
+
+
+def test_a_compiler_row_of_another_revision_does_not_claim_the_line():
+    """The compiler indexed an older revision, where `drain` started at line 12; the
+    parser's read of the live file has `enqueue` there, and its own compiler row moved."""
+    rows = [
+        _fn("p1", "enqueue", "treesitter", 12, 20, "new"),
+        _fn("c1", "drain", "scip", 12, 12, "old"),
+        _fn("c2", "enqueue", "scip", 4, 4, "old"),
+        _fn("p2", "drain", "treesitter", 22, 30, "new"),
+    ]
+    assert _at(rows, "app/jobs.cc", 12) == [("enqueue", "treesitter", 12, 20)]
+    # the older compiler row of `drain` lies outside its live span and does not join it
+    assert _at(rows, "app/jobs.cc", 25) == [("drain", "treesitter", 22, 30)]
+    # one commit: both tiers describe the same revision, so neither row is dropped
+    same = [{**row, "extent_commit": "new"} for row in rows]
+    assert [name for name, *_ in _at(same, "app/jobs.cc", 12)] == ["drain", "enqueue"]

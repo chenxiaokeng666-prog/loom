@@ -130,9 +130,9 @@ def test_the_batch_places_a_bare_name_and_lists_the_other_definitions(unique_pat
     ("spelled", "served"),
     [
         ("pkg/a/x.py:close_reader", ["close", "get-x"]),
-        # A line also resolves to the declaration another file holds: the spelled file
-        # places `get`, not the directory of that declaration.
-        ("pkg/a/x.py:32", ["close", "close-declared", "get-x"]),
+        # A line resolves to the definition holding it, not to the declaration another
+        # file holds: the spelled file places `get`, not the declaration's directory.
+        ("pkg/a/x.py:32", ["close", "get-x"]),
     ],
 )
 def test_a_spelled_path_places_a_bare_name(spelled, served):
