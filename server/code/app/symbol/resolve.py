@@ -108,22 +108,17 @@ async def _symbols_at_location(
 
     `functions_for_paths` already joins the two tiers' rows of one definition of one
     commit, by a shared symbol id or by the compiler row's line inside the parser row's
-    span (`_prefer_scip`). The compiler index runs less often than the parser, which
-    re-reads every changed file, so the line of a compiler row left over may have moved
-    since. Parser rows therefore own the lines, and a compiler row lends its ids to the
-    parser rows of its definition (`_lenders`), since it carries the call edges. A
-    compiler row of one line, its definition's name, owns that line only in a file
-    without rows that span definitions, so a file the parser reads loses only that line
-    of a definition the parser does not hold."""
+    span (`_prefer_scip`), and the joined row carries `tier_ids`. The compiler index runs
+    less often than the parser, which re-reads every changed file, so the span of a
+    compiler row left over may describe an older file. Parser rows and joined rows
+    therefore own the lines, and a compiler row left over lends its ids to the parser rows
+    of its definition (`_lenders`), since it carries the call edges. It owns lines only in
+    a file without parser rows, so a file the parser reads loses only the lines of a
+    definition the parser does not hold."""
     rows = await repo.functions_for_paths(org, ns, [path], limit=2000, with_revision=True)
+    parsed = [row for row in rows if not _is_compiler(row) or _joined(row)]
     lenders = _lenders(rows)
-    lending = {id(compiler) for compilers, _ in lenders.values() for compiler in compilers}
-
-    def spans(row: dict[str, Any]) -> bool:
-        return id(row) not in lending and (not _is_compiler(row) or _has_extent(row))
-
-    spanned = any(spans(row) for row in rows)
-    inside = _containing([row for row in rows if spans(row) or not spanned], line)
+    inside = _containing(parsed or rows, line)
     return [_with_lenders(row, *lenders.get(id(row), ([], False))) for row in inside[:2]]
 
 
@@ -132,25 +127,18 @@ def _lenders(rows: list[dict[str, Any]]) -> dict[int, tuple[list[dict[str, Any]]
     name its definition (`_definition_key`), and whether they are its own: one row in each
     tier. A name with several definitions in a tier lends every overload's compiler rows
     to each of its parser rows, since line numbers cannot tell which compiler row is which
-    once the file changed. A compiler row with an extent of its own (some converters write
-    one, and a join by a shared id carries the parser's) lends only to a parser row it
-    overlaps; otherwise it is a definition of its own."""
+    once the file changed, its span included where the converter wrote one."""
     parsers: dict[str, list[dict[str, Any]]] = {}
     compilers: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
-        if len(row.get("tier_ids") or ()) > 1:
-            continue  # already joined to its twin
+        if _joined(row):
+            continue
         group = compilers if _is_compiler(row) else parsers
         group.setdefault(_definition_key(row), []).append(row)
     lenders: dict[int, tuple[list[dict[str, Any]], bool]] = {}
     for key, named in parsers.items():
-        lent = [
-            row
-            for row in compilers.get(key, [])
-            if not _has_extent(row) or any(_overlap(row, parser) for parser in named)
-        ]
-        own = len(named) == len(lent) == 1
-        lenders.update((id(row), (lent, own)) for row in named if lent)
+        lent = compilers.get(key, [])
+        lenders.update((id(row), (lent, len(named) == len(lent) == 1)) for row in named if lent)
     return lenders
 
 
@@ -187,18 +175,9 @@ def _is_compiler(row: dict[str, Any]) -> bool:
     return str(row["tier"]) == "scip"
 
 
-def _has_extent(row: dict[str, Any]) -> bool:
-    """A row that spans its definition, not only the line of its name: scip-clang writes
-    one line, `_prefer_scip` carries the parser's extent onto a compiler row it joins (a
-    join by a shared symbol id sets no `tier_ids`), and some converters write a span."""
-    start, end = int(row.get("start_line") or 0), int(row.get("end_line") or 0)
-    return len(row.get("tier_ids") or ()) > 1 or end > start
-
-
-def _overlap(a: dict[str, Any], b: dict[str, Any]) -> bool:
-    a_start, a_end = int(a.get("start_line") or 0), int(a.get("end_line") or 0)
-    b_start, b_end = int(b.get("start_line") or 0), int(b.get("end_line") or 0)
-    return a_start <= b_end and b_start <= a_end
+def _joined(row: dict[str, Any]) -> bool:
+    """A row `_prefer_scip` made of both tiers' rows of one definition."""
+    return bool(row.get("tier_ids"))
 
 
 async def _functions_near(
@@ -367,6 +346,9 @@ def _seed_ids_of(seeds: list[dict[str, Any]]) -> list[str]:
     )
 
 
-_FILE_SYMBOL = re.compile(r"^(?P<path>[\w./+-]+\.[A-Za-z0-9]+):(?P<name>[A-Za-z_~].*)$")
+# A repository path, with the brackets, parentheses and `@` that route and package
+# directories use (`pages/[id]/index.ts`, `(admin)/`, `@scope/`).
+_PATH = r"(?P<path>[\w./+@()\[\]-]+\.[A-Za-z0-9]+)"
+_FILE_SYMBOL = re.compile(rf"^{_PATH}:(?P<name>[A-Za-z_~].*)$")
 _TEMPLATE_ARGUMENTS = re.compile(r"<[^<>]*>")
-_FILE_LINE = re.compile(r"^(?P<path>[\w./+-]+\.[A-Za-z0-9]+):(?P<line>\d+)$")
+_FILE_LINE = re.compile(rf"^{_PATH}:(?P<line>\d+)$")

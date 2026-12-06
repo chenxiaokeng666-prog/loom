@@ -292,7 +292,7 @@ class CodeSymbolOutput(BaseModel):
     # Absent when none were omitted; the deployment lesson budget is applied separately.
     lessons_left_out: int = 0
     # True when the served definitions carry more than one distinct name/signature pair,
-    # not counting a definition that encloses another one served from the same file.
+    # not counting, for a `path:line`, a definition around another one in the same file.
     ambiguous: bool = False
     # For a class / interface / enum definition, its type hierarchy from the `inherits`
     # edges of both tiers, folded by qualified name: {"supertypes": [...], "subtypes":
