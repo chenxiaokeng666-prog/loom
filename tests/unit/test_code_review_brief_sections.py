@@ -3619,3 +3619,25 @@ async def test_a_mirror_built_brief_whose_tracker_read_failed_names_it_and_is_se
         assert degradations.current() == ["code.review_brief: reviewers_unread (TimeoutError)"]
     assert payload["provenance"]["tracker"] == rb.FAILED
     assert payload["stored"] is False and repo.inserted == []
+
+
+def test_a_one_line_definition_both_tiers_name_by_one_id_has_a_known_extent() -> None:
+    from server.code.store.index.symbol_rank import _prefer_scip
+
+    def fn(tier: str) -> dict[str, Any]:
+        return {
+            "symbol_id": "x",
+            "qualified_name": "app::reset",
+            "name": "reset",
+            "path": "app/jobs.cc",
+            "start_line": 12,
+            "end_line": 12,
+            "tier": tier,
+            "kind": "function",
+            "extent_commit": "c",
+        }
+
+    rows = _prefer_scip([fn("treesitter"), fn("scip")])
+    touched = {"path": "app/jobs.cc", "qualified_name": "app::reset", "start_line": 12}
+    assert review_brief_build._definition_row(touched, rows) == rows[0]
+    assert review_brief_build._definition_row(touched, [fn("scip")]) is None

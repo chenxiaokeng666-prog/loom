@@ -142,14 +142,19 @@ def _lenders(rows: list[dict[str, Any]]) -> dict[int, tuple[list[dict[str, Any]]
     return lenders
 
 
+# One template argument list with no list inside it.
+_TEMPLATE_ARGUMENTS = re.compile(r"<[^<>]*>")
+
+
 def _definition_key(row: dict[str, Any]) -> str:
     """The qualified name both tiers spell alike: anonymous namespaces and template
     argument lists dropped (the compiler tier scopes a file-local name under
     `$anonymous_namespace_<path>` and names a member of a template without its
     arguments)."""
     name = symbol_forms.natural_name(str(row.get("qualified_name") or ""))
-    while _TEMPLATE_ARGUMENTS.search(name):
-        name = _TEMPLATE_ARGUMENTS.sub("", name)
+    dropped = 1
+    while dropped:  # innermost first: `A<B<int>>` takes two passes
+        name, dropped = _TEMPLATE_ARGUMENTS.subn("", name)
     return name
 
 
@@ -350,5 +355,4 @@ def _seed_ids_of(seeds: list[dict[str, Any]]) -> list[str]:
 # directories use (`pages/[id]/index.ts`, `(admin)/`, `@scope/`).
 _PATH = r"(?P<path>[\w./+@()\[\]-]+\.[A-Za-z0-9]+)"
 _FILE_SYMBOL = re.compile(rf"^{_PATH}:(?P<name>[A-Za-z_~].*)$")
-_TEMPLATE_ARGUMENTS = re.compile(r"<[^<>]*>")
 _FILE_LINE = re.compile(rf"^{_PATH}:(?P<line>\d+)$")
