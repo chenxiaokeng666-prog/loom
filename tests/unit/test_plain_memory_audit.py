@@ -42,7 +42,7 @@ def plain(monkeypatch: pytest.MonkeyPatch) -> Any:
 
     monkeypatch.setattr(set_commit.pg, "enabled", lambda: False)
     monkeypatch.setattr(set_commit, "insert_memory_versions", insert)
-    monkeypatch.setattr(set_commit, "_lift_above_deletes", AsyncMock())
+    monkeypatch.setattr(set_commit, "_lift_before_insert", AsyncMock())
     monkeypatch.setattr(set_commit, "_lift_after_insert", AsyncMock(return_value=7))
     monkeypatch.setattr(set_commit, "_announce_set", AsyncMock())
     monkeypatch.setattr(set_commit, "fence_high", AsyncMock())
@@ -195,7 +195,7 @@ async def test_plain_pg_commit_already_owns_audit_receipt(
     out = await set_commit._set_plain_insert(w, ch)
     assert out.version == 7
     commit.assert_awaited_once_with(w, [w.memory_row], MEMORY_ROW | AUDIT_ROW)
-    publish.assert_awaited_once_with("committed", ch=ch, wait=True)
+    publish.assert_awaited_once_with("committed", wait=True)
     assert writes == receipts == []
 
 
@@ -250,6 +250,7 @@ async def test_receipt_failure_waits_for_supersession_before_returning(plain, mo
                 ch=object(),
                 cfg=SimpleNamespace(policy="auto_reinforce"),
                 verdict="",
+                project=True,
             ),
         )
     )

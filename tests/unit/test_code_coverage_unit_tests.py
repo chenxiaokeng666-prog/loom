@@ -41,12 +41,26 @@ ORG, NS = "clickhouse", "code-go-repo"
         "core/TestFoo.java",
         "core/FooIT.java",
         "app/src/test/kotlin/FooTest.kt",
+        "app/src/test/scala/com/x/Helpers.scala",
+        "core/FolioSpec.scala",
+        "core/FolioSuite.scala",
+        "core/FolioIT.scala",
+        "tests/Ledger.Tests/InvoiceTests.cs",
+        "src/Billing/InvoiceTest.cs",
+        "test/UnitTests/Helpers.cs",
+        "Tests/NotesTests/StoreTests.swift",
+        "Tests/NotesTests/Helpers.swift",
+        "NotesTests/StoreSpec.swift",
+        "App/NoteTest.swift",
         "tests/integration.rs",
         "src/lib_test.rs",
         "src/Storages/tests/gtest_foo.cpp",
         "src/a/foo_test.cc",
         "src/a/foo_unittest.cc",
         "spec/models/user_spec.rb",
+        "tests/Unit/OrderTest.php",
+        "tests/Feature/checkout.php",
+        "app/OrderTest.php",
         "test/test_user.rb",
         "tests/cli.bats",
         "tests/queries/0_stateless/02994_x.sql",
@@ -69,7 +83,15 @@ def test_is_test_unit_path_positive(path: str) -> None:
         "src/Core/Settings.cpp",
         "tests/queries/0_stateless/02994_x.reference",
         "src/main/java/com/x/Foo.java",
+        "src/main/scala/com/x/Folio.scala",
+        "scripts/report.sc",
+        "src/Billing/Invoice.cs",
+        "src/Contest.cs",
+        "tests/Helpers.cs",
+        "Sources/Notes/Store.swift",
         "src/lib.rs",
+        "app/Models/Order.php",
+        "src/Testing.php",
         "README.md",
         "",
     ],
@@ -101,6 +123,11 @@ def test_sibling_test_paths_by_language() -> None:
     assert len(ts) <= 8
     assert tcv.sibling_test_paths("svc/src/main/java/com/x/Foo.java") == [
         "svc/src/test/java/com/x/FooTest.java"
+    ]
+    assert tcv.sibling_test_paths("svc/src/main/scala/com/x/Foo.scala") == [
+        "svc/src/test/scala/com/x/FooSpec.scala",
+        "svc/src/test/scala/com/x/FooTest.scala",
+        "svc/src/test/scala/com/x/FooSuite.scala",
     ]
     assert "tests/parser.rs" in tcv.sibling_test_paths("src/parser.rs")
     assert "src/Access/tests/gtest_QuotaCache.cpp" in tcv.sibling_test_paths(
@@ -271,19 +298,21 @@ class _Repo:
             ]
         return []
 
-    async def functions_for_paths(self, org, ns, paths, *, limit=400, kinds=()):
+    async def functions_for_paths(
+        self, org, ns, paths, *, limit=400, kinds=(), with_revision=False
+    ):
         self.calls.append(("functions", tuple(paths)))
-        return [
-            {
-                "symbol_id": "get",
-                "qualified_name": "store.store::Store::Get",
-                "kind": "function",
-                "path": STORE,
-                "start_line": 10,
-                "end_line": 20,
-                "tier": "treesitter",
-            }
-        ]
+        row = {
+            "symbol_id": "get",
+            "qualified_name": "store.store::Store::Get",
+            "kind": "function",
+            "path": STORE,
+            "start_line": 10,
+            "end_line": 20,
+            "tier": "treesitter",
+        }
+        # the store's read with revisions carries each row's indexed commit
+        return [{**row, "extent_commit": "head"} if with_revision else row]
 
     async def test_files_calling(self, org, ns, definitions, *, limit):
         return []
@@ -515,8 +544,11 @@ class _PyRepo(_Repo):
     async def symbols_by_name(self, org, ns, name, *, limit=50):
         return [dict(d) for d in W_DEFS if d["qualified_name"] == name]
 
-    async def functions_for_paths(self, org, ns, paths, *, limit=400, kinds=()):
-        return [dict(d) for d in W_DEFS]
+    async def functions_for_paths(
+        self, org, ns, paths, *, limit=400, kinds=(), with_revision=False
+    ):
+        # the store's read with revisions carries each row's indexed commit
+        return [{**d, "extent_commit": "head"} if with_revision else dict(d) for d in W_DEFS]
 
     async def test_paths_named(self, org, ns, stems, *, limit=2000):
         return []

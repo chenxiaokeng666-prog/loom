@@ -8,8 +8,12 @@ engine runs a reader, and how a server's results are recorded as test fixtures.
 
 The reader and the engine are libraries of the worker package. No route of the
 [source worker](mcp-source-worker.md) calls them: a live read uses the tool mapping of
-the [outbound MCP source client](mcp-source-client.md), which this format does not
-replace.
+the source worker's MCP client (`source_worker/loom_source_worker/mcp_client.py`), which
+this format does not replace.
+
+The engine runs a second reader beside the mapped one:
+[the sitemap reader](#the-sitemap-reader) reads a public site over HTTPS, with no
+mapping and no tool channel.
 
 ## Source entry points
 
@@ -18,6 +22,11 @@ replace.
   `fill` (an argument template with its values).
 - `source_worker/loom_source_worker/readers/mcp_mapped.py` (`MappedReader`): lists,
   fetches and checks removals through a `ToolCaller`.
+- `source_worker/loom_source_worker/readers/sitemap.py` (`SitemapSite`,
+  `SitemapReader`): lists a site's sitemap and fetches its pages, and
+  `readers/html_text.py` (`to_markdown`): a page's title and text.
+- `source_worker/loom_source_worker/readers/table.py` (`TableSource`, `TableReader`):
+  lists and fetches the rows of a table over ClickHouse's HTTP interface.
 - `source_worker/loom_source_worker/sync_types.py`: `SourceReader`, `ToolCaller`, the
   values they exchange and `ReaderError` with its codes.
 - `source_worker/loom_source_worker/sync.py` (`run_turn`, `SyncLimits`, `TurnReport`):
@@ -26,8 +35,16 @@ replace.
   answered, and `SyncBackend`, which supplies its reader.
 - `source_worker/loom_source_worker/loom_client.py`: `LoomOps`, the four turn ops, and
   `ToolCallerLoom`, which sends them through the server's generic op tool.
+- `source_worker/loom_source_worker/host_backend.py` (`HostBackend`) and `host.py`
+  (`run_once`, `HostLimits`, `RunSummary`): the backend and the run of a worker beside
+  an account host
+  ([the host backend](mcp-source-worker-boundary.md#the-host-backend)).
 - `source_worker/qualification/record_mapped.py`: the recorder, and `Replay`, which
   answers a reader from a recording.
+- `source_worker/qualification/stand_in_channel.py` (`Channel`, `Stdio`): a stand-in for
+  an account host's tool channel over a server started as a local process.
+- `source_worker/mappings/wiki.json`: the reference mapping, for an open-source wiki's
+  protocol server.
 
 ## Invariants
 
@@ -56,7 +73,7 @@ replace.
 
 `load` parses version 1 and refuses a key the format does not name. `digest` is the
 SHA-256 of the mapping's canonical JSON, so key order, whitespace and a key written as
-`null` do not change it.
+`null` do not change it. A fetch without `tags_path` is hashed without that key.
 
 | Key            | Value                                                                                   |
 | -------------- | --------------------------------------------------------------------------------------- |
@@ -74,6 +91,7 @@ SHA-256 of the mapping's canonical JSON, so key order, whitespace and a key writ
 | ------------------------------------------ | -------------------------------------------------------------------- |
 | `id_path`, `text_path`                     | Required for a JSON result; the id must equal the requested one      |
 | `title_path`, `link_path`, `revision_path` | Optional paths into a JSON result                                    |
+| `tags_path`                                | Optional path to the list of the document's tags in a JSON result    |
 | `text_frame` (`start`, `end`)              | In a `text` result, the document is the text between the two markers |
 | `title_regex`                              | In a `text` result, a pattern with one group for the title           |
 | `link_template`                            | A link with `{id}` once, used when no other link is known            |
@@ -89,12 +107,23 @@ sorted keys, no space after `:` or `,`, and each string JSON-escaped. A flag is 
 | `items_path`                                                | The list of items in the result; empty when the result is the list |
 | `id_path`                                                   | The id inside one item                                             |
 | `revision_path`, `modified_path`, `title_path`, `link_path` | Optional paths inside one item                                     |
-| `next_cursor_path`                                          | The cursor of the next page; absent, `null` or empty on the last   |
+| `next_cursor_path`                                          | The cursor of the next page; no page follows without one           |
 | `complete`                                                  | Whether a listing read to its end names every document             |
 | `changed_since`                                             | Whether the tool can list only what changed since a time           |
 
 A result that is itself the list has no place for a cursor, so `load` refuses
 `next_cursor_path` beside an empty `items_path`.
+
+An optional path of an item (`revision_path`, `modified_path`, `title_path`,
+`link_path`) reads as empty when its last key is absent or `null`. A member above the
+last key that is absent, `null` or not an object refuses with `protocol`, and so does a
+value that is not a string.
+
+`next_cursor_path` is optional along its whole length. A member that is absent or
+`null` at any depth means that no page follows, and so does an empty cursor: a server
+may leave out the whole member that holds its cursor on a listing's last page. A member
+that is present and is not an object where the path goes on, and a cursor that is not a
+string, refuse with `protocol`.
 
 A path is a list of object keys. `not_found` and `denied` are matchers: `is_error` and
 `text_prefix`. A result matches when its error flag equals `is_error` and its one text
@@ -163,9 +192,17 @@ In a JSON result the id is read at `id_path` and must equal the requested id. In
 | Link     | `link_path`; the listing; `link_template`                                    |
 | Revision | `revision_path`; the listing; the SHA-256 of the text                        |
 | Modified | The listing                                                                  |
+| Tags     | `tags_path`                                                                  |
 
 A link that is not `https`, or whose origin is not in `link_origins`, is dropped: the
 document has an empty link.
+
+`tags_path` names a list of strings, such as an issue's labels. The document carries
+them in the list's order as its tags. A path that is absent at any depth, and a value
+that is not a list of strings, give the document no tags and refuse nothing. The reader
+does not filter the list: [`put`](document-sources.md#a-worker-subjects-turn) refuses
+the document for more than 32 tags, a tag that is empty or over 64 characters, and a
+tag that starts with `source:`, `source-id:` or `source-kind:`.
 
 ## Removal
 
@@ -203,7 +240,179 @@ the fetch.
 
 A `ToolCaller` raises the same error for its own failures, with one of the remaining
 codes: `reconnect_required`, `access_revoked`, `tool_not_allowed`, `server_off`,
-`rate_limited` or `upstream_unavailable`.
+`rate_limited` or `upstream_unavailable`. A caller over an account host's channel also
+raises `timeout` for a call the channel timed out and `too_large` for a result the
+channel refused for its size
+([the host backend](mcp-source-worker-boundary.md#the-host-backend)).
+
+## The sitemap reader
+
+`SitemapReader` reads a public documentation site: the listing is the site's sitemap,
+a document is one HTML page, and the reach is one `https` origin. It needs no mapping
+and no `ToolCaller`. `SitemapSite` is its reader class in the service worker's
+`READERS`, under the name `sitemap`: it admits a profile and answers a new
+`SitemapReader` for each turn. The profile's keys, the network rules and what the
+reader does not read are in the
+[guide](../guides/document-worker-as-a-service.md#a-public-documentation-site-from-its-sitemap).
+
+**Listing.** `list_since` reads `/robots.txt` and the sitemap, follows a sitemap index
+one level, and yields a `Page` for each sitemap file and for each 100 entries of one.
+An item is a `<loc>` on the profile's origin that the profile's prefixes and
+`robots.txt` leave to the reader: its id is the URL's path and query, its revision the
+`<lastmod>`, and its modified time that `<lastmod>` with an offset. Every call lists the
+whole sitemap, so `full` changes nothing, and a source of this reader is assigned with
+`changed_since` left false. One call reads 50 sitemap files at most and leaves `more`
+true on its last page when files are left, so an index of more files is never
+`complete`. A sitemap file is a path `robots.txt` must leave to the reader, as a page
+is: a disallowed sitemap path raises `protocol` before a request, and a disallowed
+file of an index is left unread, as one on another origin is.
+
+The checkpoint is three numbers: the sitemap file, the entry in it and the pages listed
+so far. A call that goes on from one reads no file before it, counts `max_pages` from
+the number it holds, and is never `complete`. A checkpoint the reader did not write
+starts the listing over.
+
+The last page is `complete` when one call read every file from the first, each file
+answered 200, parsed to its end, stayed under the reader's bounds and named a page, no
+file was left unread, and the listing named fewer than `max_pages` pages. A `gone` list
+is always empty.
+
+**Fetch.** One GET of the page. A status other than 200, a redirect and a 500
+included, a body that is not `text/html` and a `Content-Type` character set other than
+UTF-8, US-ASCII, ISO-8859-1 or Windows-1252 refuse with `protocol`; a body over
+`max_page_bytes` refuses with `too_large`. `to_markdown` gives the title and the text.
+A list item is indented by the lists around it, eight levels at most, so the text
+stays within a small multiple of the page's size. The revision is the listed
+`<lastmod>`, and the SHA-256 of the text when the listing gave none. The document's
+media type is `text/markdown`. Its tags are `path:<segment>` for each of the first
+`path_tag_segments` segments of its path, in lower case, without a segment whose tag
+would be over 64 characters: none at the profile's default of 0.
+
+**Removal.** `removed` answers `gone` for a page that answers 404 or 410, when this
+reader's listing read the sitemap before that answer and the sitemap answers again
+after it. A reader that listed nothing, any other status and every failure answer
+`unknown`, and a 200 answers `present`.
+
+**Failures.** A 429, or a 503 with `Retry-After`, raises `rate_limited`. Any other 5xx
+but a page's 500, a connection that fails, a name that resolves to no public address
+and a sitemap path that serves no sitemap raise `upstream_unavailable`. A page's 500
+is that page's failure: `fetch` raises `protocol`, which the engine counts against the
+page, so a page that fails on every turn does not hold the pages after it. A sitemap
+with a document type declaration or an entity declaration, and a `robots.txt` that
+redirects or is over its bound, raise `protocol`.
+
+**Construction.** `SitemapSite(profile)` is what the worker calls, and it is called
+with nothing else: requests go through a transport that reads no proxy setting, the
+name is resolved by `resolve_public_address`, which answers only when every address of
+the name is public, and the delay is the event loop's sleep. The keyword arguments
+`transport`, `resolve`, `sleep` and `files_per_call` replace those for a test. No
+profile key, setting or environment variable reaches them, and the reader checks the
+resolved address itself, so a resolver that answers a private address is refused too.
+The class builds its transport on the first turn, and `SitemapSite.aclose`, which the
+service backend awaits when it closes, closes that transport; one passed in stays
+open.
+
+## The table reader
+
+`TableReader` reads a table or a view of a ClickHouse that a team runs itself, over
+that server's HTTP interface: a document is one row, and the reach is one origin, one
+table and the columns the profile maps. It needs no mapping and no `ToolCaller`.
+`TableSource` is its reader class in the service worker's `READERS`, under the name
+`table`: it admits a profile and answers a new `TableReader` for each turn. The
+profile's keys and the reader's rules are in the
+[guide](../guides/document-worker-as-a-service.md#a-table-of-documents-in-a-teams-own-clickhouse).
+
+One reader over a table serves every source a team can write into a table, so no
+vendor needs a connector of its own. The team's job owns the upstream's API, its
+credential and its schedule; the reader owns only the copy.
+
+**Binding.** A profile names the namespaces it serves and, with a `container` column,
+the values of that column it serves; both are inside the digest an administrator
+approves. `TableSource.reader` raises `tool_not_allowed` before any request for a
+binding in another namespace, for one whose single item is not one of those values,
+and for a `selected` source. Without a `container` column the only item is `*`. The
+assignment alone therefore cannot point an approved profile at another namespace or
+another container.
+
+**Statements.** The statements are built once, when the profile is loaded, from the
+profile's database, table and column names, each of which matches
+`^[A-Za-z_][A-Za-z0-9_]*$`. A column is written with its database and table, so a
+column named as one of a statement's aliases still reads as the column. Every value is
+a query parameter that the ClickHouse server parses by its declared type
+(`{id:String}`), sent escaped beside the statement and never written into it. Each
+request that reads the table sets `max_execution_time`, `max_result_rows` and
+`max_result_bytes` with the overflow modes `throw`. Every request asks for
+`FORMAT JSON`, whose answer parses only when it was written to its end and whose
+`rows` must equal the rows it holds.
+
+**Session.** A turn's first statement reads the session's `readonly` setting. 2 is the
+only value that goes on: 0 is a user that can write, and 1 is a user that cannot set
+the limits above. That statement sets none of them, so a session at 1 answers it and
+is refused with `tool_not_allowed`. The password is read from the profile's file
+before that statement and sent in the `X-ClickHouse-Key` header.
+
+**Listing.** With a `fresh_until` column, `list_since` first asks whether the newest
+value among the item's rows has passed by the server's clock, and raises
+`upstream_unavailable` when it has. It then yields a `Page` for each statement:
+
+```sql
+SELECT <id>, <updated_at> [, <revision>, <deleted>, <private>]
+FROM <database>.<table> [FINAL]
+WHERE (<updated_at>, <id>) > ({at:DateTime64(3)}, {id:String}) [AND <container> = {item:String}]
+ORDER BY <updated_at>, <id> LIMIT {page_rows:UInt32}
+```
+
+The statement also keeps only rows whose id is 1 to 2,048 bytes. The cursor is the
+pair, so rows that share one time are each listed once. Its time is sent as seconds
+since 1970 with a fraction, which reads the same in every time zone. A row marked
+deleted, or marked private under a profile without `allow_private`, is in the page's
+`gone` list and not among its items, so the engine never fetches it and retires the
+copy it holds. A private mark that is `NULL` reads as private. An item's revision is
+the `revision` column, and the row's time when the profile maps none.
+
+The checkpoint is a time, an id and two flags: whether the listing has pages left, and
+whether it began at the table's start. The id is held in base64, so the checkpoint of
+an id of 2,048 bytes fits a commit whatever characters the id holds. A listed row
+without a time or an id raises `upstream_unavailable`, because no cursor can pass it. A
+`full` call starts at the table's start,
+unless its checkpoint is an unfinished listing that began there, which it goes on
+with. Any other call goes on with an unfinished listing, or starts 60 seconds before
+the time of a finished one. The last page is `complete` only when one call read the
+listing from the table's start to a page shorter than `page_rows`. One call lists 1,000
+pages at most and leaves `more` true on its last page when rows are left. A row that
+sorts before the cursor, as a time column finer than a millisecond causes, raises
+`protocol`: the cursor holds milliseconds, so no later page would name that row. A
+full page that does not move the cursor raises `protocol` too.
+
+**Fetch.** One statement by the row's id, with the container predicate repeated, which
+reads the deleted and private marks again: no row, a row that is marked, and a row
+whose body is `NULL` refuse with `protocol`, which costs the one document. A title,
+link, date or revision that is `NULL`, and a date before 1970, read as none. The
+statement answers an empty body for a row over 4,000,000 bytes,
+and `fetch` raises `too_large`. The document's date is the `date` column, and the
+row's time when the profile maps none; its media type follows `body_format`. Its tags
+are the row's, without a tag over 64 characters, a tag that starts with a prefix the
+put sets itself, and any tag after the 32nd.
+
+**Removal.** `removed` answers `gone` for a row the table marks deleted or private,
+when this reader's listing read a page before it. A row that is absent by its id
+answers `unknown`: only a complete listing shows absence. Every failure answers
+`unknown`.
+
+**Failures.** A 429, or a 503 with `Retry-After`, raises `rate_limited`. A connection
+that fails, any other status that is not 200, a redirect, a compressed answer, an
+answer that does not parse to its end or carries an exception, a name that resolves to
+no address the profile allows, and an `http` origin at an address that is not this
+machine's raise `upstream_unavailable`. A password file that cannot be read raises
+`reconnect_required`. None of these retires a copy.
+
+**Construction.** `TableSource(profile)` is what the worker calls. Statements go
+through a transport that reads no proxy setting. The name is resolved by
+`resolve_public_address`, or by the system's resolver when the profile sets
+`allow_private_address`, and the reader checks the resolved address against the
+profile itself. The keyword arguments `transport`, `resolve` and `pages_per_call`
+replace those for a test. The reader keeps nothing on the worker's disk: its
+checkpoint is the turn's state in Loom.
 
 ## The engine's turn
 
@@ -240,8 +449,10 @@ A turn, in order:
 4. **List.** `list_since` is given the claim's checkpoint and `full`. A listed document
    whose copy is searchable and has the listed revision is skipped. Any other is
    fetched, and uploaded with `put` unless its copy is searchable and has the fetched
-   revision. A text over 64 KiB is sent as one gzip member, and every `put` declares
-   `text/plain`: a reader's document carries no format. Before each `put` the engine
+   revision. A text over 64 KiB is sent as one gzip member. A `put` declares the
+   document's `mime_type`, `text/plain` unless the reader set `text/markdown`, and
+   carries the document's `tags`. A `put` the server refuses for the one document, as
+   for a tag it does not store, is counted `failed`. Before each `put` the engine
    asks `backend.still_bound`; `false` ends the turn with `reconnect_required`. After
    each page, one `commit` carries the next `seq`, the page's checkpoint and the counts
    so far.
@@ -339,18 +550,36 @@ SHA-256 of its text.
 
 Before anything is written, every upstream id, every cursor and every name given with
 `--name` is replaced by a neutral value such as `doc-0001`, the same wherever it recurs.
-A UUID is found in either spelling; another id is replaced as written. The recorder
-stops when a call still holds one of them. Tool definitions are written as advertised,
-without their descriptions, because their digest is what a mapping pins. Run
-`make format` on the written files before committing them.
+A UUID is found in either spelling. Any other value is replaced as written and as a
+link spells it: with `_` for a space, percent-encoded, or both. A number is never
+replaced, so a server that names its rows by number is recorded from a workspace made
+for the recording. The recorder stops when a call still holds one of the values in one
+of those spellings. Tool
+definitions are written as advertised, parameter descriptions included and without the
+tool's own description, because their digest is what a mapping pins. Run `make format`
+on the written files before committing them.
 
-`source_worker/tests/test_mapping_proof.py` replays the recording under
-`source_worker/tests/fixtures/mapped/example/`, which is built by hand for a made-up
-server, through `Replay`, which refuses a call the recording does not hold.
+`source_worker/tests/test_mapping_proof.py` replays two recordings through `Replay`,
+which refuses a call the recording does not hold:
+
+- `source_worker/tests/fixtures/mapped/example/` is built by hand for a made-up server.
+- `source_worker/tests/fixtures/mapped/wiki/` holds what an open-source wiki's protocol
+  server answered for a wiki of made-up pages. `source_worker/mappings/wiki.json`, the
+  reference mapping, reads it. The directory's `README.md` says how to repeat the
+  recording.
+
+`source_worker/qualification/stand_in_channel.py` is the `ToolCaller` of the second
+recording. `Channel` stands between the reader and a server as an account host's
+channel does: it lists the server's tools as advertised, and it raises `too_large` for
+a result over its cap, `reconnect_required` when the account needs a sign-in,
+`server_off` when the server is not enabled and `tool_not_allowed` for a tool the
+host's policy refuses. `Stdio` starts the server as a local process. The proof test
+puts `Channel` in each of those states over the recording, and the reader raises the
+channel's code unchanged. The package never imports the module.
+
 `source_worker/tests/test_reader_contract.py` holds the rules every reader keeps.
 
 ## Related
 
 - [MCP source worker](mcp-source-worker.md)
-- [Outbound MCP source client](mcp-source-client.md)
 - [Document sources](document-sources.md)

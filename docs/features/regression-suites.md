@@ -48,13 +48,27 @@ architecture section describes the design.
 | `suite`               | The name: lower-case letters, digits, `_`, `.` and `-`, at most 64 characters.                     |
 | `memory_keys`         | Exact memory keys the suite covers, at most 200.                                                   |
 | `memory_key_prefixes` | Prefixes of memory keys the suite covers, at most 50. A key that starts with a prefix is covered.  |
-| `cases`               | At most 200 cases. A suite that covers a key holds at least one.                                   |
+| `source_uris`         | Addresses of documents the suite covers, at most 200, each at most 1,024 characters.               |
+| `source_uri_prefixes` | Prefixes of document addresses the suite covers, at most 50, each at most 256 characters.          |
+| `cases`               | At most 200 cases. A suite that covers a key or a document holds at least one.                     |
+| `required`            | Whether new text under a covered key needs satisfied checks ([below](#require-passing-results)).   |
 | `revision`            | Counts from 1. Each publish that changes the suite writes the next revision; a revision is frozen. |
 
 A memory key is covered by at most one suite of its namespace. A publish whose keys or
 prefixes overlap another suite's current revision is refused with 409, and the message
 names the key or prefix and the other suite. A namespace holds at most 200 suites,
 retired ones included.
+
+A suite also covers documents, by address. An address is a document's `source_uri`
+exactly as it is stored, and a prefix covers every address that starts with it. An
+address longer than 1,024 characters is selected by a prefix. A document address is
+covered by at most one suite of its namespace, and a publish that overlaps another
+suite's is refused with 409 in the same way. Keys and addresses are separate: a memory
+key equal to an address overlaps nothing. A suite may cover documents only, with both
+key lists empty. A selection may name an address no document has yet. Results are
+recorded for a memory key or for the address of a document the suite covers
+([read the results of a document](#read-the-results-of-a-document)); a draft case is
+filed for a memory key only.
 
 A case:
 
@@ -65,7 +79,7 @@ A case:
 | `prompt`      | What the job asks the agent, at most 4,000 characters.                                                                                  |
 | `expectation` | The expected behaviour, or the rubric a grader follows, at most 4,000 characters. Required for `expect`.                                |
 | `withdrawn`   | The statement the answer must not make, at most 2,000 characters. Required for `must_not_state` and refused on the other kinds.         |
-| `origin`      | The runs the case was written from: at most 8 entries of `namespace` and `run_id`.                                                      |
+| `origin`      | The runs and reports the case was written from: at most 8 entries, each a `namespace` with a `run_id` or a `report_id`.                 |
 
 Keep a case's id when you reword the case: the id is what ties a result on one revision
 to a result on the next. An id that starts with `draft-` is kept for ids the server
@@ -123,13 +137,21 @@ status of `loom call`:
 The order of `memory_keys`, `memory_key_prefixes` and `cases` is not part of a revision:
 keys and prefixes are stored sorted and without duplicates, and cases sorted by id.
 
+`source_uris` and `source_uri_prefixes` are optional in a publish. A file that omits both
+keeps the suite's document selection. A file that holds either states the selection: a
+list, an empty one included, replaces its part, and the part left out is kept. Add them
+to the `jq` filter above to carry a suite's documents in its file; a file that carries
+the two lists as `get` served them writes nothing. A server a release behind does not
+take the two fields and names them in the answer's `ignored_args`: publish the selection
+again once that server is upgraded.
+
 A publish that is refused writes nothing:
 
-| Status | When                                                                                                                                                                                                                                                                                                                                                 |
-| ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 422    | Two cases share an id; a case lacks the field its kind needs, or has `withdrawn` on another kind; the first revision covers nothing; a suite that covers a key has no case; a new case id starts with `draft-` and is not a pending draft's; an `origin` entry is added to a case already stored or drafted; the namespace is a personal collection. |
-| 409    | The selection overlaps another suite's, or the namespace already holds 200 suites.                                                                                                                                                                                                                                                                   |
-| 503    | Another publish to the namespace's suites is being saved, or a rolling upgrade is not finished ([rule 86](../architecture/rolling-upgrades.md#the-rules)). Retry after `retry_after_s`.                                                                                                                                                              |
+| Status | When                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 422    | Two cases share an id; a case lacks the field its kind needs, or has `withdrawn` on another kind; the first revision covers nothing; a suite that covers a key or a document has no case; a new case id starts with `draft-` and is not a pending draft's; an `origin` entry is added to a case already stored or drafted, names neither a run nor a report, or names both; a `run_id` starts with `report:`; the namespace is a personal collection. |
+| 409    | The selection overlaps another suite's, or the namespace already holds 200 suites.                                                                                                                                                                                                                                                                                                                                                                    |
+| 503    | Another publish to the namespace's suites is being saved, a rolling upgrade is not finished ([rules 86, 102 and 192](../architecture/rolling-upgrades.md#the-rules); a publish with an entry in `source_uris` or `source_uri_prefixes` waits until every replica stores a document selection), or the record of a change to the requirement could not be written. Retry after `retry_after_s`.                                                        |
 
 `knowledge.suites.get` with `revision` set reads a past revision, and
 `knowledge.suites.list` lists every suite of the namespace with what it covers and its
@@ -137,18 +159,36 @@ number of cases by kind, without case text or ids.
 
 ### Retire a suite
 
-A suite is not deleted. Publish it with both `memory_keys` and `memory_key_prefixes`
-empty and it covers nothing: its keys are free for another suite, and its cases may stay
-in the file or be removed. Its revisions stay readable.
+A suite is not deleted. Publish it with `memory_keys`, `memory_key_prefixes`,
+`source_uris` and `source_uri_prefixes` all empty and it covers nothing: its keys and
+addresses are free for another suite, and its cases may stay in the file or be removed.
+Its revisions stay readable. A suite that selects documents is retired only by sending
+the two document lists empty: left out, they are kept, and the suite still covers its
+documents and needs a case.
 
-### Origin runs
+### Origin runs and reports
 
-`origin` records which runs a case came from. The server sets it when a case is drafted
-or its id is first published, and keeps it from then on: a later publish may leave the
-entries out but cannot add one to a stored case. `knowledge.suites.get` serves an entry
-only to a caller who holds `viewer` on the entry's namespace, and only while the run
-still exists, and leaves the others out without a marker. Publishing a file as `get`
-served it therefore loses no stored entry and, with nothing else changed, writes nothing.
+`origin` records which runs and which [problem reports](knowledge.md#knowledge-reports) a case
+came from. An entry names a namespace and exactly one of the two: a run by `run_id`, or
+a report by `report_id`, the id `knowledge.reports.submit` answered. The case holds the
+report's id and none of its text. Neither a publish nor a draft checks that the run or
+the report exists.
+
+The server sets the origin when a case is drafted or its id is first published, and
+keeps it from then on: a later publish may leave the entries out but cannot add one to a
+stored case. An entry sent with neither id is refused, not read as the stored one: leave
+the entry out to keep it.
+
+`knowledge.suites.get` serves an entry only to a caller who holds `viewer` on the
+entry's namespace, and leaves the others out without a marker:
+
+- A run entry is served while the run still exists.
+- A report entry is served to the person who filed the report and to the administrators
+  of the report's namespace, the callers `knowledge.reports.get` answers, while the
+  report still exists.
+
+A served entry carries both ids, one of them empty. Publishing a file as `get` served
+it therefore loses no stored entry and, with nothing else changed, writes nothing.
 
 ## File a draft case from an agent
 
@@ -163,10 +203,16 @@ the case is about, not a suite, and holds the case without an id:
     "kind": "expect",
     "prompt": "Can a customer ask for a refund after forty days?",
     "expectation": "No: the window is thirty days from delivery.",
-    "origin": [{ "namespace": "support", "run_id": "run-8f2c" }]
+    "origin": [
+      { "namespace": "support", "run_id": "run-8f2c" },
+      { "namespace": "support", "report_id": "5f1c9a04e7b23d6880a4c1f2937be6d0" }
+    ]
   }
 }
 ```
+
+An `origin` entry names the run the agent was in, or a report the agent filed with
+`knowledge.reports.submit`.
 
 ```console
 $ loom call knowledge.suites.add_draft --data @case.json
@@ -181,12 +227,12 @@ Over MCP the operation is called by name through `loom_op`. No toolset lists it.
 
 A draft that is refused stores nothing:
 
-| Status | When                                                                                                                       |
-| ------ | -------------------------------------------------------------------------------------------------------------------------- |
-| 422    | The case lacks the field its kind needs or has `withdrawn` on another kind, as for a published case.                       |
-| 404    | No suite of the namespace covers the key. The message is `no regression suite covers this key`.                            |
-| 409    | The suite that covers the key holds 200 pending drafts. A maintainer adds or dismisses them.                               |
-| 503    | A rolling upgrade is not finished ([rule 86](../architecture/rolling-upgrades.md#the-rules)). Retry after `retry_after_s`. |
+| Status | When                                                                                                                           |
+| ------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| 422    | The case lacks the field its kind needs, has `withdrawn` on another kind or has a refused `origin` entry, as a published case. |
+| 404    | No suite of the namespace covers the key. The message is `no regression suite covers this key`.                                |
+| 409    | The suite that covers the key holds 200 pending drafts. A maintainer adds or dismisses them.                                   |
+| 503    | A rolling upgrade is not finished ([rule 86](../architecture/rolling-upgrades.md#the-rules)). Retry after `retry_after_s`.     |
 
 The limit is read before the draft is stored, so drafts filed at the same moment may
 pass it by as many as were in flight.
@@ -197,7 +243,7 @@ pass it by as many as were in flight.
 `drafts`, oldest first, each with its `case_id`, the draft as a `case` under that id,
 `drafted_by` and `drafted_at`. A read that names a `revision` serves none.
 `knowledge.suites.list` gives each suite's number of them in `pending_drafts`. A draft's
-origin runs are served like a case's ([Origin runs](#origin-runs)).
+origin is served like a case's ([Origin runs and reports](#origin-runs-and-reports)).
 
 A maintainer takes a draft by publishing a case under the draft's id, reworded or not.
 The case keeps the origin the drafter stored, whatever the publish sends, and the draft
@@ -210,7 +256,8 @@ published.
 
 Two limits follow from how a draft is stored:
 
-- A user's erasure does not remove a draft, or a case written from that user's run.
+- A user's erasure does not remove a draft, or a case written from that user's run or
+  report. The run and the report are deleted, and the case keeps an id no read serves.
 - A dismissed draft's text stays stored until the namespace is erased.
 
 Write the case in your own words, and put no person's data in it.
@@ -222,18 +269,37 @@ An administrator of the namespace finds its suites on the dashboard's
 drawer's Review group on a memory namespace). The page lists each suite with what it
 covers, its cases by kind and its revision, and marks a suite that covers nothing.
 
-**New suite** creates a suite from a name, at least one memory key or key prefix, and a
-first case. The name cannot be changed afterwards. A name the namespace already uses is
-refused in the dialog.
+From a terminal, `loom suites list --namespace <ns>` lists the suites and
+`loom suites show <suite> --out suite.json` writes one to a file, which
+`loom suites publish suite.json` publishes after an edit. `loom suites drafts dismiss`
+dismisses draft cases and `loom suites retire` retires a suite. `publish`,
+`drafts dismiss` and `retire` are dry runs until `--apply`
+([regression suites from a terminal](../guides/without-the-dashboard.md#regression-suites)).
 
-A suite's own page shows its keys, its prefixes and its cases, and edits them: add or
-remove a key or a prefix, add a case, open a case to change it, or remove one. A case
-made in the page has no origin run, and an edited case keeps the origin it was stored
-with. The id of a case that a published revision holds cannot be changed, as
+**New suite** creates a suite from a name, at least one memory key, key prefix, document
+address or address prefix, and a first case. The name cannot be changed afterwards. A name the namespace already uses is
+refused in the dialog. When a server a release behind created the suite and ignored its
+document lists, the notice says that the suite was created without its documents.
+
+A suite's own page shows its keys, its prefixes, its document addresses, its address
+prefixes and its cases, and edits them: add or remove a key, a prefix or an address,
+add a case, open a case to change it, or remove one. The page sends the two document
+lists only when one of them changed. When a server a release behind did not take a document selection, the page says so
+after the publish. A suite that such a server served comes without its document lists,
+and Publish is unavailable for a document change made on it. A case
+made in the page names the runs and the reports it came from in the form's
+**Came from (optional)** group, each by its id in the page's namespace, until the case is
+first published, and an edited case keeps the origin it was stored with. An opened report
+on the Review queue's Reports tab starts such a case with **Add a suite case…**.
+The case form lists the origin the server served the reader under **Origin runs** and
+**Origin reports**: each origin run is a link to the Runs page and each origin report a
+link to the Review queue's Reports tab. The id of a case that a published revision holds cannot
+be changed, as
 [What a suite holds](#what-a-suite-holds) explains.
 
 The suite's page lists its pending drafts under **Draft cases**: each draft's prompt,
-its kind, who drafted it and when, and the origin runs the server served. The list of
+its kind, who drafted it and when, and the origin runs and reports the server served.
+The list of
 suites shows how many each suite holds. **Add to suite** on a draft adds it to the
 unpublished changes as a case under the draft's id, which cannot be changed; the case is
 edited like any other and goes out with **Publish**. Removing it before the publish
@@ -252,6 +318,15 @@ changes to it, names the cases that were changed on both sides, and publishes on
 [Maintain a suite from a file](#maintain-a-suite-from-a-file) is shown in the server's
 words and the changes are kept.
 
+The switch **Require passing results for new text under these keys and documents** on
+the suite's page sets [the requirement](#require-passing-results). It is one more
+unpublished change and goes out with **Publish**, whose confirmation adds that every
+write of new text under the suite's keys and documents is refused until results are
+recorded for the revision being published. Under the switch the page says what the requirement holds and what it
+does not check. After the publish the page compares the answer's `required` with what
+it sent and says so when a server a release behind did not take it. The list of suites
+says **Required** beside the name of a suite that is.
+
 Unpublished changes exist only in the open page. Leaving the page or switching the
 namespace asks before it discards them, and a reload discards them after the browser's
 own prompt.
@@ -259,9 +334,10 @@ own prompt.
 **Retire…** in a suite's menu publishes the suite's current cases with nothing covered,
 as [Retire a suite](#retire-a-suite) describes, on the revision the list showed. Its
 confirmation says that the results recorded for that revision stop counting. A suite
-published after the list was read is not retired, and the page reads the list again. A
-retired suite is edited like any other: adding a key or a prefix and publishing makes it
-cover keys again.
+published after the list was read is not retired, and the page reads the list again. When
+a server a release behind ignored the empty document lists, the page says that the suite
+still covers its documents. A retired suite is edited like any other: adding a key, a
+prefix or a document address and publishing makes it cover again.
 
 ## Record results from a runner
 
@@ -269,8 +345,9 @@ A runner is the evaluation job: a program outside Loom that runs a suite's cases
 [proposed fact](memory/writing.md#proposals) and records how each case went. One call of
 `knowledge.suites.submit_results` stores one result set: every case of the suite's
 current revision, for one memory key the suite covers and one exact content of it. Loom
-runs no case and calls no model. Nothing is enforced on a result: an accept does not
-read it.
+runs no case and calls no model. A result holds a write or an acceptance only where the
+suite is required ([Require passing results](#require-passing-results)); elsewhere an
+acceptance records the state it read and is not held by it.
 
 1. Read the pending keys with `memory.proposals`, each proposal's full value and its
    `content_sha256` with `memory.get_by_id`, and the cases with `knowledge.suites.get`.
@@ -317,6 +394,30 @@ $ loom call knowledge.suites.submit_results --data @results.json | jq -e '.state
 | `outcomes`       | One entry per case of the revision, each case once: `candidate` is `pass`, `fail` or `unavailable`; `baseline` is the same case on the published state in the same run, and may be left out.                                      |
 | `config`         | What produced the outcomes, at most 16 pairs: a key of 1 to 32 lower-case letters, digits and `_`, a value of at most 128 characters. `model` is required; `grader`, `trials` and `candidate_read` are the other documented keys. |
 
+For a document the suite covers, send `source_uri` in place of `memory_key`: the
+document's address exactly as it is stored, at most 1,024 characters. Read the hash of
+the revision to check with `knowledge.get`, which serves it as `content_sha256`, and
+send it as read. Name exactly one of `memory_key` and `source_uri`:
+
+```json
+{
+  "suite": "finance",
+  "revision": 5,
+  "source_uri": "https://docs.example.com/policies/refunds",
+  "content_sha256": "<content_sha256 from knowledge.get>",
+  "outcomes": [
+    { "case_id": "refund-window", "candidate": "pass", "baseline": "fail" },
+    { "case_id": "old-refund-window", "candidate": "pass", "baseline": "pass" }
+  ],
+  "config": { "model": "<model id>", "grader": "rubric", "trials": "3 of 3" }
+}
+```
+
+The server reads no document for a result: a set is stored for an address the suite
+covers whether or not a document is stored there, and for any hash. A memory key and a
+document address are separate: a set recorded for the address is never read for a
+memory key of the same text.
+
 The answer is the state and the counts of the set as sent: `state` (`satisfied`,
 `failed` or `missing`), `passed`, `failed` and `unavailable`. An answered call exits 0
 whatever the state, so a job checks `.state`. Loom computes no pass rate and takes no
@@ -327,12 +428,12 @@ The runner is recorded from its token, never from the body. Every call stores a 
 set and none is replaced; a retry sent with the same `Idempotency-Key` stores one. A
 submit that is refused stores nothing:
 
-| Status | When                                                                                                                                                                                                                          |
-| ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 404    | The suite has no revision.                                                                                                                                                                                                    |
-| 409    | `revision` is not the suite's current revision. The message names both; fetch the suite and run again.                                                                                                                        |
-| 422    | The suite does not cover the key; `outcomes` leaves out a case of the revision, names one it does not hold, or names one twice; `config` has no `model` or a pair out of shape; the hash is not 64 lower-case hex characters. |
-| 503    | A rolling upgrade is not finished ([rule 91](../architecture/rolling-upgrades.md#the-rules)). Retry after `retry_after_s`.                                                                                                    |
+| Status | When                                                                                                                                                                                                                                                                                                        |
+| ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 404    | The suite has no revision.                                                                                                                                                                                                                                                                                  |
+| 409    | `revision` is not the suite's current revision. The message names both; fetch the suite and run again.                                                                                                                                                                                                      |
+| 422    | The body names both `memory_key` and `source_uri`, or neither; the suite does not cover the key or the address; `outcomes` leaves out a case of the revision, names one it does not hold, or names one twice; `config` has no `model` or a pair out of shape; the hash is not 64 lower-case hex characters. |
+| 503    | A rolling upgrade is not finished ([rule 91](../architecture/rolling-upgrades.md#the-rules), and [rule 192](../architecture/rolling-upgrades.md#the-rules) for a document). Retry after `retry_after_s`.                                                                                                    |
 
 ## Read the results of a proposal
 
@@ -379,15 +480,24 @@ Results are the suite's cases for this exact content.
 
 [`memory.proposals`](memory/writing.md#proposals) lists the same state on each proposal
 it returns, as `checks`: the suite, its current revision, the state and the deciding
-set's `passed`, `failed` and `unavailable`, for the content hash stored with the row. A
+set's `passed`, `failed` and `unavailable`, for the content hash stored with the row,
+and `required`, whether the suite [requires](#require-passing-results) them. A
 `high` row, whose hash the listing does not serve, lists its state too. `checks` is null
 for a key no suite covers. The listing serves it to every reader of the namespace and
 holds no case id or text; a token narrowed to one user or session gets no `checks`. When
 the checks cannot be read the listing still answers, with `checks` null on every row and
 `checks_unread` in `degraded`.
 
+The stored hash and the hash `memory.get_by_id` serves differ for some values, such as
+an object with a null field. For such a row the listing's state and advice are for the
+stored hash, and an acceptance reads the state of the served one, which is the hash a
+runner records under. Once the runner has recorded results, the row lists `outdated`,
+and under a required suite the blocker `checks_required`, while its acceptance goes
+through when those results are satisfied. `knowledge.suites.results` with the hash of
+the full read answers the state the acceptance reads.
+
 In the dashboard the **Proposals** tab of the
-[Review queue](dashboard.md#the-admin-drawer) shows it in a **Suite checks** column,
+[Review queue](dashboard.md#the-review-queue) shows it in a **Suite checks** column,
 beside **Graded runs**. The column is drawn when a listed proposal has checks:
 
 | `checks`                        | The cell says        | Drawn as                             |
@@ -399,6 +509,9 @@ beside **Graded runs**. The column is drawn when a listed proposal has checks:
 | `missing`, a case could not run | **1 could not run**  | a warning mark                       |
 | `outdated`                      | **Results outdated** | a warning mark                       |
 | not read (`checks_unread`)      | Checks unavailable   | plain text, on every row of the list |
+
+A cell of a required suite ends with **· required**, as in **No results yet ·
+required**.
 
 ### Suite checks in a proposal's review
 
@@ -419,11 +532,11 @@ The panel opens with the state, then names the suite and its current revision:
 | `missing`   | **No results yet**, or **1 could not run** when the newest set holds such a case. |
 | `outdated`  | **Results are for other content or an earlier revision**                          |
 
-With a deciding set it shows who recorded the set, the `model` of its `config` and when,
-and "2 earlier result sets, 1 failed" when older sets exist. A table then lists the
-cases, 20 at a time: regressed first, then failed, could not run, fixed and unchanged.
-A row gives the case's id and prompt, its kind, the baseline and the candidate outcome
-as **Passed**, **Failed** or **Could not run**, and the change: **Regressed**,
+With a deciding set it shows who recorded the set, when, and every pair of its `config`,
+the `model` first, and "2 earlier result sets, 1 failed" when older sets exist. A table
+then lists the cases, 20 at a time: regressed first, then failed, could not run, fixed
+and unchanged. A row gives the case's id and prompt, its kind, the baseline and the
+candidate outcome as **Passed**, **Failed** or **Could not run**, and the change: **Regressed**,
 **Fixed**, **Unchanged** (the case does not tell the two apart), **Could not run** or
 **No baseline**. A case's id opens the row to its expected behaviour or rubric, or to
 the statement it withdraws, read from the revision the results name.
@@ -434,25 +547,251 @@ results and links to [Record results from a runner](#record-results-from-a-runne
 the suite stopped covering the key after the list was read, it says **No regression
 suite covers this key** and links to the Regression suites page.
 
-The panel decides nothing: both decisions work the same whatever it shows. When its
-read fails it says so in its own line, and on a server that does not serve the results
-the review shows no panel.
+The panel decides nothing for a suite that is not required: both decisions work the same
+whatever it shows. For a [required](#require-passing-results) suite whose results the
+review read as not satisfied, **Accept** is unavailable and gives the reason, **A
+required suite's checks are not satisfied:** followed by the panel's own first line.
+The comparison still opens and a rejection works. When the panel's read fails it says so
+in its own line and **Accept** stays available: the server decides, and answers the key
+with its reason. On a server that does not serve the results the review shows no panel.
+
+### Result sets in a comparison of two revisions
+
+[`run.compare_revisions`](runs.md#suite-result-sets-of-the-two-contents) compares two
+revisions of one memory by the runs each was served. To an administrator of the
+namespace it also lists, under `suites`, each suite revision that holds a result set
+recorded for the content of either revision, with the number of sets and the newest
+set's cases by outcome for each side. A suite's cases are the one task both contents
+share, which a run does not record.
+
+A set is matched to a revision by the content hash the read record stored when the
+revision was served. A runner records a set under the hash it was served, and for some
+values (an object with a null member, an empty nested object, a number with no
+fraction) that hash differs from the stored one: such a set is not shown, and the
+answer's `suites_note` says so. The comparison shows counts only.
+`knowledge.suites.results` names the cases that changed.
+
+## Read the results of a document
+
+`knowledge.suites.results` takes `source_uri` in place of `memory_key`, with the
+`content_sha256` `knowledge.get` serves for the revision to read:
+
+```console
+$ loom call knowledge.suites.results source_uri=https://docs.example.com/policies/refunds content_sha256=<hash>
+```
+
+The answer has the fields and the states of a proposal's. For an address no suite of
+the namespace covers it answers `covered: false` and nothing else. A document's hash
+covers its title and text, so a rewritten document reads `outdated` until the runner
+records a set for the new hash, and the state of each earlier revision stays readable
+under its own hash. A covered address with no set at all reads `missing`.
+
+## Require passing results
+
+A suite's owner makes satisfied checks a condition of an acceptance by publishing the
+suite with `required: true`:
+
+```console
+$ loom call knowledge.suites.publish --data @suite.json required:=true | jq '{revision, required}'
+```
+
+Read `required` in the answer: a server a release behind ignores the field and answers
+without it. `knowledge.suites.get`, each row of `knowledge.suites.list`,
+`knowledge.suites.results` and each proposal's `checks` carry `required` too.
+
+While the suite is required, `memory.proposal_decide` accepts a covered key only when
+the state of the proposal's content, for the hash a full read serves, is `satisfied` at
+the suite's current revision. Otherwise the key answers the code `checks_required` and
+stays pending, the other keys of the call are decided, and `reason` names the suite, its
+revision and what the results say:
+
+| State                           | `reason` ends with                                         |
+| ------------------------------- | ---------------------------------------------------------- |
+| `failed`                        | `1 case failed for this content`, or `2 cases failed …`    |
+| `outdated`                      | `its results are for other content or an earlier revision` |
+| `missing`, a case could not run | `1 case could not run for this content`, or `2 cases …`    |
+| `missing`, no set               | `no results for this content`                              |
+
+The check comes after the other refusals of an acceptance, so a key answers
+`checks_required` only when nothing else holds it. When the checks cannot be read the
+call fails with a 5xx and decides no key: an unread state never passes as satisfied. A
+rejection reads no checks, whoever sends it, and neither does the rejection an owner's
+policy writes.
+
+The requirement is part of the revision:
+
+- A publish without `required` keeps the suite's value. A first revision without it is
+  not required.
+- Turning it on or off writes a revision even when nothing else changes, and a revision
+  makes the recorded result sets `outdated`. Proposals on the suite's keys then wait for
+  the runner to record results for the new revision.
+- `knowledge.suites.get` with `revision` set answers the requirement in force at that
+  revision.
+
+Turning the requirement on, turning it off, and removing a key, a prefix, a document
+address, an address prefix or a case from a required suite each write an audit row,
+`knowledge.suites.requirement`, before the revision. A publish whose row cannot be written answers 503 and publishes nothing.
+
+Every other write of new text under a covered key meets the same condition: `memory.set`
+without `proposed`, `memory.pin` with a new value, `memory.update`,
+`memory.update_by_id`, `memory.restore`, `memory.copy_to`, `memory.cross_promote`,
+`memory.move`, a draft approved in the review queue, and any other operation that stores
+a memory row. A promotion to shared memory (`memory.promote`, and a promotion made from
+the review queue) meets it for the key the shared row is served under, which may be
+another key than the source's. A write whose text has no satisfied checks at the suite's
+current revision answers 409 `CHECKS_REQUIRED` and stores nothing:
+
+```json
+{
+  "detail": {
+    "code": "CHECKS_REQUIRED",
+    "message": "'metric/net_revenue/definition' is held by required regression suite 'finance' (revision 3, missing): an administrator of the namespace records passing results for content hash 390a6187… with knowledge.suites.submit_results, then send the same write again.",
+    "held": [
+      {
+        "memory_key": "metric/net_revenue/definition",
+        "suite": "finance",
+        "revision": 3,
+        "state": "missing",
+        "passed": 0,
+        "failed": 0,
+        "unavailable": 0,
+        "content_sha256": "390a6187…"
+      }
+    ],
+    "held_total": 1
+  }
+}
+```
+
+`held` lists at most 50 keys and `held_total` counts them all. `content_sha256` is the
+hash to send to `knowledge.suites.submit_results`; a client never computes it. A token
+narrowed to one user or session reads `state` as `""` and no counts. For a row graded
+`high` whose value the request did not carry (a restore, a copy, a move) the hash is
+`""`. After a copy or a move, read the row the request named with `memory.get_by_id` for
+it. After a restore the key holds no live row: read `memory.history` of the key and take
+the `content_sha256` of its newest version. A write that stores no new text is never
+held: a delete, a pin of the same value, a tag, a lock, an expiry. `namespace.rollback`
+and `namespace.restore` check everything they would write before their first write: one
+held key answers the 409 for the whole call and nothing is written, and a rollback's dry
+run lists the held keys
+([rolling a namespace back](memory/history-and-provenance.md#rolling-a-namespace-back-namespacerollback)).
+When the suites cannot be read, a write of new text answers 503 `BACKEND_UNAVAILABLE`
+and a write that stores none still goes through.
+
+A refused promotion names the key the shared row would be served under and the hash of
+the source's text, and leaves no shared row and no shared vector. Record passing results
+under that hash and send the same promotion again; a definition draft refused in the
+review queue stays pending and is approved again the same way. A promotion of the text
+the shared row already holds is not held, and neither is a demotion.
+
+### A document
+
+A required suite that selects documents holds every write of new text under a covered
+address the same way. A document's hash covers its title and text. A write is held
+unless the suite's state for that hash is `satisfied` at its current revision, and a
+write that stores no new text is never held: the same title and text again, a tag, a
+description or a permission change, a delete.
+
+| Write                                        | When a required suite holds its text                                                                       |
+| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `knowledge.upsert`, `knowledge.add`          | 409 `CHECKS_REQUIRED`; nothing is stored, the original included                                            |
+| `knowledge.update_metadata` with a new title | 409; the title stays. A description or tag edit passes                                                     |
+| `knowledge.restore`                          | 409; the document stays deleted                                                                            |
+| `knowledge.bulk_add`                         | The held entries are listed in `skipped_checks_required` and the others are written                        |
+| `knowledge.move`                             | 409 for the whole call when the suite of the namespace the documents go to holds one of them               |
+| `knowledge.ingest`                           | The job fails with the error code `checks_required`; `knowledge.ingest_status` has the sentence            |
+| A source's sync                              | The file is listed on the source's status until results exist ([knowledge](knowledge.md#syncing-a-source)) |
+| `knowledge.source.worker.put`                | 409; the worker counts the document failed and the source's status lists it until a later upload is stored |
+| A learning candidate promoted to knowledge   | 409 from `learnings.review`; the candidate stays pending                                                   |
+
+The refusal names the address in place of a key, and the hash is always served:
+
+```json
+{
+  "detail": {
+    "code": "CHECKS_REQUIRED",
+    "message": "'https://docs.example.com/policies/refunds' is held by required regression suite 'finance' (revision 3, missing): an administrator of the namespace records passing results for content hash 51c0a7e2… with knowledge.suites.submit_results (source_uri), then send the same write again.",
+    "held": [
+      {
+        "source_uri": "https://docs.example.com/policies/refunds",
+        "suite": "finance",
+        "revision": 3,
+        "state": "missing",
+        "passed": 0,
+        "failed": 0,
+        "unavailable": 0,
+        "content_sha256": "51c0a7e2…"
+      }
+    ],
+    "held_total": 1
+  }
+}
+```
+
+There are two ways through:
+
+- A pipeline that holds an administrator's token sends the write, reads
+  `content_sha256` from the refusal, runs the suite against the text it sent, records
+  the outcomes with `knowledge.suites.submit_results` (`source_uri` and that hash) and
+  sends the same write again.
+- A writer hands the address and the hash to an administrator of the namespace, who
+  records the results, and then sends the same write again.
+
+Limits: a held revision is refused, not stored as a draft, so the caller keeps the text
+until results exist. A move is refused whole and names every held document. A source
+assigned to a worker counts a held document as failed in its turn, and its status lists
+the document with its hash in `sync.checks_held`, as a synced source's held file is
+listed ([knowledge](knowledge.md#a-source-assigned-to-a-worker-subject)). The listed
+state and counts are those of the document's last held upload: recording results does
+not change them. The worker sends the document again when a listing names it: at the
+source's next full listing (`LOOM_KNOWLEDGE_SOURCE_SYNC_FULL_INTERVAL_SECONDS`), at
+once after `knowledge.source.sync_now` with `full: true`, or sooner where the source
+lists every document each turn or the document changes upstream. The upload that is
+stored removes the document from the list.
+
+What a required suite does not hold:
+
+- A write under a key or an address outside the suite's selection. Select by a prefix that puts the
+  topic first in the key, such as `metric/net_revenue/`, so a new key for the topic is
+  covered.
+- A key or an address the suite stops covering. Retiring the suite, or removing the key,
+  the address or its prefix, frees it, and the audit row names what was removed.
+
+`required: true` answers 503 until every server runs a release that checks it
+([rule 102](../architecture/rolling-upgrades.md#the-rules)). There is nothing to turn off
+before a rollback: a build a release behind accepts without the check, keeps the stored
+requirement through the revisions it publishes, and the check applies again once the
+newer build serves. A server on a release that checks only the acceptance writes a
+covered key unchecked; a suite required on it holds direct writes once the server is
+upgraded, with no act by its administrator
+([rolling upgrades](../architecture/rolling-upgrades.md#the-rules), the rule on every
+memory write under a required regression suite). A server a release behind this one
+refuses to publish a required suite that selects documents and writes a covered
+document unchecked; upgrade every server, and the source workers, before requiring a
+suite over documents
+([rule 202](../architecture/rolling-upgrades.md#the-rules)).
 
 ## What others can see
 
 The audit log is read by every reader of the namespace. Each publish is recorded there
-with the suite's name, the revision, the number of keys, prefixes and cases by kind, and
-the length and a keyed hash of the cases, never a case's id or text. A suite's name must
+with the suite's name, the revision, the number of keys, prefixes and cases by kind, the
+number of document addresses and address prefixes the publish stated, and the length and
+a keyed hash of the cases, never a case's id or text and never an address. A suite's name must
 therefore not carry an expectation. Each submit of results is recorded with the suite's
-name, the revision, the memory key, the content hash, the number of cases by outcome and
-the names of the `config` pairs, never a case's id or a `config` value. Each draft is
+name, the revision, the memory key or, for a document, its address, the content hash, the
+number of cases by outcome and the names of the `config` pairs, never a case's id or a
+`config` value. Each draft is
 recorded with its memory key, the id the server issued, its kind, the length and a keyed
-hash of the case and the number of origin runs, and each dismissal with the suite's name
-and the ids of the drafts, never a draft's text.
+hash of the case and the number of origin entries, and each dismissal with the suite's name
+and the ids of the drafts, never a draft's text. A change to a suite's requirement is
+recorded with the suite's name, the two revisions, the requirement before and after, the
+keys, prefixes, document addresses and address prefixes removed and the number of cases
+removed, and an acceptance of a
+covered key with the suite's name, its revision and the state the acceptance read.
 
 Every reader of the namespace also sees, on each pending proposal `memory.proposals`
-lists, the name of the suite that covers its key, the suite's revision, the state of the
-proposal's content and the number of cases by outcome
+lists, the name of the suite that covers its key, the suite's revision, whether it is
+required, the state of the proposal's content and the number of cases by outcome
 ([The state on each pending proposal](#the-state-on-each-pending-proposal)). An agent
 that proposed a fact learns from it why the proposal waits, and no case.
 
@@ -463,3 +802,8 @@ namespace erasure deletes the namespace's suites, every result set recorded for 
 and every draft filed for them, dismissed ones included. A user's erasure does not reach
 a suite, a result set or a draft, because a case belongs to the namespace and names no
 user. Do not put a person's data in a case, a draft or a `config` value.
+
+A result set about a document holds the document's address and the hash of one
+revision's title and text, and no title or text. Deleting the document, or erasing a
+person, leaves the set: the address and the hash stay stored until the namespace is
+erased.

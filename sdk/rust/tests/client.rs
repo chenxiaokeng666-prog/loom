@@ -48,6 +48,12 @@ mod onboarding_review;
 #[path = "routes/mod.rs"]
 mod routes;
 
+#[path = "assistant_stream/mod.rs"]
+mod assistant_stream;
+
+#[path = "run_binding/mod.rs"]
+mod run_binding;
+
 #[path = "retry_scope/mod.rs"]
 mod retry_scope;
 
@@ -57,11 +63,17 @@ mod auth_renewal;
 #[path = "auth_retry_review/mod.rs"]
 mod auth_retry_review;
 
+#[path = "machine_auth/mod.rs"]
+mod machine_auth;
+
 #[path = "builder_compatibility/mod.rs"]
 mod builder_compatibility;
 
 #[path = "knowledge_files/mod.rs"]
 mod knowledge_files;
+
+#[path = "session_protection/mod.rs"]
+mod session_protection;
 
 #[cfg(feature = "blocking")]
 #[path = "blocking_cases/mod.rs"]
@@ -70,6 +82,9 @@ mod blocking_cases;
 struct Request {
     line: String,
     headers: HashMap<String, String>,
+    /// Every header line in order, names lower-cased: `headers` keeps only the last
+    /// value of a name, so it cannot show a header sent twice.
+    header_lines: Vec<(String, String)>,
     body: Value,
     /// The body as sent, which a route outside the op registry may not encode as JSON.
     raw: Vec<u8>,
@@ -88,6 +103,24 @@ impl Server {
     }
 
     fn respond_with(make: impl FnOnce(&str) -> Vec<String>) -> Self {
+        Self::respond_with_gate(make, None)
+    }
+
+    fn with_response_gate(
+        responses: Vec<String>,
+        index: usize,
+    ) -> (Self, std::sync::mpsc::Sender<()>) {
+        let (release, wait) = std::sync::mpsc::channel();
+        (
+            Self::respond_with_gate(|_| responses, Some((index, wait))),
+            release,
+        )
+    }
+
+    fn respond_with_gate(
+        make: impl FnOnce(&str) -> Vec<String>,
+        mut gate: Option<(usize, std::sync::mpsc::Receiver<()>)>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let responses = make(&url);
@@ -98,7 +131,7 @@ impl Server {
         let worker = thread::spawn(move || {
             let mut paired: Option<TcpStream> = None;
             let mut held_bodies = Vec::new();
-            for response in responses {
+            for (index, response) in responses.into_iter().enumerate() {
                 let deadline = Instant::now() + Duration::from_secs(5);
                 let mut stream = loop {
                     if stopped.load(Ordering::Relaxed) || Instant::now() >= deadline {
@@ -127,16 +160,23 @@ impl Server {
                     drop(stream);
                     continue;
                 }
-                if response == "hold-body" {
-                    stream
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
-                        .unwrap();
+                if matches!(response.as_str(), "hold-body" | "hold-sse") {
+                    let headers = if response == "hold-sse" {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nContent-Type: text/event-stream\r\n\r\n".as_slice()
+                    } else {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n".as_slice()
+                    };
+                    stream.write_all(headers).unwrap();
                     // Keep the body pending while accepting the next connection.
                     held_bodies.push(stream);
                     sender.send(request).unwrap();
                     continue;
                 }
                 sender.send(request).unwrap();
+                if gate.as_ref().is_some_and(|(held, _)| *held == index) {
+                    let (_, wait) = gate.take().unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
                 if response == "hold" {
                     thread::park_timeout(Duration::from_millis(250));
                 } else if response == "pair" {
@@ -201,6 +241,7 @@ fn read_request(stream: &mut TcpStream) -> Request {
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
     let mut headers = HashMap::new();
+    let mut header_lines = Vec::new();
     loop {
         let mut header = String::new();
         reader.read_line(&mut header).unwrap();
@@ -208,6 +249,7 @@ fn read_request(stream: &mut TcpStream) -> Request {
             break;
         }
         let (key, value) = header.split_once(':').unwrap();
+        header_lines.push((key.to_ascii_lowercase(), value.trim().to_owned()));
         headers.insert(key.to_ascii_lowercase(), value.trim().to_owned());
     }
     let len: usize = headers
@@ -219,6 +261,7 @@ fn read_request(stream: &mut TcpStream) -> Request {
     Request {
         line: line.trim().into(),
         headers,
+        header_lines,
         body: serde_json::from_slice(&raw).unwrap_or(Value::Null),
         raw,
     }
@@ -337,6 +380,60 @@ async fn explicit_search_filters_override_authorship_without_replacing_scope() {
             "org": "org", "namespace": "ns", "agent": "reader", "query": "query",
             "namespace_scope": "all_mine", "user_id": "", "session_id": "conversation"
         })
+    );
+}
+
+#[tokio::test]
+async fn a_search_hit_carries_a_decisions_origin_confirmation_and_check_flags() {
+    let server = Server::new(vec![response(
+        200,
+        json!({"results": [
+            {"memory_key": "d1", "memory_type": "decision", "content_excerpt": "Ship on Tuesday.",
+             "distance": 0.2, "similarity": 0.8, "origin": "meeting",
+             "confirmation": {"state": "unconfirmed", "by": []},
+             "check_flags": [{"category": "number", "text": "Tuesday", "field": "outcome",
+                              "char_start": 8, "char_end": 15}]},
+            {"memory_key": "f1", "memory_type": "semantic", "content_excerpt": "Deploys run Tue.",
+             "distance": 0.4, "similarity": 0.6},
+            {"memory_key": "d2", "memory_type": "decision", "content_excerpt": "Use 8 shards.",
+             "distance": 0.5, "similarity": 0.5, "origin": "meeting",
+             "confirmation": {"state": "a_state_this_build_does_not_know", "by": []},
+             "check_flags": [{"category": "a_category", "text": "8", "field": "a_field",
+                              "char_start": 4, "char_end": 5}]}
+        ], "embedding_model": "embed"}),
+        "",
+    )]);
+    let results = server
+        .client()
+        .search(SearchRequest::new("when do we ship?"))
+        .await
+        .unwrap()
+        .results;
+    let decision = &results[0];
+    assert_eq!(decision.origin, "meeting");
+    assert_eq!(
+        decision.confirmation.as_ref().unwrap().state,
+        clickhouse_loom::ConfirmationState::Unconfirmed
+    );
+    assert_eq!(decision.check_flags.len(), 1);
+    assert_eq!(decision.check_flags[0].text, "Tuesday");
+    let fact = &results[1];
+    assert_eq!(fact.origin, "");
+    assert!(fact.confirmation.is_none());
+    assert!(fact.check_flags.is_empty());
+    // A value a newer server adds reads as Unknown instead of failing the search.
+    let newer = &results[2];
+    assert_eq!(
+        newer.confirmation.as_ref().unwrap().state,
+        clickhouse_loom::ConfirmationState::Unknown
+    );
+    assert_eq!(
+        newer.check_flags[0].category,
+        clickhouse_loom::CheckFlagOutCategory::Unknown
+    );
+    assert_eq!(
+        newer.check_flags[0].field,
+        clickhouse_loom::CheckFlagOutField::Unknown
     );
 }
 
@@ -864,6 +961,83 @@ async fn precondition_and_wrong_cell_answers_expose_their_details() {
     assert_eq!((error.org(), error.cell()), (Some("acme"), Some("eu")));
     assert_eq!(error.current_sha256(), None);
     server.request().await;
+}
+
+#[tokio::test]
+async fn client_raises_when_coverage_missing() {
+    use clickhouse_loom::CallOptions;
+    // An older build serves today's row and names the field in `ignored_args`.
+    let today = json!({"found": true, "value": "today's text", "ignored_args": ["known_as_of"]});
+    let server = Server::new(vec![response(200, today, "")]);
+    let asked = json!({"memory_key": "key", "known_as_of": "2030-01-01T00:00:00Z", "as_of": null});
+    let failure = server
+        .client()
+        .call::<Value>("memory.get", &asked, CallOptions::default())
+        .await
+        .unwrap_err();
+    assert!(failure.metadata.is_some());
+    assert_eq!(failure.error.category(), ErrorCategory::Dependency);
+    assert!(failure.error.retryable());
+    match failure.error {
+        Error::PastTimeNotAnswered { op, fields, .. } => {
+            assert_eq!(
+                (op.as_str(), fields.as_str()),
+                ("memory.get", "known_as_of")
+            );
+        }
+        other => panic!("{other}"),
+    }
+
+    // The same answer with half of a surrogate pair in its value is read for its
+    // coverage block, as the decode of the answer reads it.
+    let unpaired = r#"{"found": true, "value": "x \ud800 y", "ignored_args": ["known_as_of"]}"#;
+    let server = Server::new(vec![response(200, unpaired, "")]);
+    let failure = server
+        .client()
+        .call::<Value>("memory.get", &asked, CallOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(failure.error, Error::PastTimeNotAnswered { .. }),
+        "{}",
+        failure.error
+    );
+
+    let answer =
+        json!({"found": false, "verdict": "no_recorded_assertion", "coverage": {"complete": true}});
+    let server = Server::new(vec![response(200, &answer, "")]);
+    let asked = json!({"memory_key": "key", "version": 7});
+    let served = server
+        .client()
+        .call::<Value>("memory.get", &asked, CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(served.data, answer);
+}
+
+#[tokio::test]
+async fn op_without_coverage_does_not_raise() {
+    use clickhouse_loom::CallOptions;
+    // No time field: today's read carries no coverage. An operation whose answer has
+    // no coverage block keeps its `as_of`.
+    for (op, asked) in [
+        (
+            "memory.get",
+            json!({"memory_key": "key", "known_as_of": null}),
+        ),
+        (
+            "memory.search_trace",
+            json!({"query": "q", "as_of": "2030-01-01T00:00:00Z"}),
+        ),
+    ] {
+        let server = Server::new(vec![response(200, json!({"found": true}), "")]);
+        let served = server
+            .client()
+            .call::<Value>(op, &asked, CallOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(served.data, json!({"found": true}));
+    }
 }
 
 #[tokio::test]

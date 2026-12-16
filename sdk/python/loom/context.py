@@ -18,6 +18,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from loom.errors import LoomError
+from loom.ops import ContextDiscussion
+
 if TYPE_CHECKING:
     from loom.agent import Agent
 
@@ -49,6 +52,9 @@ class ContextPack:
     stable_sections: list[str] = field(default_factory=list)
     stable_prefix_chars: int = 0
     stable_hash: str = ""
+    # Who said each line `rendered` cites from a meeting or chat, and when: the line's
+    # section, citation and item index, and the speakers and turns its passage covers.
+    discussion: list[ContextDiscussion] = field(default_factory=list)
 
     def __str__(self) -> str:
         return self.rendered
@@ -216,6 +222,8 @@ class ContextClient:
         block_order: list[str] | None = None,
         only_sections: list[str] | None = None,
         include_decisions: bool = True,
+        namespace_scope: str | None = None,
+        reviewed_only: bool = False,
         user_id: str | None = None,
         session_id: str | None = None,
         run_id: str | None = None,
@@ -249,6 +257,18 @@ class ContextClient:
           include_decisions: decision-typed hits render as their own
             <decisions> block with scenario / outcome / realized outcome
             instead of riding the memories block (default True).
+          namespace_scope: "taken_up" adds a taken_up_memories section after
+            memories: the accepted memories that match `query` in the first
+            three namespaces the caller took up, each line naming its namespace
+            and writer, at most 300 tokens on top of token_budget. Sent only
+            when set; unset, the pack reads the deployment's default scope.
+          reviewed_only: keep only memory rows that a person other than their
+            writer attested at their current content. The memories, decisions
+            and taken_up_memories sections are filtered; every other section is
+            left out, named in `section_meta[<section>]["skipped"]` and in the
+            last line of `rendered`. Sent only when true. Raises `LoomError`
+            when the server names the field in `ignored_args`: it built the pack
+            unfiltered.
 
         Sections are assembled best-effort server-side — a failing section
         degrades to empty rather than failing the pack.
@@ -275,7 +295,16 @@ class ContextClient:
             payload["section_token_budgets"] = dict(section_token_budgets)
         if block_order:
             payload["block_order"] = list(block_order)
+        if namespace_scope:
+            payload["namespace_scope"] = namespace_scope
+        if reviewed_only:
+            payload["reviewed_only"] = True
         result = await self._agent.transport.post("/v1/context.pack", payload)
+        if reviewed_only and "reviewed_only" in (result.get("ignored_args") or ()):
+            raise LoomError(
+                "this server does not filter context.pack by reviewed_only: "
+                "its pack holds rows nobody reviewed"
+            )
         return ContextPack(
             rendered=str(result.get("rendered") or ""),
             sections=dict(result.get("sections") or {}),
@@ -290,4 +319,5 @@ class ContextClient:
             stable_sections=list(result.get("stable_sections") or []),
             stable_prefix_chars=int(result.get("stable_prefix_chars") or 0),
             stable_hash=str(result.get("stable_hash") or ""),
+            discussion=list(result.get("discussion") or []),
         )

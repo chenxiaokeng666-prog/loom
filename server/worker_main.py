@@ -78,11 +78,13 @@ async def _start_services(ch: Any) -> list[asyncio.Task[None]]:
 async def _drain() -> None:
     """The child's writes land before its client goes."""
     from server.clients import _http as _http_clients
-    from server.observability import get_emitter, langfuse_scores, otel
+    from server.observability import get_emitter, langfuse_scores, otel, usage_meter
 
     await boot.drain_writes()
     await langfuse_scores.drain(timeout_s=5.0)
     await get_emitter().stop()
+    # After the last model call, before the exporter's final export.
+    await usage_meter.drain()
     otel.shutdown()
     await _http_clients.aclose()
 
@@ -162,13 +164,15 @@ async def _serve(fd: int, alive_fd: int) -> None:
             # The passes verify tokens and judge the gate as the parent does: the child
             # reads the cell's rows itself.
             services += await boot.start_cell_state()
-            services.append(retirement.get_gate().track(await instances.start_cell_heartbeat(ch)))
+            services.append(retirement.get_gate().track(await instances.start_cell_heartbeat()))
         services += await _start_services(ch)
         supervisor = get_supervisor()
         # The source sync's worker copies read through the provisioned source workers; their
         # channels close once the supervised work has stopped.
         async with source_worker_runtime(settings.knowledge_source_worker_routes_file):
+            boot.build_embedder()
             supervisor.start_all()
+            boot.freeze_startup_heap()  # no await since start_all(): no worker has run yet
             await stop.wait()
             log.info("workers child %s stopping", os.getpid())
             retirement.get_gate().close()

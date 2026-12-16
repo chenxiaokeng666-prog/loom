@@ -249,9 +249,10 @@ impl ApiError {
         }
     }
 
-    /// The live row's hash in a [`ErrorKind::PreconditionFailed`] response.
-    /// `None` for every other class and when the server named none. For a definition's
-    /// approval, show the current text again; never resend this hash unseen.
+    /// The live row's hash in a [`ErrorKind::PreconditionFailed`] response, empty for a
+    /// row graded `high`: read that row by key for its hash. `None` for every other class
+    /// and when the server named none. For a definition's approval, show the current text
+    /// again; never resend this hash unseen.
     pub fn current_sha256(&self) -> Option<&str> {
         self.detail_of(ErrorKind::PreconditionFailed, "current_sha256")
     }
@@ -334,6 +335,9 @@ pub enum Error {
     /// The call exceeded its time limit.
     #[display("call exceeded its time limit")]
     Timeout,
+    /// An accepted Assistant generation failed; partial text is not an answer.
+    #[display("assistant stream failed: {_0}")]
+    Stream(crate::AssistantStreamError),
     #[display("file I/O failed: {_0}")]
     FileIo(std::io::Error),
     #[display("file background task failed: {_0}")]
@@ -352,6 +356,29 @@ pub enum Error {
     },
     #[display("{_0}")]
     Api(Box<ApiError>),
+    /// The request asked the operation for another time (`known_as_of`, `as_of` or
+    /// `version`) and the answer carries no coverage block: the server that answered
+    /// did not read the time field, as an older build during a rolling upgrade does
+    /// not, and served today's state. The answer is not one for the time asked; send
+    /// the request again. `fields` names the time fields the request sent.
+    #[display(
+        "{op} was sent {fields} and its answer carries no coverage block: the server that answered did not read the time field and served today's state"
+    )]
+    #[non_exhaustive]
+    PastTimeNotAnswered { op: String, fields: String },
+    /// A client with a session protection store withheld an answer: the answer could
+    /// not be checked for the server's `mirrored` mark, or the store did not confirm
+    /// the protected state. Also returned for a call of
+    /// [`Client::with_automatic_capture`](crate::Client::with_automatic_capture) on a
+    /// client without a store. It carries nothing of the response.
+    #[display("session protection state could not be confirmed")]
+    SessionProtectionUnavailable,
+    /// A call of [`Client::with_automatic_capture`](crate::Client::with_automatic_capture)
+    /// was refused because the session protection store reads anything but clean.
+    /// The refused attempt was not sent; when the refusal stops a resend, an earlier
+    /// attempt of the same call was, and the failure carries that attempt's metadata.
+    #[display("automatic session capture is suppressed")]
+    AutomaticCaptureSuppressed,
 }
 
 impl Error {
@@ -367,7 +394,9 @@ impl Error {
     /// [`ApiError::category`]. A transport failure or timeout is
     /// `Dependency`, an invalid response `Internal`, and an invalid request or
     /// client configuration `Input`. Credential failures are `Auth` when a
-    /// new login is needed and `Dependency` when renewal can be retried.
+    /// new login is needed and `Dependency` when renewal can be retried. A
+    /// withheld answer (`SessionProtectionUnavailable`) is `Dependency` and a
+    /// suppressed automatic call `Input`.
     pub fn category(&self) -> ErrorCategory {
         match self {
             Self::Credentials { retryable, .. } => {
@@ -379,8 +408,12 @@ impl Error {
             }
             Self::Api(error) => error.category(),
             Self::Ingest { source, .. } => source.category(),
-            Self::Transport(_) | Self::Timeout | Self::FileIo(_) => ErrorCategory::Dependency,
-            Self::Protocol { .. } | Self::FileTask(_) => ErrorCategory::Internal,
+            Self::Transport(_)
+            | Self::Timeout
+            | Self::FileIo(_)
+            | Self::PastTimeNotAnswered { .. }
+            | Self::SessionProtectionUnavailable => ErrorCategory::Dependency,
+            Self::Protocol { .. } | Self::FileTask(_) | Self::Stream(_) => ErrorCategory::Internal,
             _ => ErrorCategory::Input,
         }
     }
@@ -392,12 +425,15 @@ impl Error {
     /// policy. A temporary credential failure is retryable before sending.
     /// For file ingestion this describes the failed request, not permission
     /// to restart the workflow. Resume a known job before considering resubmission.
+    /// Neither session protection error is retryable: a withheld answer of a
+    /// write may follow a write.
     pub fn retryable(&self) -> bool {
         match self {
             Self::Credentials { retryable, .. } => *retryable,
             Self::Api(error) => error.retryable(),
             Self::Ingest { source, .. } => source.retryable(),
             Self::Transport(source) => source.is_connect(),
+            Self::PastTimeNotAnswered { .. } => true,
             _ => false,
         }
     }
@@ -407,6 +443,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Transport(source) => Some(source),
+            Self::Stream(source) => Some(source),
             Self::Protocol { source, .. } => Some(source),
             Self::Api(error) => Some(error.as_ref()),
             Self::FileIo(source) => Some(source),
@@ -887,5 +924,21 @@ mod tests {
             (error.category(), error.retryable()),
             (ErrorCategory::Input, false)
         );
+        for (error, category, text) in [
+            (
+                Error::SessionProtectionUnavailable,
+                ErrorCategory::Dependency,
+                "session protection state could not be confirmed",
+            ),
+            (
+                Error::AutomaticCaptureSuppressed,
+                ErrorCategory::Input,
+                "automatic session capture is suppressed",
+            ),
+        ] {
+            assert_eq!((error.category(), error.retryable()), (category, false));
+            assert_eq!(error.to_string(), text);
+            assert!(std::error::Error::source(&error).is_none());
+        }
     }
 }

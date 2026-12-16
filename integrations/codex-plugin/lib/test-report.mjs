@@ -14,7 +14,17 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { envSwitch, gitToplevel, pathUnder } from "./loom-client.mjs";
+import { appendEnvLine } from "./env-file.mjs";
+import { hookClient } from "./hook-client.mjs";
+import {
+  agentMode,
+  envSwitch,
+  gitToplevel,
+  pathUnder,
+  planeEnabled,
+  promptContextOn,
+  resolveToken,
+} from "./loom-client.mjs";
 import { configuresPytest, pytestAddopts } from "./test-gate.mjs";
 import { readSessionState, removeFile, sessionStatePath, writePrivateFile, writeSessionState } from "./tmp-state.mjs";
 
@@ -39,6 +49,26 @@ const MAX_FRAMES = 24;
 export function testReportOn(env = process.env) {
   return envSwitch("LOOM_TEST_REPORT", envSwitch("CLAUDE_PLUGIN_OPTION_TEST_REPORT", true, env), env);
 }
+
+/** Whether the session is told its repository's command conventions
+ *  (lib/command-flags.mjs) and command cost (lib/command-cost.mjs): the test
+ *  report's switch is on, the client is Claude Code, whose launcher reads
+ *  the shell commands, and the host is not
+ *  Windows, where a `cd` names a folder by a path that library does not
+ *  resolve. */
+export const conventionsOn = () => testReportOn() && hookClient() === "claude-code" && process.platform !== "win32";
+
+/** Whether a session's shell commands are counted for them: it is told them,
+ *  a prompt of it can read the row (the prompt's context is not off), its end
+ *  stores the row (the memory plane runs and session memory is not switched
+ *  off) and it has a credential. The session's start and the launcher both
+ *  ask this. */
+export const countsRuns = () =>
+  conventionsOn() &&
+  promptContextOn() &&
+  planeEnabled("memory") &&
+  envSwitch("LOOM_SESSION_MEMORY", true) &&
+  Boolean(agentMode() || resolveToken());
 
 /** The result file pytest writes for the session. */
 export function reportPath(sessionId, opts = {}) {
@@ -92,16 +122,7 @@ export function startReport(payload, { env = process.env, platform = process.pla
     const file = reportPath(sessionId);
     if (!wantsReport({ root: gitToplevel(cwd) || cwd, env, platform, file })) return false;
     writePrivateFile(file, "");
-    let held = "";
-    try {
-      held = fs.readFileSync(env.CLAUDE_ENV_FILE, "utf8");
-    } catch {
-      /* the client has not created it: the line is its first */
-    }
-    // The session's own line: the file may hold the line of a session that ended.
-    if (!held.includes(envLine(file))) {
-      fs.appendFileSync(env.CLAUDE_ENV_FILE, `${held && !held.endsWith("\n") ? "\n" : ""}${envLine(file)}\n`);
-    }
+    if (!appendEnvLine(env.CLAUDE_ENV_FILE, envLine(file))) return false;
     const st = fs.statSync(file);
     return writeSessionState("test-report", sessionId, { mtimeMs: st.mtimeMs, size: st.size });
   } catch {

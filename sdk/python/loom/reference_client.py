@@ -26,7 +26,9 @@ Every method is fail-soft by default: a 5xx after the transport's retries, a
 429 past the wait budget, or any 4xx comes back as `CallResult(ok=False,
 code=...)` instead of an exception, so a hook inside someone else's session
 degrades to "no memory this turn" rather than a stack trace. Construct with
-`fail_soft=False` to get the SDK's typed exceptions instead.
+`fail_soft=False` to get the SDK's typed exceptions instead. Construction itself
+raises for a `base_url` or an `api_key` the transport refuses; every call after it
+is fail-soft.
 """
 
 from __future__ import annotations
@@ -38,9 +40,10 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from loom._address import op_name_shown, op_path
 from loom.errors import LoomError
 from loom.run import RECALL_READ_PATHS, run_header
-from loom.transport import Transport, consumer_label
+from loom.transport import Transport, consumer_label, first_key
 
 # Traffic classes `namespace.register` accepts as `traffic_class`.
 TRAFFIC_CLASSES: tuple[str, ...] = ("production", "interactive", "bench")
@@ -133,9 +136,11 @@ class CallResult:
 
     def require(self, *fields: str) -> dict[str, Any]:
         """The response with the named fields asserted present. Unknown fields
-        are never an error — a client ignores what it does not know."""
+        are never an error — a client ignores what it does not know. The text of a
+        failed call names `op` as the refusal of an op name does: only when it is 1 to
+        64 characters of printable ASCII."""
         if not self.ok:
-            raise MissingField(f"{self.op}: call failed [{self.code}] {self.error}")
+            raise MissingField(f"{op_name_shown(self.op)}: call failed [{self.code}] {self.error}")
         missing = [f for f in fields if f not in self.data]
         if missing:
             raise MissingField(f"{self.op}: response lacks {missing}")
@@ -229,14 +234,14 @@ class ReferenceClient:
         self.agent = agent
         self.user_id = user_id
         self.session_id = session_id
-        self.consumer = normalize_consumer(consumer)
+        self.consumer: str = normalize_consumer(consumer)
         self.timeout_s = timeout_s
-        self.fail_soft = fail_soft
-        self.max_retry_wait_s = max(0.0, float(max_retry_wait_s))
+        self.fail_soft: bool = fail_soft
+        self.max_retry_wait_s: float = max(0.0, float(max_retry_wait_s))
         self.run_id: str | None = None
         # Counters a bench or a dashboard reads: HTTP attempts (retries
         # included), calls per op, failures per code.
-        self.attempts = 0
+        self.attempts: int = 0
         self.calls_by_op: dict[str, int] = {}
         self.failures_by_code: dict[str, int] = {}
         self.catalogue: ProbeReport | None = None
@@ -244,10 +249,9 @@ class ReferenceClient:
         # an open run are labelled only through a transport that takes `extra_headers`.
         self._owns_transport = transport is None
         self._labels_calls = transport is None or _takes_extra_headers(transport)
-        self._transport: Any = transport or Transport(
+        self._transport: Any = transport or Transport(  # no timeout of its own: `_timeout_for`
             base_url or os.environ.get("LOOM_BASE_URL", "http://localhost:7777"),
-            api_key or os.environ.get("LOOM_API_KEY"),
-            timeout_s,
+            first_key(api_key, os.environ.get("LOOM_API_KEY")),
             ratelimit_max_wait_s=self.max_retry_wait_s,
             consumer=self.consumer,
         )
@@ -279,6 +283,17 @@ class ReferenceClient:
         header = run_header(self.run_id) if self._labels_calls else {}
         return {"extra_headers": header} if header else {}
 
+    def _timeout_for(self, op: str) -> float | None:
+        """The `timeout_s` a call passes: the client's own, unless the op declares a longer
+        one; then None to the transport this client built (it reads that long and connects
+        within its default), or the declared timeout to a transport the caller passed."""
+        from loom.ops import spec  # generated; imported lazily to keep import time low
+
+        s = spec(op)
+        if s is None or s.client_timeout_s <= self.timeout_s:
+            return self.timeout_s
+        return None if self._owns_transport else float(s.client_timeout_s)
+
     def identity(self, op: str) -> dict[str, Any]:
         """The identity fields every request carries for this op."""
         ident: dict[str, Any] = {"org": self.org}
@@ -292,7 +307,8 @@ class ReferenceClient:
                 ident["session_id"] = self.session_id
             # On a recall read (RECALL_READ_PATHS) a body run_id filters to the run's own
             # rows; `call` labels every call with the run's header, those reads included.
-            if self.run_id and op.startswith("memory.") and f"/v1/{op}" not in RECALL_READ_PATHS:
+            # The path is joined, not formatted: a `str` subclass may format as another text.
+            if self.run_id and op.startswith("memory.") and "/v1/" + op not in RECALL_READ_PATHS:
                 ident["run_id"] = self.run_id
         return ident
 
@@ -323,20 +339,34 @@ class ReferenceClient:
         with_identity: bool = True,
     ) -> CallResult:
         """POST /v1/<op> with the identity merged in (the transport adds the
-        consumer tag). The transport retries per its policy and waits out a
-        429 for at most `max_retry_wait_s`; a failure is a
-        `CallResult(ok=False)` unless `fail_soft=False`."""
+        consumer tag). Unset, `timeout_s` is the client's, or the op's declared
+        `client_timeout_s` where that is longer, which the transport this client built
+        applies to the read alone (`_timeout_for`). The transport retries per its policy
+        and waits out a 429 for at most `max_retry_wait_s`; a failure is a
+        `CallResult(ok=False)` unless `fail_soft=False`. A value that is no dotted
+        identifier fails with a `ValueError` and nothing is sent: the result's `op` is the
+        value as given, and `calls_by_op` counts it under that value when it is a text,
+        else under the words the refusal names it by."""
+        t0 = time.perf_counter()
+        try:
+            # The first statement that reads `op`: nothing below is given a value that is
+            # no op name, and its refusal is a failed call like any other.
+            path = op_path(op)
+        except ValueError as e:
+            counted = op if isinstance(op, str) else op_name_shown(op)
+            self.calls_by_op[counted] = self.calls_by_op.get(counted, 0) + 1
+            self.attempts += 1
+            return self._fail(op, "ValueError", str(e), 1, t0, (), exc=e)
         body: dict[str, Any] = dict(payload or {})
         if with_identity:
             body = {**self.identity(op), **body}
         body, dropped = self.guard_request(op, body)
         self.calls_by_op[op] = self.calls_by_op.get(op, 0) + 1
-        t0 = time.perf_counter()
         try:
             r = await self._transport.post_with_meta(
-                f"/v1/{op}",
+                path,
                 body,
-                timeout_s=timeout_s if timeout_s is not None else self.timeout_s,
+                timeout_s=timeout_s if timeout_s is not None else self._timeout_for(op),
                 **self._run_label(),
             )
         except Exception as e:  # noqa: BLE001 — fail-soft: never crash the host session

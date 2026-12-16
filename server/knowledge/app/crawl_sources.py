@@ -13,7 +13,8 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from server.auth import login, machines, source_registration
-from server.auth.context import current_auth, current_caller
+from server.auth.context import current_auth
+from server.auth.single_user import acting_subject
 from server.clients import gdrive
 from server.clients._vendor import RateLimited, Unreachable, VendorError
 from server.core import request_work
@@ -182,7 +183,12 @@ async def _commit(source: KnowledgeSource, draft: _Draft) -> None:
         # Recheck the approval under the publication lease.
         await crawl_authority.validate_indexed(source)
         await store.write_state(
-            source.org, source.namespace, source.name, state_value="", detail={}
+            source.org,
+            source.namespace,
+            source.name,
+            source_id=source.source_id,
+            state_value="",
+            detail={},
         )
         await store.insert_source(source)
         await draft.permit.validate(source.org, fresh=False)
@@ -238,7 +244,7 @@ async def add(
             access=domain.MIRRORED_ACCESS,
             credential_mode="crawl",
             crawl_options=_options(input.crawl_options.model_dump()),
-            created_by=current_caller()[0],
+            created_by=acting_subject(),
         )
         source = _renew(source, input.credential)
         source, draft = await _approve(source, input.credential, expected=None)
@@ -298,6 +304,14 @@ async def update(
         # says nothing about which items a source reads to a caller who may not see them.
         await _draft(source, source)
         await crawl_authority.validate_indexed(source)
+        if (
+            input.mine_decisions is not None
+            and input.crawl_options is None
+            and not ops._names_items(input)
+        ):
+            # A crawl source is never mined, so the switch alone is no change, and an
+            # update registers the source again: its approval and sync state would go.
+            raise BadConfigError("name an item, a link, include or crawl_options to change")
         added = ops._items_of("gdrive", input.add_items, input.add_links, "add_", held=source)
         removed = ops._as_held(
             source, ops._items_of("gdrive", input.remove_items, input.remove_links, "remove_")

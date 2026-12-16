@@ -26,7 +26,7 @@ though a hosted embedder retrieves better on paraphrase-heavy questions. The fak
 does not produce meaningful extracted facts, summaries or generated answers. A
 checkout's `.env` selects `fake-ngram-3072` embeddings, which match on character
 overlap. An upgraded installation keeps the embedder its `~/.loom/.env` names; switching
-it to `local` is a model change like any other, and re-embeds what is stored.
+it to `local` requires [rebuilding stored embeddings](#apply-changes-and-check-the-result).
 
 To choose another embedding model, configure a supported local or hosted provider and
 [evaluate retrieval on your content](evaluate.md). For automatic fact extraction,
@@ -86,15 +86,23 @@ embedding changes start the rebuild described below. **Use environment
 configuration** removes those overrides and restores this server's startup settings;
 it does not reload an edited `.env` file. Changing the embedding space requires a rebuild.
 
-The dashboard's embedding choices are hosted providers. To keep the released stack's
-`local` embedder and add a real LLM, set only the LLM lines in `~/.loom/.env`
-([Claude for the LLM](#claude-for-the-llm) shows them) and recreate the container: the
-embedding space is unchanged, so nothing is re-embedded.
+The dashboard's embedding choices are the hosted providers and the local models
+(`local`, `local:bge-base`, `local:minilm`), which run on the server with no key. The
+image carries `local`; the first check of another local model downloads its files into
+`LOOM_LOCAL_EMBEDDING_MODEL_DIR`, which must be writable. Under the Helm chart's
+read-only root filesystem that is a directory under `/app/var`, which then holds every
+local model, `local` included: each new cache volume downloads them on first use (with
+the chart's default `emptyDir`, every new pod) and needs egress to Hugging Face. To keep
+the released stack's `local` embedder and add a real LLM, change only the LLM: the
+embedding space is unchanged, so nothing is re-embedded. Before running an earlier image
+after saving a local embedder here, reset the model settings to the environment
+([rollback](../operations/upgrades.md#rollback)).
 
 For dashboard embedding changes, Loom queues that rebuild automatically and keeps
 data-plane requests paused until verification, publication and cleanup finish.
 Models & keys shows the phase and progress; a failed job stays paused and offers
-retry from its saved cursor. Keep the ClickHouse volume and the original
+retry from its saved cursor, or, until it switched stored vectors to the new model,
+discard, which keeps the models in force and resumes requests. Keep the ClickHouse volume and the original
 `LOOM_JWT_SECRET`, which seals the stored provider keys, when recreating containers. Rebuilds make provider calls and may
 take time and incur fees proportional to the indexed content. The rebuild publishes
 to local MergeTree tables only. The first embedding choice on an install with no
@@ -103,7 +111,7 @@ directly with no rebuild. Once vectors exist on replicated or shared storage, su
 as ClickHouse Cloud, Models & keys locks
 the embedding fields and the server refuses an embedding change before pausing
 anything: change the embedding model in the environment instead and re-embed each
-index as described above. Lost remote-process recovery remains a documented limitation in
+index as described [below](#apply-changes-and-check-the-result). Lost remote-process recovery remains a documented limitation in
 [provider reconfiguration](../architecture/provider-reconfiguration.md).
 
 The token settings are separate: they configure agent access to Loom, not model-provider credentials.
@@ -113,8 +121,10 @@ The token settings are separate: they configure agent access to Loom, not model-
 For automated deployments, edit `~/.loom/.env` (or the directory selected with
 `LOOM_INSTALL_DIR`). For a source checkout, edit the repository's `.env`.
 Replace existing entries instead of appending duplicate keys. These settings are the
-startup baseline; saved dashboard overrides take precedence. Environment edits require
-container recreation or a native server restart, as described below.
+startup baseline. Saved dashboard overrides take precedence. After editing the file,
+[apply the changes](#apply-changes-and-check-the-result). For an existing stack, keep
+its vector width when the model supports it. For example, `text-embedding-3-large`
+accepts `LOOM_EMBEDDING_DIM=384` on the released stack as well as the 3072 below.
 
 ### OpenAI for both roles
 
@@ -306,8 +316,6 @@ docker compose exec -T loom sh -c 'test -r "$GOOGLE_APPLICATION_CREDENTIALS"'
 
 #### Use Vertex AI for Ask AI
 
-Ask AI requires an authenticated deployment. For a local Compose stack, follow the
-[dashboard sign-in setup](quickstart.md#2-open-the-dashboard) to enable authentication.
 After all server replicas support Vertex AI for the assistant, add these settings
 alongside `LOOM_VERTEX_PROJECT` and `LOOM_VERTEX_LOCATION`. The assistant uses the
 deployment's Application Default Credentials. Restore the previous assistant settings
@@ -435,9 +443,13 @@ setting names the same model.
   listen beyond loopback (`OLLAMA_HOST=0.0.0.0`, with port 11434 closed to the network).
   Under the Helm chart with `networkPolicy.enabled`, add the server's port to
   `networkPolicy.extraEgress`.
-- **The assistant.** Configure its native provider and a verified price reference
-  separately; see [assistant setup](../operations/assistant.md). A missing price refuses
-  model calls rather than recording an unknown cost as zero.
+- **The assistant.** Configure its native provider separately; see [assistant
+  setup](../operations/assistant.md). With `LOOM_ASSISTANT_PROVIDER=local` on a server
+  you run, its answers cost nothing and need no price reference. Behind an inference
+  gateway (a workload token, userinfo in the base URL, a customer header, or a host
+  `LOOM_INFERENCE_GATEWAY_HOSTS` lists) the server may bill, so the assistant needs a
+  verified price reference in `LOOM_ASSISTANT_PRICE_MODEL`; a missing price refuses model
+  calls rather than recording an unknown cost as zero.
 - **Quality and speed.** Loom's prompts and thresholds are tuned on hosted models, and no
   published benchmark covers a local one, so treat a small model as a way to try Loom
   with no key or to keep everything on the machine, not as an equal: expect extraction,
@@ -785,36 +797,99 @@ the gateway's audience.
 ## Apply changes and check the result
 
 **Dashboard changes:** wait for Models & keys to report the active configuration. If a
-rebuild is running, follow its progress there; retry a failed job from the same page.
+rebuild is running, follow its progress there; retry or discard a failed job from the
+same page.
 Do not recreate containers to apply a dashboard change.
 
-**Environment changes only:** for the released stack, recreate the server container:
+### Environment changes on one server
 
-```bash
-docker compose --project-directory "$HOME/.loom" up -d --force-recreate loom
-docker compose --project-directory "$HOME/.loom" exec loom loom doctor
-curl -fsS http://localhost:7777/v1/health
-```
+Use this procedure when the environment controls the models. If you saved a setup
+in **Models & keys**, change the embedder there. A saved setup overrides the
+environment. Selecting **Use environment configuration** records the embedding
+settings at the time of the reset. If a later edit prevents startup because those
+settings differ, restore the environment used for the reset, recreate the server
+and change the model in **Models & keys**.
 
-Use your installation directory and port if different. Recreate the container: a plain
-`docker compose restart` does not reload its environment from `.env`. Native servers
-must restart with the updated environment. For the checkout stack, run
-`docker compose --env-file .env -f compose.yaml -f dev/docker-compose.dev.yml --profile bundled up -d --build --force-recreate loom`.
+Both Compose stacks compare the server's environment with a snapshot in ClickHouse.
+When the embedding settings differ, `config_drift` makes the server fail its readiness
+check and prevents it from taking the workers lease. Extraction waits. If you run
+multiple servers, follow [the replica procedure](../operations/replicas.md#configuration-drift).
 
-Health reports `fake_llm`, `fake_embedding`, `providers_degraded` and actionable
-`problems`. With both real providers configured, the fake flags should be false. This
-checks configuration and health; also save and retrieve a test fact and try an answer to
-confirm that your account can call the chosen models.
+1. **Recreate the server** to load the edited `.env`. A plain restart reuses the
+   container's environment. Keep the volumes and the original `LOOM_JWT_SECRET`.
+   For a native server, restart it with the edited environment.
 
-Changing the LLM or rotating an API key does not require rebuilding embeddings.
-Changing the embedding model does, even when its dimensions stay the same. For
-environment changes (rather than the dashboard workflow), existing
-memory, document, tracker and code indexes need their corresponding re-embedding or
-re-ingest procedures; `loom reembed` alone is not a universal rebuild of every index.
-If dimensions change, check the existing schema's vector constraints before applying
-the new configuration. Preserve your data and follow
-[maintenance](../operations/maintenance.md#re-embed-and-re-extract) and
-[code-index operations](../operations/code-index-operations.md).
+   ```bash
+   # Released stack
+   docker compose --project-directory "$HOME/.loom" up -d --no-deps --force-recreate loom
+
+   # Or, from the checkout
+   docker compose --env-file .env -f compose.yaml -f dev/docker-compose.dev.yml --profile bundled up -d --no-deps --force-recreate loom
+   ```
+
+2. **Check what differs.** Start here if the container already reports `config_drift`
+   or `workers_lease_absent`. Use your installation directory and port if different.
+
+   ```bash
+   curl -sS http://localhost:7777/v1/health | jq '{deployment_config, fake_embedding, fake_llm, providers_degraded, problems}'
+   ```
+
+   If you only changed the LLM or rotated a working API key, skip publication and
+   re-embedding. Adding a missing embedding key can switch the server from the fake
+   embedder to the configured model without drift. If `fake_embedding` changed from
+   true to false and there is no drift, skip publication and rebuild the stored
+   vectors in step 4.
+   If an unexpected setting differs, especially `LOOM_JWT_SECRET`, restore it and
+   recreate the container.
+
+   For `coded_width_mismatch`, check which [coded columns](../operations/maintenance.md#re-embed-and-re-extract)
+   the report names. Each needs a model that can emit its stored width.
+
+   - For a routed code table, correct its label's `dim` in `LOOM_CODE_VECTOR_TABLES`
+     and check the model for that label. The main embedding model can stay as configured.
+   - For a column the main model writes, restore the original embedding settings.
+     **Settings → Models & keys** can rebuild at another width only when local
+     MergeTree tables already hold vectors. An empty installation skips the rebuild,
+     and shared or replicated tables with vectors refuse it.
+
+   Recreate the container and check the widths again before publishing.
+
+3. **Publish an intentional embedding change** from inside the recreated server.
+   Skip this step if there is no drift. Publish only if the differences match your
+   edit. Publication replaces the entire snapshot. The server checks it again on its next
+   heartbeat and can then take the workers lease.
+
+   ```bash
+   # Released stack
+   docker compose --project-directory "$HOME/.loom" exec loom loom deployment publish --yes
+
+   # Or, from the checkout
+   docker compose --env-file .env -f compose.yaml -f dev/docker-compose.dev.yml exec loom loom deployment publish --yes
+   ```
+
+4. **Check readiness and rebuild stored vectors.** Wait for the readiness probe
+   to return HTTP 200 and check that `config_drift` clears. Verify that
+   `fake_embedding` is false when you selected a real embedder. Publishing alone
+   leaves existing vectors unchanged, even when the model width stays the same.
+
+   ```bash
+   curl -fsS http://localhost:7777/v1/health/ready
+
+   # Released stack
+   docker compose --project-directory "$HOME/.loom" exec loom loom reembed
+
+   # Or, from the checkout
+   docker compose --env-file .env -f compose.yaml -f dev/docker-compose.dev.yml exec loom loom reembed
+   ```
+
+   `loom reembed` calls the provider for memory, entity and conversation vectors
+   labeled with a different model ID. It can incur charges. Use a distinct model ID
+   for a different embedding space. The [tracker worker](../architecture/llm-architecture.md#changing-the-embedder)
+   re-embeds tracker items separately. [Rechunk documents](../operations/maintenance.md#re-embed-and-re-extract)
+   and [rebuild the code index](../operations/code-index-operations.md) if you use them.
+
+Check health again, save and retrieve a test fact and try an answer to confirm that
+your account can call the chosen models.
 
 ### Diagnose silent model or provider failures
 

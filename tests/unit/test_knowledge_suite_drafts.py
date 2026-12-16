@@ -68,7 +68,7 @@ class _Tables:
         rows = [r for r in self.revisions if r["suite"] == suite]
         return max(rows, key=lambda r: r["revision"]) if rows else None
 
-    async def heads(self, org: str, namespace: str) -> list[dict[str, Any]]:
+    async def heads(self, org: str, namespace: str, **_: Any) -> list[dict[str, Any]]:
         newest = [self._newest(s) for s in sorted({r["suite"] for r in self.revisions})]
         return [r for r in newest if r]
 
@@ -82,8 +82,8 @@ class _Tables:
         rows = [r for r in self.revisions if (r["suite"], r["revision"]) == (suite, revision)]
         return rows[0] if rows else None
 
-    async def insert_row(self, row: dict[str, Any]) -> None:
-        self.revisions.append({**row, "written_at": AT})
+    async def insert_revisions(self, rows: list[dict[str, Any]]) -> None:
+        self.revisions.extend({**row, "written_at": AT} for row in rows)
 
     async def insert_rows(self, rows: list[dict[str, Any]]) -> None:
         for row in rows:
@@ -113,9 +113,10 @@ class _Tables:
 @pytest.fixture
 def tables(monkeypatch: pytest.MonkeyPatch) -> _Tables:
     held = _Tables()
-    for name in ("heads", "head", "insert_row"):
-        monkeypatch.setattr(suites_app.repo, name, getattr(held, name))
-    monkeypatch.setattr(drafts_app.suites_repo, "selections", held.selections)
+    for name in ("heads", "head"):
+        monkeypatch.setattr(suites_app.suite_stores.suites_repo, name, getattr(held, name))
+    monkeypatch.setattr(suites_app.suite_stores.suites_repo, "insert_rows", held.insert_revisions)
+    monkeypatch.setattr(drafts_app.suite_stores.suites_repo, "selections", held.selections)
     for name in ("insert_rows", "pending", "pending_counts", "pending_ids"):
         monkeypatch.setattr(store, name, getattr(held, name))
 
@@ -288,23 +289,29 @@ def _row(
     case_id: str, at: str, *, content: str = "{}", suite: str = "billing", ns: str = "ns"
 ) -> str:
     return (
-        "INSERT INTO loom.knowledge_suite_drafts VALUES "
+        "INSERT INTO loom.knowledge_suite_drafts (org, namespace, suite, case_id, content, "
+        "drafted_by, drafted_at) VALUES "
         f"('o', '{ns}', '{suite}', '{case_id}', '{content}', 'process:sa:agent', '{at}')"
     )
 
 
 def _revision(revision: int, case_ids: list[str], *, suite: str = "billing") -> str:
     return (
-        "INSERT INTO loom.knowledge_suites VALUES "
+        "INSERT INTO loom.knowledge_suites (org, namespace, suite, revision, memory_keys, "
+        "memory_key_prefixes, case_ids, case_kinds, cases, written_by, written_at) VALUES "
         f"('o', 'ns', '{suite}', {revision}, ['k'], [], {case_ids}, "
         f"{['expect'] * len(case_ids)}, '[]', 'human:lead', '2026-10-21 10:00:00.000')"
     )
 
 
-@needs_clickhouse
-def test_a_draft_is_pending_until_taken_or_dismissed() -> None:
-    day = "2026-10-22 09:0{}:00.000"
-    local = LocalCH(
+_DAY = "2026-10-22 09:0{}:00.000"
+
+
+def _seeded(*more: str) -> LocalCH:
+    """Two suites of `ns`, each with one pending draft, beside drafts that were
+    dismissed or taken and a draft of another namespace; then `more`."""
+    day = _DAY
+    return LocalCH(
         ddl("knowledge_suites"),
         ddl("knowledge_suite_drafts"),
         _row("draft-aaaaaaaaaaa1", day.format(1), content='{"p":"first"}'),
@@ -325,7 +332,13 @@ def test_a_draft_is_pending_until_taken_or_dismissed() -> None:
         _revision(1, ["draft-aaaaaaaaaaa1"], suite="shipping"),
         _row("draft-bbbbbbbbbbb1", day.format(1), suite="shipping"),
         _row("draft-cccccccccccc", day.format(1), ns="other"),
+        *more,
     )
+
+
+@needs_clickhouse
+def test_a_draft_is_pending_until_taken_or_dismissed() -> None:
+    local = _seeded()
     pending = asyncio.run(store.pending("o", "ns", "billing", ch=local))
     assert [(r["case_id"], r["content"], r["drafted_by"]) for r in pending] == [
         ("draft-aaaaaaaaaaa1", '{"p":"first"}', "process:sa:agent")
@@ -339,6 +352,53 @@ def test_a_draft_is_pending_until_taken_or_dismissed() -> None:
     ]
     named = asyncio.run(store.pending("o", "ns", "billing", every[1:], ch=local))
     assert named == []
+
+
+@needs_clickhouse
+def test_the_suites_with_pending_drafts_come_oldest_draft_first_with_the_whole_count() -> None:
+    """Fails when a dismissed or a taken draft counts for its suite, when the suites
+    leave the order of their oldest pending draft, when the total is the page's and not
+    the namespace's, or when another namespace's suite is read."""
+    # A second pending draft of `shipping`, filed before every other draft.
+    local = _seeded(_row("draft-bbbbbbbbbbb2", _DAY.format(0), suite="shipping"))
+    rows = asyncio.run(store.pending_suites("o", "ns", limit=10, ch=local))
+    assert [(r["suite"], int(r["pending"]), int(r["total"])) for r in rows] == [
+        ("shipping", 2, 2),
+        # Of its six drafts one is pending: three are dismissed and two were taken.
+        ("billing", 1, 2),
+    ]
+    assert [str(r["oldest_at"])[:19] for r in rows] == [
+        "2026-10-22 09:00:00",
+        "2026-10-22 09:01:00",
+    ]
+    assert [set(r) for r in rows] == [{"suite", "pending", "oldest_at", "total"}] * 2
+    # The total is the namespace's, whatever the page holds.
+    first = asyncio.run(store.pending_suites("o", "ns", limit=1, ch=local))
+    assert [(r["suite"], int(r["total"])) for r in first] == [("shipping", 2)]
+    # Two suites whose oldest drafts were filed together are ordered by name.
+    tied = _seeded()
+    assert [
+        r["suite"] for r in asyncio.run(store.pending_suites("o", "ns", limit=10, ch=tied))
+    ] == [
+        "billing",
+        "shipping",
+    ]
+    other = asyncio.run(store.pending_suites("o", "other", limit=10, ch=local))
+    # The other namespace's draft is of the suite its row names, and none of `ns`.
+    assert [(r["suite"], int(r["pending"]), int(r["total"])) for r in other] == [("billing", 1, 1)]
+    assert asyncio.run(store.pending_suites("o", "none", limit=10, ch=local)) == []
+
+
+def test_the_read_of_suites_with_pending_drafts_selects_no_draft_text() -> None:
+    """Fails when the statement selects `content`, the column that holds a draft's
+    text, or binds the scope or the limit into its text."""
+    ch = RecordingCH().on("FROM loom.knowledge_suite_drafts", [])
+    assert asyncio.run(store.pending_suites("o", "ns", limit=7, ch=ch)) == []
+    (sent,) = ch.statements("FROM loom.knowledge_suite_drafts")
+    assert sent.params == {"org": "o", "ns": "ns", "lim": 7}
+    assert "content" not in sent.sql.replace("empty(content)", "")
+    assert sent.sql.count("empty(content)") == 1
+    assert sent.sql.endswith("ORDER BY oldest_at, suite LIMIT {lim:UInt32}")
 
 
 def test_a_full_draft_tray_refuses_a_draft(tables: _Tables) -> None:
@@ -356,6 +416,39 @@ def test_a_full_draft_tray_refuses_a_draft(tables: _Tables) -> None:
     assert _publish(1, [_case(), _case(ids[1])]).written is True
     assert DRAFT_ID.fullmatch(_add().case_id)
     assert _list().suites[0].pending_drafts == domain.MAX_PENDING_DRAFTS
+
+
+def test_a_draft_stores_a_report_origin_in_the_run_position(tables: _Tables) -> None:
+    """Fails when a draft stores a report under a key of its own, which a publish by a
+    build that knows only runs would drop, or stores an entry that names no run and no
+    report."""
+    report = "0123456789abcdef0123456789abcdef"
+    in_run_position = [
+        {"namespace": "team", "run_id": "report:" + report},
+        {"namespace": "team", "run_id": "run-1"},
+    ]
+    _publish(0)
+    sent = [{"namespace": "team", "report_id": report}, {"namespace": "team", "run_id": "run-1"}]
+    draft_id = _add(_draft(origin=[*sent, sent[0]])).case_id
+    assert json.loads(tables.drafts[0]["content"])["origin"] == in_run_position
+    assert "report_id" not in tables.drafts[0]["content"]
+    # the rules of a published case's entry, naming the draft
+    one = r"`case`: an `origin` entry names a run .* exactly one"
+    for entry, names in (
+        ({"namespace": "team"}, one),
+        ({**sent[0], "run_id": "run-1"}, one),
+        (
+            {"namespace": "team", "run_id": "report:" + report},
+            r"`case`: a `run_id` cannot start with `report:`",
+        ),
+    ):
+        with pytest.raises(ValidationError, match=names):
+            _add(_draft(origin=[entry]))
+    assert len(tables.drafts) == 1
+    # a publish that takes the draft keeps the report where the drafter stored it
+    assert _publish(1, [_case(), _case(draft_id)]).written is True
+    by_id = {c["case_id"]: c for c in json.loads(tables.revisions[-1]["cases"])}
+    assert by_id[draft_id]["origin"] == in_run_position
 
 
 def test_a_taken_draft_keeps_the_origin_its_drafter_stored(
@@ -379,7 +472,7 @@ def test_a_taken_draft_keeps_the_origin_its_drafter_stored(
     [draft] = out.drafts
     assert (draft.case_id, draft.case.case_id) == (draft_id, draft_id)
     assert (draft.drafted_by, draft.drafted_at) == ("process:sa:agent", AT)
-    assert [o.model_dump() for o in draft.case.origin] == origin[:1]
+    assert [o.model_dump() for o in draft.case.origin] == [{**origin[0], "report_id": ""}]
     assert "private" not in out.model_dump_json() and "run-3" not in out.model_dump_json()
     assert [s.pending_drafts for s in _list().suites] == [1]
     # no revision holds a draft, and a read that names a revision serves none
@@ -593,8 +686,11 @@ def test_only_get_and_the_origin_read_of_a_publish_select_draft_text(
     head = {
         "suite": "billing",
         "revision": 1,
+        "required": 0,
         "memory_keys": ["billing/refunds"],
         "memory_key_prefixes": [],
+        "source_uris": [],
+        "source_uri_prefixes": [],
         "case_kinds": ["expect"],
         "cases": domain.canonical([{**_case(), "withdrawn": "", "origin": []}]),
         "written_by": "human:lead@example.com",

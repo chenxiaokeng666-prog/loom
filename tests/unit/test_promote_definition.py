@@ -372,6 +372,20 @@ async def test_a_name_another_shared_definition_holds_is_refused(store: dict[str
     assert len(store["written"]) == 1
 
 
+async def test_a_promotion_under_a_held_name_is_refused_whatever_scope_it_declares(
+    store: dict[str, Any],
+) -> None:
+    """One definition per name is governed in a namespace: a declared `applies_to`
+    separates two claims in a dispute and lets no second promotion through."""
+    store["shared"] = {
+        "definition/revenue": {"term": "Annual Recurring Revenue", "applies_to": {"team": "Sales"}}
+    }
+    scoped = {**VALUE, "applies_to": {"team": "Finance"}}
+    store["row"] = _row(value=scoped)
+    code = await _refusal(store, approved_sha256=served_content_sha256(scoped))
+    assert code == "DEFINITION_NAME_TAKEN"
+
+
 async def test_the_ceiling_refuses_a_new_key_but_not_a_revision(
     store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -689,6 +703,7 @@ async def test_lineage_matches_no_candidate_by_time_for_a_definition(
 ) -> None:
     from server.memory.api.models_graph import MemoryLineageInput
     from server.memory.app import dedup
+    from server.memory.store import learnings as learnings_repo
 
     async def fetch(*_a: Any, **_k: Any) -> dict[str, Any]:
         return {
@@ -708,7 +723,7 @@ async def test_lineage_matches_no_candidate_by_time_for_a_definition(
         raise AssertionError("a definition records no candidate to match by time")
 
     monkeypatch.setattr(shared, "fetch_shared", fetch)
-    monkeypatch.setattr(shared, "find_candidate_for_promotion", by_time)
+    monkeypatch.setattr(learnings_repo, "find_candidate_for_promotion", by_time)
     out = await dedup.handle_memory_lineage(
         MemoryLineageInput(org="o", namespace="n", agent="-", memory_key=KEY)
     )

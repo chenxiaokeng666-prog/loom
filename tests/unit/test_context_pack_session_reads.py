@@ -6,16 +6,19 @@ token's ceiling). The namespace and user bounds are the search's own."""
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 from types import SimpleNamespace as NS
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from server.auth.context import current_auth, set_current_auth
 from server.auth.jwt import AuthInfo
 from server.core.errors import AuthInsufficientError, IdentityIncompleteError
 from server.identity.domain.read_scope import pin_read_filters
 from server.memory.api.models_context import ContextPackInput
+from server.memory.api.models_search import MemorySearchOutput
 from server.memory.api.ops_context import context_pack
 from server.memory.app.context_pack import handle_context_pack
 from server.memory.app.search.sql import _read_scope_where
@@ -66,14 +69,14 @@ def _install(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
                 temporal_anchor="",
                 valid_at="",
                 memory_type="semantic",
-                tags=[],
+                _row_tags=(),
             )
             for ns, user, session, key, text in _ROWS
             if ns == scoped.namespace
             and scoped.user_id in (None, user)
             and scoped.session_id in (None, session)
         ]
-        return NS(
+        return MemorySearchOutput.model_construct(
             results=hits,
             abstain=False,
             abstain_reason="",
@@ -143,6 +146,18 @@ def test_a_named_user_still_reads_only_that_users_rows(monkeypatch: pytest.Monke
     assert "fix/a" in body and "fix/b" in body
     assert "fix/c" not in body, "another user's row"
     assert "fix/d" not in body, "another namespace's row"
+
+
+def test_the_keys_a_caller_holds_go_to_the_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The search drops them before it cuts its hits (`_drop_excluded_keys`), so the pack
+    names them to it and trims nothing itself."""
+    seen = _install(monkeypatch)
+    _pack(exclude_keys=["repo:abc/test-cost/pytest"])
+    _pack()
+    assert [s.exclude_keys for s in seen] == [["repo:abc/test-cost/pytest"], []]
+    # The search's own bound, so the pack never hands it a list it refuses.
+    with pytest.raises(ValidationError):
+        _pack(exclude_keys=[f"k{i}" for i in range(201)])
 
 
 @pytest.mark.parametrize(
@@ -233,14 +248,26 @@ def _procedure_rows(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
     seen: list[Any] = []
 
     async def _search(input: Any) -> Any:
-        return NS(results=[NS(namespace="ns", memory_key="p:deploy", similarity=0.9)])
+        return MemorySearchOutput.model_construct(
+            results=[NS(namespace="ns", memory_key="p:deploy", similarity=0.9)]
+        )
 
     async def _rows(ident: Any, keys: list[str], **kw: Any) -> list[Any]:
         seen.append(ident)
         open_session = ident.session_id == "*" or (ident.agent == "*" and ident.session_id == "-")
         if not (open_session or ident.session_id == "s-a"):
             return []
-        return [NS(memory_key=k, value=_value("deploy"), expires_at=None) for k in keys]
+        return [
+            NS(
+                memory_key=k,
+                value=_value("deploy"),
+                expires_at=None,
+                tags=[],
+                session_id="s-a",
+                created_at=datetime(2026, 9, 1),
+            )
+            for k in keys
+        ]
 
     monkeypatch.setattr("server.memory.app.search.handle_memory_search", _search)
     monkeypatch.setattr("server.memory.store.get_many_by_keys", _rows)

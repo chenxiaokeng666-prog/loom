@@ -68,7 +68,7 @@ class Fake:
         row = self.watches.get((org, ns, sha, inbox))
         return None if row is None or row.is_deleted else row
 
-    async def pending_watches(self, *, limit=5000):
+    async def pending_watches(self, *, limit=5000, refused=()):
         rows = [r for r in self.watches.values() if not r.is_deleted]
         return [r for r in rows if r.delivered_at is None][:limit]
 
@@ -191,6 +191,28 @@ async def test_watch_then_the_pass_once_covered_emits_one_event(
     # a second pass has nothing pending and emits nothing
     got = await code_coverage_notify.run_pass()
     assert (got.pending, got.emitted) == (0, 0) and len(fake.events) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_workers_pod_delivers_only_the_watches_of_its_shards_entries(
+    fake: Fake, history: tuple[str, list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In Postgres mode another workers pod holds this entry's mirror: it delivers."""
+    from server.code.app.index import shards
+
+    _, (a, b, c) = history
+    fake.set_heads(fast=c, clang=c)
+    fake.watches[(ORG, NS, b, INBOX)] = svc.new_watch(ORG, NS, b, INBOX, "bot")
+    asked: list[list[tuple[str, str]]] = []
+
+    async def theirs(pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        asked.append(list(pairs))
+        return []
+
+    monkeypatch.setattr(shards, "owned_namespaces", theirs)
+    got = await code_coverage_notify.run_pass()
+    assert (got.pending, got.delivered) == (0, 0) and not fake.events
+    assert asked == [[(ORG, NS)]]
 
 
 @pytest.mark.asyncio

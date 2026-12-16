@@ -12,7 +12,11 @@ use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 
 use crate::client::{pacing_delay, request_id, send};
+use crate::session_protection::{decode_answer, Unchecked};
 use crate::{ApiError, CallFailure, CallMetadata, CallOptions, CallResult, Client, Error};
+
+/// The route that serves a stored document's own bytes.
+const DOCUMENT_PATH: &str = "/v1/knowledge.download";
 
 #[derive(Clone, Debug)]
 enum Body {
@@ -142,6 +146,101 @@ impl Client {
         request: RouteRequest,
         options: CallOptions,
     ) -> Result<CallResult<RouteResponse>, CallFailure> {
+        self.route_response(request, options, false).await
+    }
+
+    /// Read a route's whole answer. `decoded` says the caller decodes the body as
+    /// JSON. A client with a session protection store checks the body first: always
+    /// when the caller decodes it, the media type names JSON or the document route
+    /// answered anything but 200; never for a document the route served with 200,
+    /// which carries no mark; and an event stream read whole is refused.
+    async fn route_response(
+        &self,
+        request: RouteRequest,
+        options: CallOptions,
+        decoded: bool,
+    ) -> Result<CallResult<RouteResponse>, CallFailure> {
+        let route = request
+            .path
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let document = route == DOCUMENT_PATH;
+        let CallResult {
+            data: (response, _permit),
+            metadata,
+        } = self
+            .open_route(request, options, HeaderMap::new(), None, None)
+            .await?;
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let withheld = |error, metadata: CallMetadata| {
+            log::error!(target: "clickhouse_loom", "{route} session_protection status={status} attempts={} rid={}", metadata.attempts, metadata.request_id);
+            CallFailure {
+                error,
+                metadata: Some(Box::new(metadata)),
+            }
+        };
+        // From the head until the body is in hand, a dropped request marks the store.
+        let mut unchecked = Unchecked::armed(self.protection.as_ref());
+        let read = response.bytes().await;
+        unchecked.disarm();
+        let bytes = match read {
+            Ok(bytes) => bytes.to_vec(),
+            Err(error) => {
+                return Err(match self.unobserved().await {
+                    Some(error) => withheld(error, metadata),
+                    None => CallFailure {
+                        error: Error::Transport(error.without_url()),
+                        metadata: Some(Box::new(metadata)),
+                    },
+                });
+            }
+        };
+        if let Some(protection) = &self.protection {
+            let media_type = headers
+                .get(CONTENT_TYPE)
+                .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+                .unwrap_or_default();
+            let media_type = media_type
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let checked = if document && status == 200 {
+                Ok(())
+            } else if media_type == "text/event-stream" {
+                Err(protection.refuse().await)
+            } else if decoded || document || media_type.contains("json") {
+                protection.observe(status, &bytes).await
+            } else {
+                Ok(())
+            };
+            if let Err(error) = checked {
+                return Err(withheld(error, metadata));
+            }
+        }
+        Ok(CallResult {
+            data: RouteResponse {
+                status,
+                headers,
+                bytes,
+            },
+            metadata,
+        })
+    }
+
+    pub(crate) async fn open_route(
+        &self,
+        request: RouteRequest,
+        options: CallOptions,
+        headers: HeaderMap,
+        stream_limit: Option<usize>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<CallResult<(reqwest::Response, Option<crate::run::RunPermit>)>, CallFailure> {
+        let permit = self.run_permit()?;
         options.validate(false)?;
         let RouteRequest {
             method,
@@ -181,7 +280,10 @@ impl Client {
         let mut replacement = None;
         let mut last_metadata = None;
         loop {
-            let builder = self.http.request(method.clone(), url.clone());
+            let builder = self
+                .http
+                .request(method.clone(), url.clone())
+                .headers(headers.clone());
             let builder = match &body {
                 Body::Empty => builder,
                 Body::Json(value) => builder.json(value),
@@ -199,12 +301,25 @@ impl Client {
             };
             let token = match replacement.take() {
                 Some(token) => token,
-                None => self.auth.token().await.map_err(|error| CallFailure {
+                None => before_deadline(self.auth.token(), deadline)
+                    .await
+                    .map_err(|error| CallFailure {
+                        error,
+                        metadata: last_metadata.take(),
+                    })?,
+            };
+            // Every route request counts as session content, on every attempt.
+            if let Err(error) = self.automatic_allowed(true).await {
+                return Err(CallFailure {
                     error,
                     metadata: last_metadata.take(),
-                })?,
+                });
+            }
+            let request = if stream_limit.is_some() {
+                self.identified_untimed(builder, &request_id, &token)
+            } else {
+                self.identified(builder, &request_id, options.timeout, &token)
             };
-            let request = self.identified(builder, &request_id, options.timeout, &token);
             attempts += 1;
             let mut metadata = CallMetadata::new(&request_id, attempts);
             log::debug!(target: "clickhouse_loom", "{route} attempt={attempts} rid={request_id}");
@@ -215,16 +330,94 @@ impl Client {
                     metadata: Some(Box::new(metadata)),
                 }
             };
-            let (status, headers, bytes) = match send(request, &mut metadata).await {
-                Ok((status, headers, response)) => match response.bytes().await {
-                    Ok(bytes) => (status, headers, bytes.to_vec()),
-                    Err(error) => return Err(transport(error, metadata)),
-                },
-                Err(error) => return Err(transport(error, metadata)),
+            let response_started = tokio::time::Instant::now();
+            let sent = if stream_limit.is_some() {
+                tokio::time::timeout(
+                    remaining(self.timeout, deadline),
+                    send(request, &mut metadata),
+                )
+                .await
+                .map_err(|_| CallFailure {
+                    error: Error::Timeout,
+                    metadata: Some(Box::new(metadata.clone())),
+                })?
+            } else {
+                send(request, &mut metadata).await
             };
+            let (status, headers, mut response) =
+                sent.map_err(|error| transport(error, metadata.clone()))?;
+            if status.as_u16() == 401 {
+                self.auth.reject(&token);
+            }
+            if status.as_u16() < 400 {
+                log::info!(target: "clickhouse_loom", "{route} status={} elapsed_ms={} attempts={attempts} rid={request_id}", status.as_u16(), started.elapsed().as_millis());
+                return Ok(CallResult {
+                    data: (response, permit),
+                    metadata,
+                });
+            }
+            // While the refusal's body is read, a dropped request marks the store.
+            let mut unchecked = Unchecked::armed(self.protection.as_ref());
+            let body = async {
+                Ok::<_, CallFailure>(if let Some(limit) = stream_limit {
+                    // Headers and the entire error body share one response budget.
+                    tokio::time::timeout(
+                        remaining(
+                            self.timeout.saturating_sub(response_started.elapsed()),
+                            deadline,
+                        ),
+                        async {
+                            let mut bytes = Vec::new();
+                            loop {
+                                let chunk = response
+                                    .chunk()
+                                    .await
+                                    .map_err(|error| transport(error, metadata.clone()))?;
+                                let Some(chunk) = chunk else { break };
+                                if chunk.len() > limit.saturating_sub(bytes.len()) {
+                                    return Err(CallFailure {
+                                        error: Error::Stream(
+                                            crate::AssistantStreamError::BodyLimit,
+                                        ),
+                                        metadata: Some(Box::new(metadata.clone())),
+                                    });
+                                }
+                                bytes.extend_from_slice(&chunk);
+                            }
+                            Ok(bytes)
+                        },
+                    )
+                    .await
+                    .map_err(|_| CallFailure {
+                        error: Error::Timeout,
+                        metadata: Some(Box::new(metadata.clone())),
+                    })??
+                } else {
+                    response
+                        .bytes()
+                        .await
+                        .map_err(|error| transport(error, metadata.clone()))?
+                        .to_vec()
+                })
+            }
+            .await;
+            unchecked.disarm();
+            // Checked before the body is read as an error or the request is resent.
+            let withheld = match &body {
+                Ok(bytes) => self.observed(status.as_u16(), bytes).await.err(),
+                Err(_) => self.unobserved().await,
+            };
+            if let Some(error) = withheld {
+                log::error!(target: "clickhouse_loom", "{route} session_protection status={} attempts={attempts} rid={request_id}", status.as_u16());
+                return Err(CallFailure {
+                    error,
+                    metadata: Some(Box::new(metadata)),
+                });
+            }
+            let bytes = body?;
             if status.as_u16() == 401 && !refreshed {
                 refreshed = true;
-                match self.auth.refresh(&token).await {
+                match before_deadline(self.auth.refresh(&token), deadline).await {
                     Ok(Some(token)) => {
                         replacement = Some(token);
                         last_metadata = Some(Box::new(metadata));
@@ -239,17 +432,6 @@ impl Client {
                     }
                 }
             }
-            if status.as_u16() < 400 {
-                log::info!(target: "clickhouse_loom", "{route} status={} elapsed_ms={} attempts={attempts} rid={request_id}", status.as_u16(), started.elapsed().as_millis());
-                return Ok(CallResult {
-                    data: RouteResponse {
-                        status: status.as_u16(),
-                        headers,
-                        bytes,
-                    },
-                    metadata,
-                });
-            }
             let mut error = ApiError::from_response(status.as_u16(), &headers, &bytes);
             error.request_id.get_or_insert_with(|| request_id.clone());
             if status.as_u16() == 429 && self.pacing {
@@ -259,7 +441,18 @@ impl Client {
                 );
                 if !delay.is_zero() {
                     log::warn!(target: "clickhouse_loom", "{route} status=429 wait_ms={} attempts={attempts} rid={request_id}", delay.as_millis());
-                    tokio::time::sleep(delay).await;
+                    before_deadline(
+                        async {
+                            tokio::time::sleep(delay).await;
+                            Ok(())
+                        },
+                        deadline,
+                    )
+                    .await
+                    .map_err(|error| CallFailure {
+                        error,
+                        metadata: Some(Box::new(metadata.clone())),
+                    })?;
                     paced += delay;
                     last_metadata = Some(Box::new(metadata));
                     continue;
@@ -292,19 +485,20 @@ impl Client {
         request: RouteRequest,
         options: CallOptions,
     ) -> Result<CallResult<T>, CallFailure> {
+        let client = self.admitted_client()?;
         let route = request
             .path
             .split(['?', '#'])
             .next()
             .unwrap_or_default()
             .to_owned();
-        let CallResult { data, metadata } = self.request_with_options(request, options).await?;
+        let CallResult { data, metadata } = client.route_response(request, options, true).await?;
         let source = if data.bytes.is_empty() {
             &b"{}"[..]
         } else {
             &data.bytes[..]
         };
-        match serde_json::from_slice(source) {
+        match decode_answer(source) {
             Ok(data) => Ok(CallResult { data, metadata }),
             Err(source) => {
                 log::error!(target: "clickhouse_loom", "{route} invalid_response status={} attempts={} rid={}", data.status, metadata.attempts, metadata.request_id);
@@ -317,6 +511,25 @@ impl Client {
                 })
             }
         }
+    }
+}
+
+fn remaining(timeout: Duration, deadline: Option<tokio::time::Instant>) -> Duration {
+    deadline.map_or(timeout, |deadline| {
+        timeout.min(deadline.saturating_duration_since(tokio::time::Instant::now()))
+    })
+}
+
+async fn before_deadline<T>(
+    future: impl std::future::Future<Output = Result<T, Error>>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<T, Error> {
+    if let Some(deadline) = deadline {
+        tokio::time::timeout_at(deadline, future)
+            .await
+            .map_err(|_| Error::Timeout)?
+    } else {
+        future.await
     }
 }
 

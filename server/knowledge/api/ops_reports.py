@@ -47,16 +47,20 @@ knowledge_reports_get = Operation(
     required_role=Role.VIEWER,
 )
 
-# Admin: the queue names other people's reports. Not idempotent, so its answer never
-# enters the replay cache, which would serve mirrored addresses without their proofs.
+# Viewer: the handler serves every report to an admin and a caller's own to anyone else,
+# each of which knowledge.reports.get already serves them. Idempotent and read-only: it
+# writes nothing. `replays=False`: a replayed page would serve mirrored addresses without
+# their proofs, and the flag keeps the answer out of the replay cache whatever the op's
+# role floor or audit flag becomes.
 knowledge_reports_list = Operation(
     name="knowledge.reports.list",
     maturity="experimental",
     input_model=KnowledgeReportsListInput,
     output_model=KnowledgeReportsListOutput,
     handler=handle_knowledge_reports_list,
-    idempotent=False,
-    required_role=Role.ADMIN,
+    idempotent=True,
+    replays=False,
+    required_role=Role.VIEWER,
 )
 
 knowledge_reports_update = Operation(

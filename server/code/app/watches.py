@@ -26,7 +26,7 @@ from typing import Any
 from server.code.domain.coverage_watch import CoverageWatch
 from server.code.domain.index.state import IndexState
 from server.code.store import coverage_watches as repo
-from server.core import leases
+from server.core import leases, org_registry
 from server.core.datetimes import naive_utc_now
 from server.core.errors import PreconditionFailedError
 from server.tasks.app.inboxes import next_version, server_version
@@ -161,10 +161,19 @@ async def deliver(watch: CoverageWatch, coverage: dict[str, Any]) -> tuple[bool,
 async def notify_once(*, limit: int = 5000) -> NotifyResult:
     """One pass: every pending watch, grouped by namespace with one state
     read per namespace; the covered ones are delivered."""
+    from server.code.app.index import shards
     from server.code.domain.index.repos import derived_once, repo_for_namespace
     from server.code.store.index import CodeRepo
 
-    watches = await repo.pending_watches(limit=limit)
+    refused = await org_registry.work_refused()
+    if refused is None:  # a shut cell gate: nothing may be taken
+        return NotifyResult(pending=0)
+    watches = await repo.pending_watches(limit=limit, refused=refused)
+    watches = [w for w in watches if org_registry.takes_work(w.org, refused)]
+    # A workers pod in Postgres mode delivers the watches of the entries its shard owns: a
+    # commit's coverage is judged against the entry's mirror, which that pod holds.
+    mine = set(await shards.owned_namespaces(sorted({(w.org, w.namespace) for w in watches})))
+    watches = [w for w in watches if (w.org, w.namespace) in mine]
     if not watches:
         return NotifyResult(pending=0)
     delivered = emitted = unknown = 0

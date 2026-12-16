@@ -104,6 +104,8 @@ def _planes(profile: mentor_rules.MentorProfile) -> list[MentorPlane]:
         "records": (int(f["records"]) > 0) if "records" in f else None,
         "graph": (int(f["entity_rows"]) > 0) if "entity_rows" in f else None,
         "conflicts": (int(f["conflicted_rows"]) > 0) if "conflicted_rows" in f else None,
+        # The profile reads no inbox, so the mentor cannot tell: inbox.list answers it.
+        "tasks": None,
     }
     out: list[MentorPlane] = []
     seen: set[str] = set()
@@ -121,6 +123,12 @@ def _planes(profile: mentor_rules.MentorProfile) -> list[MentorPlane]:
             )
         )
     return out
+
+
+async def _conflict_backlog(org: str, namespace: str) -> dict[str, dict[str, int]]:
+    from server.memory.app.conflicts_ops import conflict_backlog
+
+    return await conflict_backlog(org, namespace, ch=get_client(), op="mentor.brief") or {}
 
 
 async def _adoption(profile: mentor_rules.MentorProfile) -> list[MentorAdoption]:
@@ -170,6 +178,17 @@ async def _adoption(profile: mentor_rules.MentorProfile) -> list[MentorAdoption]
         MentorAdoption(code=code, shown_sessions=v[0], followed_sessions=v[1])
         for code, v in sorted(per_code.items(), key=lambda kv: (-kv[1][0], kv[0]))
     ]
+
+
+async def _named_keys(profile: mentor_rules.MentorProfile) -> dict[str, dict[str, str]]:
+    """The key and the key prefix two hints are about, read at each brief; a failed
+    read names none, noted."""
+    try:
+        return await svc.named_keys(profile)
+    except Exception as exc:  # noqa: BLE001 — the brief omits the names
+        log.warning("mentor key evidence read failed: %s", exc)
+        degradations.partial("mentor.brief", "keys_unread", exc)
+        return {}
 
 
 # What each rung counts, and what it does not show; the attribution rules are in
@@ -298,13 +317,14 @@ async def handle_mentor_brief(inp: MentorBriefInput) -> MentorBriefOutput:
             skipped=["profile: unavailable", *ladder.skipped],
             healthy=True,
         )
+    named = await _named_keys(profile)
     hints = [
         MentorHint(
             code=h.code,
             severity=h.severity,
             text=svc.named_for_caller(h.text),
             ops=list(h.ops),
-            evidence=dict(h.evidence),
+            evidence={**h.evidence, **named.get(h.code, {})},
             plane=mentor_rules.hint_plane(h.ops),
         )
         for h in profile.hints
@@ -318,6 +338,8 @@ async def handle_mentor_brief(inp: MentorBriefInput) -> MentorBriefOutput:
         sessions=profile.sessions,
         usage=dict(sorted(profile.usage.items(), key=lambda kv: (-kv[1], kv[0]))),
         planes=_planes(profile),
+        # Read here, not in the profile every call refreshes: the split names content hashes.
+        conflict_backlog=await _conflict_backlog(profile.org, profile.namespace),
         hints=hints,
         adoption=await _adoption(profile),
         usage_evidence=ladder.rungs,

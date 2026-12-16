@@ -15,10 +15,18 @@ from server.auth.reader_identity import ReaderIdentity
 from server.core import request_work
 from server.core.errors import AuthInsufficientError
 from server.knowledge.api.models_sources import KnowledgeSourceInspectInput
-from server.knowledge.app import connected_accounts, source_access, source_titles
+from server.knowledge.app import (
+    connected_accounts,
+    crawl_authority,
+    crawl_sources,
+    source_access,
+    source_titles,
+)
 from server.knowledge.app import sources as app
+from server.knowledge.domain.discussion import TurnMap
 from server.knowledge.domain.sources import KnowledgeSource
 from server.knowledge.store import connected_accounts as account_store
+from server.memory.app.decision_lineage import CascadeTally, SourceTally
 from server.operations.base import Role
 from tests.unit.ch_fake import RecordingCH
 
@@ -32,6 +40,13 @@ _PREPARE = source_access.prepare
 @pytest.fixture
 def world(monkeypatch):
     events = []
+    # The decisions mined from the source's documents: a read of the memory plane's own.
+    monkeypatch.setattr(
+        app.decision_lineage, "cascade_by_source", AsyncMock(return_value=CascadeTally())
+    )
+    monkeypatch.setattr(
+        app.decision_lineage, "source_decisions", AsyncMock(return_value=SourceTally())
+    )
     plan = SimpleNamespace(marked=True, failed=False, unread=False)
     src = KnowledgeSource(
         "acme",
@@ -55,7 +70,7 @@ def world(monkeypatch):
         return src
 
     async def states(*args):
-        assert args == ("acme", "team", ["notes"])
+        assert args == ("acme", "team", {"notes": SID})
         events.append("states")
         return {}
 
@@ -73,6 +88,7 @@ def world(monkeypatch):
                 0,
                 NOW,
                 SimpleNamespace(mirrored=True, check=AsyncMock(), fresh=lambda: True),
+                (MIRROR, "gdrive:file#native"),
             )
         ]
 
@@ -93,6 +109,23 @@ def world(monkeypatch):
         ),
     )
     monkeypatch.setattr(source_titles, "collect", AsyncMock(side_effect=titles))
+    # The turn map of the title's stored copy: a Meet export's markers.
+    meet = TurnMap("meeting", "meeting", NOW, "marker", None, "", "", (), (), (), False)
+
+    async def maps(org, keys, *, with_turns):
+        assert org == "acme" and keys == [(MIRROR, "gdrive:file#native", 0)]
+        assert not with_turns
+        events.append("maps")
+        return {keys[0]: meet}
+
+    monkeypatch.setattr(app.discussion_turns, "turn_maps_many", AsyncMock(side_effect=maps))
+    counts = {"turn": 0, "marker": 1, "section": 0, "pending": 0}
+    monkeypatch.setattr(app.discussion_turns, "precision_counts", AsyncMock(return_value=counts))
+    monkeypatch.setattr(
+        app.discussion_turns,
+        "precisions_of",
+        AsyncMock(return_value={"https://example.com/ordinary": "marker"}),
+    )
     return plan, src, events
 
 
@@ -104,7 +137,7 @@ async def inspect():
 
 async def test_mirror_source_inspection_checks_own_titles_after_public_registry_state(world):
     output = await inspect()
-    assert world[2] == ["prepare", "registry", "states", "titles"]
+    assert world[2] == ["prepare", "registry", "states", "titles", "maps"]
     assert output.name == "notes" and output.created_by == "owner"
     assert output.config == {}
     assert [doc.model_dump() for doc in output.documents] == [
@@ -113,9 +146,50 @@ async def test_mirror_source_inspection_checks_own_titles_after_public_registry_
             "title": "Notes",
             "source_revision": "r1",
             "ingested_at": NOW.isoformat(),
+            # A mirrored document names no upstream id: its source has no exclusion list.
+            "document_id": "",
+            "item_time": NOW.isoformat(),
+            "time_precision": "marker",
         }
     ]
+    # A mirror's counts are not shown: its documents are the checked sample.
+    assert output.time_precision_counts == {}
     app.store.source_documents.assert_not_awaited()
+
+
+async def test_an_unread_map_of_a_mirrored_title_leaves_its_turn_times_empty(world):
+    app.discussion_turns.turn_maps_many.side_effect = RuntimeError("private row or cause")
+    output = await inspect()
+    assert [(d.item_time, d.time_precision) for d in output.documents] == [("", "")]
+
+
+async def test_a_mirrored_source_with_no_checked_title_reads_no_turn_map(world):
+    source_titles.collect.side_effect = None
+    source_titles.collect.return_value = []
+    output = await inspect()
+    assert output.documents == [] and output.time_precision_counts == {}
+    app.discussion_turns.turn_maps_many.assert_not_awaited()
+
+
+async def test_an_export_the_reader_is_not_admitted_to_is_neither_listed_nor_counted(world):
+    """The mirror holds a second export, which the reader's check leaves out of the
+    titles: its map is not read, it is not listed, and no count reveals it."""
+    admitted = (MIRROR, "gdrive:file#native")
+    held = (MIRROR, "gdrive:other#native")
+    meet = TurnMap("meeting", "meeting", NOW, "marker", None, "", "", (), (), (), False)
+    stored = {(*admitted, 0): meet, (*held, 0): meet}
+
+    async def maps(org, keys, *, with_turns):
+        return {key: stored[key] for key in keys if key in stored}
+
+    app.discussion_turns.turn_maps_many.side_effect = maps
+    output = await inspect()
+    assert [d.source_uri for d in output.documents] == ["gdrive:file#native"]
+    assert output.time_precision_counts == {}
+    [[_org, keys], _kwargs] = app.discussion_turns.turn_maps_many.await_args
+    assert keys == [(*admitted, 0)]
+    app.discussion_turns.precision_counts.assert_not_awaited()
+    app.discussion_turns.precisions_of.assert_not_awaited()
 
 
 async def test_ordinary_source_inspection_keeps_its_existing_document_lookup(world, monkeypatch):
@@ -127,6 +201,11 @@ async def test_ordinary_source_inspection_keeps_its_existing_document_lookup(wor
     app.store.source_documents.assert_awaited_once_with("acme", "team", "source:notes")
     source_titles.collect.assert_not_awaited()
     assert world[2] == ["prepare", "states"]
+    # A namespace source's counts and each document's precision come from its own reads.
+    assert output.time_precision_counts == {"turn": 0, "marker": 1, "section": 0, "pending": 0}
+    assert [d.time_precision for d in output.documents] == ["marker"]
+    app.discussion_turns.precision_counts.assert_awaited_once_with("acme", "team", "source:notes")
+    app.discussion_turns.turn_maps_many.assert_not_awaited()
 
 
 async def test_denied_titles_do_not_expose_document_count_or_status(world):
@@ -143,12 +222,6 @@ async def test_source_title_cancellation_propagates(world):
     source_titles.collect.side_effect = asyncio.CancelledError()
     with pytest.raises(asyncio.CancelledError):
         await inspect()
-
-
-async def test_a_shared_mirrored_source_answers_no_evidence_state(world):
-    # The world's source holds a shared credential: only a connected source has an owner
-    # to answer the state to.
-    assert (await inspect()).permission_evidence == ""
 
 
 @pytest.fixture
@@ -314,3 +387,159 @@ async def test_the_evidence_state_adds_no_statement(owned, monkeypatch):
     # The plan's reads and the title read, once each: the state is read from that plan.
     for read in (owned.sources, owned.mirrors, owned.listings, owned.reader, owned.titles):
         read.assert_awaited_once()
+
+
+@pytest.fixture
+def administered(owned, monkeypatch):
+    """`owned`'s world as an administrator of the collection who owns no source reads
+    it: `grant` is the grant check on the source's namespace, and `register` replaces
+    the registered source and the rows the plan reads of it. A crawl source's operator
+    check refuses, so the administrator is shown none of its details."""
+    owned.caller.return_value = ("acme", "admin")
+    owned.grant = AsyncMock(return_value=True)
+    # The handler acts for the principal the plan was prepared for.
+    monkeypatch.setattr(app, "current_auth", source_access.current_auth)
+    monkeypatch.setattr(app.authz, "row_in_scope", owned.grant)
+    monkeypatch.setattr(source_access.settings, "knowledge_mirrored_sources_enabled", True)
+    monkeypatch.setattr(
+        crawl_sources, "require_operator", AsyncMock(side_effect=crawl_sources.unavailable())
+    )
+    monkeypatch.setattr(crawl_authority, "validate_indexed", AsyncMock())
+
+    def register(**changes):
+        src = replace(app._source_or_404.return_value, **changes)
+        app._source_or_404.return_value = app.store.latest_source.return_value = src
+        owned.sources.return_value = [
+            {
+                "namespace": "team",
+                "name": "notes",
+                "credential_mode": src.credential_mode,
+                "source_id": SID,
+                "owner_subject": src.owner_subject,
+            }
+        ]
+        owned.listings.return_value = [
+            {
+                "namespace": MIRROR,
+                "source_id": SID,
+                "started_at": NOW,
+                "crawl_generation": src.crawl_generation,
+            }
+        ]
+        return src
+
+    owned.register = register
+    return owned
+
+
+_UNOWNED = {"owner_subject": "", "connection_id": ""}
+
+
+async def test_an_administrator_reads_the_state_of_a_crawl_source(administered):
+    administered.register(credential_mode="crawl", **_UNOWNED)
+    seen = await inspect()
+    assert seen.permission_evidence == "fresh"
+    # Nothing else of the source is the administrator's: its selection is an operator's.
+    assert seen.items == [] and seen.created_by == "" and seen.owner_subject == ""
+    administered.titles.assert_not_awaited()
+    # One second past the bound the check holds no current listing and admits nobody.
+    administered.at = NOW + timedelta(seconds=3601)
+    assert (await inspect()).permission_evidence == "stale"
+
+
+async def test_an_administrator_reads_the_state_of_a_shared_permission_checked_source(
+    administered,
+):
+    administered.register(credential_mode="shared", **_UNOWNED)
+    seen = await inspect()
+    assert seen.access_rule.reader_policy == "source_permission_checked"
+    assert seen.permission_evidence == "fresh"
+    # Read from the plan the title sample used, after it.
+    administered.titles.assert_awaited_once()
+    administered.listings.return_value = []
+    assert (await inspect()).permission_evidence == "stale"
+
+
+async def test_an_administrator_gets_no_state_of_anothers_connected_source(administered):
+    seen = await inspect()
+    # The plan serves the source: its owner would read `fresh`, and that is the owner's.
+    administered.listings.assert_awaited_once()
+    assert seen.owner_subject == "owner" and not seen.owned_by_caller
+    assert seen.permission_evidence == ""
+    assert seen.items == [] and seen.config == {} and seen.created_by == ""
+    assert seen.sync.status == "" and seen.documents == []
+    administered.titles.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mode", ["connected", "shared", "crawl"])
+async def test_a_reader_gets_neither_the_owner_nor_the_state(administered, mode):
+    administered.grant.return_value = False
+    if mode != "connected":
+        administered.register(credential_mode=mode, **_UNOWNED)
+    seen = await inspect()
+    # The plan served the source all the while: an administrator would have read `fresh`.
+    administered.listings.assert_awaited_once()
+    administered.grant.assert_awaited_once_with("acme", "team", Role.ADMIN, hides_answer=False)
+    assert seen.owner_subject == "" and seen.permission_evidence == ""
+
+
+async def test_a_collection_wide_source_has_no_state(administered):
+    # Every reader of the namespace reads its copies: no listing decides anything.
+    administered.register(credential_mode="shared", access="namespace", **_UNOWNED)
+    seen = await inspect()
+    assert seen.access_rule.reader_policy == "collection_wide"
+    assert seen.permission_evidence == "" and seen.owner_subject == ""
+    administered.grant.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mode", ["connected", "shared", "crawl"])
+async def test_sign_in_off_serves_neither(administered, mode, monkeypatch):
+    # With sign-in off the grant check passes every caller, so it is never asked.
+    monkeypatch.setattr(source_access.settings, "auth_required", False)
+    if mode != "connected":
+        administered.register(credential_mode=mode, **_UNOWNED)
+    seen = await inspect()
+    assert seen.owner_subject == "" and seen.permission_evidence == ""
+    administered.grant.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mode", ["connected", "shared", "crawl"])
+async def test_a_call_that_carries_no_principal_serves_neither(administered, mode, monkeypatch):
+    # The grant check passes a call with no principal, so it is never asked.
+    monkeypatch.setattr(app, "current_auth", lambda: None)
+    if mode != "connected":
+        administered.register(credential_mode=mode, **_UNOWNED)
+    seen = await inspect()
+    assert seen.owner_subject == "" and seen.permission_evidence == ""
+    administered.grant.assert_not_awaited()
+
+
+async def test_serving_the_owner_to_an_administrator_marks_the_request(administered):
+    assert not request_work.mirror_marked()
+    assert (await inspect()).owner_subject == "owner"
+    # A marked request's stored arguments are masked, the owner's name among them.
+    assert request_work.mirror_marked()
+
+
+@pytest.mark.parametrize("mode", ["connected", "shared", "crawl"])
+async def test_no_mark_serves_neither(administered, mode):
+    if mode != "connected":
+        administered.register(credential_mode=mode, **_UNOWNED)
+    bag = request_work._current.set(None)
+    try:
+        seen = await inspect()
+    finally:
+        request_work._current.reset(bag)
+    assert seen.owner_subject == "" and seen.permission_evidence == ""
+    administered.grant.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mode", ["connected", "shared", "crawl"])
+async def test_an_unverifiable_grant_shows_neither(administered, mode):
+    administered.grant.side_effect = RuntimeError("private row or backend cause")
+    if mode != "connected":
+        administered.register(credential_mode=mode, **_UNOWNED)
+    seen = await inspect()
+    administered.grant.assert_awaited_once()
+    assert seen.name == "notes" and seen.access_rule.reader_policy == "source_permission_checked"
+    assert seen.owner_subject == "" and seen.permission_evidence == ""

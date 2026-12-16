@@ -1,14 +1,28 @@
 # Loom Go client
 
-The Go client for [ClickHouse Loom](https://loom.clickhouse.com/docs) uses only
-the standard library.
+The Go client for [ClickHouse Loom](https://loom.clickhouse.com/docs) uses
+`github.com/google/uuid` to generate request IDs and idempotency keys.
+
+This README describes the SDK in this source checkout. The module selected by
+`go get` can have fewer methods and retry options.
 
 ```bash
 go get github.com/ClickHouse/loom/sdk/go
 ```
 
+To use the retry options and grouped methods from your local checkout:
+
+```bash
+go mod edit -replace=github.com/ClickHouse/loom/sdk/go=/path/to/loom/sdk/go
+```
+
 The [Go SDK guide](https://loom.clickhouse.com/docs/reference/go-sdk) covers
 configuration, team access, and error handling.
+
+Requests use up to three ordinary attempts by default, with separate
+15-second budgets for backoff and HTTP 429 waiting. Replayable writes reuse
+their idempotency key across attempts. An append whose outcome is unknown
+is not automatically resent. See the guide for retry options and deadlines.
 
 ## Example
 
@@ -41,6 +55,21 @@ func main() {
 }
 ```
 
+`Set`, `Get`, `Search` and `Delete` on the client take the common inputs:
+`SetOptions{MemoryType, Tags}` and `SearchOptions{TopK, MemoryType, Tags}`.
+`Search` returns the hits and `Degraded`, one note for each fallback the answer
+was served from. Every other input is on the
+[grouped method](#grouped-operations), the past-time inputs (`known_as_of`,
+`as_of`, `as_of_basis`, `stated_dates_only`, `version`) and the review inputs
+(`reviewed_only`, `include_proposed`, `proposed`, `citations`) among them:
+
+```go
+out, err := c.Memory.Search(ctx, "deploy window", loom.WithInput(loom.MemorySearchInput{
+	KnownAsOf:    loom.Some("2030-01-01T09:00:00Z"),
+	ReviewedOnly: loom.Ptr(true),
+}))
+```
+
 ## List code repositories
 
 Run the [repository inventory example](examples/listrepos/main.go) from this
@@ -67,6 +96,18 @@ the operation name:
 See the [generated client](client.gen.go) for method signatures and the
 [generated models](wire/models.gen.go) for request and response fields.
 The `loom` package exports both.
+
+`loom.Config` has two session protection fields. `SessionProtection` is a store
+the application owns; with a store alone the client checks each answer for the
+`mirrored` mark and sends no declaration. With `DeclareSessionProtection` set as
+well, every request carries `X-Loom-Session-Protection: v1`, so a deployment
+with mirrored sources on answers a session-content operation such as
+`memory.set`, `knowledge.source.live` and the `knowledge.source.worker_*`
+methods. Without the declaration that deployment refuses the session-content
+operation with 409 `SESSION_PROTECTION_REQUIRED` and answers those methods
+`denied`. `DeclareSessionProtection` without a store fails every call before a
+request is sent. See
+[Declare session protection](https://loom.clickhouse.com/docs/reference/go-sdk#declare-session-protection).
 
 | What the operation needs     | Example                                                                            |
 | ---------------------------- | ---------------------------------------------------------------------------------- |
@@ -99,10 +140,40 @@ cd sdk/go
 go run ./examples/runbook
 ```
 
+## Label calls with a run
+
+`client.WithRun(runID)` returns a client that sends the `X-Loom-Run-Id` header
+on every call it makes, each attempt of a retried call included, so Loom lists
+what the run read. The header adds nothing to a request body and filters no
+read. The returned client shares the original's HTTP client, settings, and
+pacing state; the original stays unlabelled.
+
+```go
+run, err := client.Run.Begin(ctx, "triage issue 1234")
+if err != nil {
+	log.Fatal(err)
+}
+labelled := client.WithRun(run.RunID)
+hits, err := labelled.Search(ctx, "deploy window", nil)
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println(len(hits.Results))
+if _, err := labelled.Run.Complete(ctx, loom.RunCompleteInput{RunID: run.RunID, Status: "completed"}); err != nil {
+	log.Fatal(err)
+}
+```
+
+The id is trimmed with `strings.TrimSpace`. An id that is then empty, or that
+contains a character outside printable ASCII, sends no header: the calls run
+unlabelled, and none fails because of the label.
+
 ## Tests
 
 ```bash
 cd sdk/go && go test ./...
 ```
 
-The tests do not need a running Loom server.
+The tests do not need a running Loom server. The session protection vector test
+reads `sdk/testdata/` of this repository and is skipped where the module is used
+without it.
