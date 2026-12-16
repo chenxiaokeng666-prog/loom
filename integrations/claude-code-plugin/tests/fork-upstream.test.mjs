@@ -19,12 +19,12 @@ import {
   nameSlug,
   namesRemote,
   ownIndexed,
-  readCache,
   remoteAt,
   repoLookupOutcome,
   resolveIndexedRepo,
   scopeKey,
 } from "../lib/repo-scope.mjs";
+import { readCache } from "../lib/repo-due.mjs";
 import { matchNoteLine, notIndexedLine } from "../lib/session-start.mjs";
 import { repoIdentity, resolveRemote, resolveScope } from "../lib/loom-client.mjs";
 
@@ -131,6 +131,34 @@ test("a checkout whose origin is a fork and whose upstream is indexed resolves t
   assert.ok(fs.existsSync(cachePathFor(dir, tmp, { token: "t" })));
 });
 
+test("the branch pick: own branch, the server's default branch, the remote's HEAD, main, master, the first row", async () => {
+  const dir = checkout([["upstream", "https://github.com/ClickHouse/ClickHouse"]], "my-feature");
+  execSync("git -c user.email=t@t -c user.name=t commit -q --allow-empty -m c", { cwd: dir });
+  const row = (branch, extra = {}) => ({ ...CH, namespace: `code-${branch}`, branch, ...extra });
+  const pick = async (rows, branch = "my-feature") => {
+    execSync(`git checkout -q -B ${branch}`, { cwd: dir });
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "loom-fork-cache-"));
+    const entry = await resolveIndexedRepo(dir, { env: NO_OVERRIDE, token: "t", post: server(rows).post, tmp });
+    fs.rmSync(tmp, { recursive: true, force: true });
+    return entry;
+  };
+  const rows = ["main", "master", "develop", "release"].map((b) => row(b));
+  assert.equal((await pick(rows, "release")).namespace, "code-release", "the checkout's own branch");
+  const withDefault = rows.map((r) => ({ ...r, default_branch: "develop" }));
+  const hit = await pick(withDefault);
+  assert.deepEqual([hit.namespace, hit.defaultBranch, hit.remoteName], ["code-develop", "develop", "upstream"]);
+  // No default from the server: the remote's HEAD names it.
+  assert.equal((await pick(rows)).namespace, "code-main", "main before master");
+  execSync("git update-ref refs/remotes/upstream/release HEAD", { cwd: dir });
+  execSync("git symbolic-ref refs/remotes/upstream/HEAD refs/remotes/upstream/release", { cwd: dir });
+  assert.equal((await pick(rows)).namespace, "code-release");
+  assert.equal((await pick(withDefault)).namespace, "code-develop", "the server's default first");
+  execSync("git symbolic-ref -d refs/remotes/upstream/HEAD", { cwd: dir });
+  assert.equal((await pick(rows.filter((r) => r.branch !== "main"))).namespace, "code-master");
+  assert.equal((await pick([row("develop"), row("release")])).namespace, "code-develop", "the first row");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test("a fork with no upstream remote resolves through the server's fork_of row", async () => {
   const dir = checkout([["origin", "git@github.com:someone/ClickHouse.git"]], "fix-1");
   const { calls, post } = server([{ ...CH, matched_via: "fork_of", checkout_slug: "someone/clickhouse" }]);
@@ -159,6 +187,8 @@ test("the lookup names a remote on github.com with its host and any other by own
     "ssh://git@ssh.github.com:443/someone/a6.git",
     "https://www.github.com/someone/a7",
     "git@ssh.github.com:someone/a8.git",
+    // a trailing slash names the same repository
+    "https://github.com/someone/a9.git/",
   ];
   const elsewhere = [
     "git@git.internal.example:someone/b0.git",
@@ -170,6 +200,7 @@ test("the lookup names a remote on github.com with its host and any other by own
     "github.com/someone/b6",
     "https://ssh.github.com.internal.example/someone/b7",
     "git@gist.github.com:someone/b8.git",
+    "https://github.com/group/someone/b9/",
   ];
   const dir = checkout([...onGitHub, ...elsewhere].map((url, i) => [`r${i}`, url]));
   // `git remote` lists by name, so the candidates are compared in sorted order
@@ -186,6 +217,12 @@ test("the lookup names a remote on github.com with its host and any other by own
   assert.equal(
     checkoutRemotes(dir, { LOOM_CODE_REPO: "ClickHouse/ClickHouse" }).at(-1).stated,
     "clickhouse/clickhouse",
+  );
+  // A user name that holds `@`: the host is the one after the last `@` of the authority.
+  const loginWithAt = checkout([["origin", "https://ci@corp.example:made-up@github.com/someone/a10.git"]]);
+  assert.deepEqual(
+    checkoutRemotes(loginWithAt, NO_OVERRIDE).map((r) => r.stated),
+    ["github.com/someone/a10"],
   );
 });
 
@@ -505,6 +542,116 @@ test("a host-qualified index matches its own host's remote in every form, and no
   );
 });
 
+test("a checkout whose origin ends in a slash is matched to its index entry", async () => {
+  // git keeps the address as written; a remote read as no repository leaves the checkout without a candidate.
+  const lookup = async (url, rows) => {
+    const dir = checkout([["origin", url]]);
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "loom-slash-"));
+    const { calls, post } = server(rows);
+    const { entry, remotes } = await lookupIndexedRepo(dir, { env: NO_OVERRIDE, token: "t", post, tmp });
+    return { entry, remotes, sent: calls[0]?.[1].repos };
+  };
+  for (const url of ["https://github.com/ClickHouse/ClickHouse/", "https://github.com/ClickHouse/ClickHouse.git/"]) {
+    const { entry, remotes, sent } = await lookup(url, [{ ...CH, repo_key: "github.com/clickhouse/clickhouse" }]);
+    assert.deepEqual(
+      remotes,
+      [
+        {
+          slug: "clickhouse/clickhouse",
+          stated: "github.com/clickhouse/clickhouse",
+          via: "origin",
+          // the display name keeps the remote's own spelling
+          name: "ClickHouse/ClickHouse",
+          at: "github.com/clickhouse/clickhouse",
+        },
+      ],
+      url,
+    );
+    assert.deepEqual(sent, ["github.com/clickhouse/clickhouse"], url);
+    assert.deepEqual(
+      [entry.indexed, entry.namespace, entry.matchedVia, entry.own],
+      [true, "code-clickhouse", "origin", true],
+      url,
+    );
+  }
+  // Another host's remote is still named to the server by owner and name alone,
+  // and takes the index of its own host and no namesake's.
+  const internal = await lookup("https://git.example.com/Team/App/", [INTERNAL]);
+  assert.deepEqual(internal.sent, ["team/app"]);
+  assert.equal(internal.remotes[0].name, "Team/App");
+  assert.equal(internal.entry.namespace, "code-app");
+  const elsewhere = await lookup("https://git.example.org/team/app/", [INTERNAL]);
+  assert.equal(elsewhere.entry.indexed, false);
+  assert.equal(notIndexedLine(elsewhere.remotes), "# Loom code index: team/app is not in this Loom's code index.\n\n");
+  // An address of slashes alone is no candidate.
+  const none = await lookup("file:///", [CH]);
+  assert.deepEqual([none.remotes, none.sent, none.entry.indexed], [[], undefined, false]);
+});
+
+/** The parts of a URL's user info that `value`, as JSON, holds. */
+function userInfoIn(value) {
+  const text = JSON.stringify(value);
+  return ["ci:", "ci@", "made-up", "git@"].filter((mark) => text.includes(mark));
+}
+
+test("a checkout whose origin holds user info before a path of one part is matched to its index entry by host and name", async () => {
+  // The server lists a repository of one part on a host other than github.com as host/name.
+  const listed = {
+    repo: "git.example/api",
+    org: "o",
+    namespace: "code-api",
+    branch: "main",
+    repo_key: "git.example/api",
+  };
+  const candidate = { slug: "git.example/api", stated: "git.example/api", via: "origin" };
+  const ask = async (dir, rows) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "loom-user-info-"));
+    const { calls, post } = server(rows);
+    const { entry, remotes } = await lookupIndexedRepo(dir, { env: NO_OVERRIDE, token: "t", post, tmp });
+    const cached = entry.indexed ? fs.readFileSync(cachePathFor(dir, tmp, { token: "t" }), "utf8") : "";
+    return { entry, remotes, calls, cached };
+  };
+  for (const [url, name, at] of [
+    ["https://ci:made-up@git.example/api.git", "git.example/api", "git.example/api"],
+    ["https://made-up@git.example/api.git", "git.example/api", "git.example/api"],
+    ["https://ci@corp.example:made-up@git.example/api.git", "git.example/api", "git.example/api"],
+    // a remote-helper address names no host
+    ["helper::https://ci:made-up@git.example/api", "git.example/api", ""],
+    // the display name keeps the remote's own spelling
+    ["HTTPS://ci:made-up@Git.Example/Api.git", "Git.Example/Api", "git.example/api"],
+    ["ssh://git@git.example/api.git", "git.example/api", "git.example/api"],
+  ]) {
+    const dir = checkout([["origin", url]]);
+    const hit = await ask(dir, [listed]);
+    assert.deepEqual(hit.remotes, [{ ...candidate, name, at }], url);
+    assert.deepEqual(hit.calls[0], ["code.repos", { consumer: "claude-code-shunt", repos: ["git.example/api"] }], url);
+    assert.deepEqual(
+      [hit.entry.indexed, hit.entry.namespace, hit.entry.matchedVia, hit.entry.checkoutSlug, hit.entry.own],
+      [true, "code-api", "origin", "git.example/api", at !== ""],
+      url,
+    );
+    // Where the server lists no entry, the session's first lines name the repository the same way.
+    const miss = await ask(dir, []);
+    const line = notIndexedLine(miss.remotes, miss.entry);
+    assert.equal(line, `# Loom code index: ${name} is not in this Loom's code index.\n\n`, url);
+    assert.deepEqual(
+      userInfoIn([hit.calls, hit.remotes, hit.entry, hit.cached, miss.calls, miss.entry, line]),
+      [],
+      url,
+    );
+  }
+});
+
+test("the configured repository is read without the user info of its URL", () => {
+  assert.deepEqual(checkoutRemotes(null, { LOOM_CODE_REPO: "https://ci:made-up@git.example/api.git" }), [
+    { slug: "git.example/api", stated: "git.example/api", via: "configured", name: "git.example/api" },
+  ]);
+  // A value with no owner and name is the candidate as it is read, lower-cased.
+  assert.deepEqual(checkoutRemotes(null, { LOOM_CODE_REPO: "https://ci:made-up@Api" }), [
+    { slug: "https://api", stated: "https://api", via: "configured", name: "https://Api" },
+  ]);
+});
+
 test("where an index of the remote's own host and its namesake without a host are both listed, the own one is picked", () => {
   // The namesake is on the base branch the pick prefers, and listed first.
   const namesake = { repo: "team/app", org: "o", namespace: "code-namesake", branch: "master" };
@@ -625,9 +772,9 @@ test("only a hit on the origin remote's own repository is the checkout's own ind
 
 test("a lookup keeps why an index is not read, and how far a readable one is built", async () => {
   const dir = checkout([["origin", "git@github.com:ClickHouse/ClickHouse.git"]]);
-  const ask = async (rows) => {
+  const ask = async (rows, token = "t") => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "loom-reason-"));
-    return (await lookupIndexedRepo(dir, { env: NO_OVERRIDE, token: "t", post: server(rows).post, tmp })).entry;
+    return (await lookupIndexedRepo(dir, { env: NO_OVERRIDE, token, post: server(rows).post, tmp })).entry;
   };
   const refused = { ...CH, readable: false, unreadable_reason: "not_member", join_policy: "open", my_status: "none" };
   const miss = await ask([refused]);
@@ -638,7 +785,13 @@ test("a lookup keeps why an index is not read, and how far a readable one is bui
     reason: "not_member",
     joinPolicy: "open",
     standing: "none",
+    delegated: false,
   });
+  // A token with a `creator` claim acts by that account's grants, which the line then names.
+  const jwt = (c) => `h.${Buffer.from(JSON.stringify(c)).toString("base64url")}.s`;
+  assert.equal((await ask([refused], jwt({ sub: "sa:t", creator: "ann" }))).unreadable.delegated, true);
+  // One minted for its creator's own subject: its standing is that account's, request included.
+  assert.equal((await ask([refused], jwt({ sub: "ann", creator: "ann" }))).unreadable.delegated, false);
   assert.equal("unreadable" in (await ask([])), false);
   // A repository configured by its bare name is found by the last segment of the entry's name.
   const bare = candidateLookupOutcome({ repos: [refused] }, [

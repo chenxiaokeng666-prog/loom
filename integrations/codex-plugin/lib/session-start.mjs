@@ -13,7 +13,11 @@
 // is the client that opts in, at session start, where the agent orients.
 // LOOM_CONTEXT_RUNS=false leaves it out; LOOM_CONTEXT_RUNS_LIMIT bounds the rows.
 
-import { envNumber, envSwitch, hookClient, planeEnabled, promptRecallMode } from "./loom-client.mjs";
+import { createHash } from "node:crypto";
+import { WEEK_MS, durableStateDir, markWeekly, tokensOf, weeklyShownAt } from "./attention.mjs";
+import { CHANGED_PATHS_CAP, LOCAL_DIFF_CAP } from "./code-contract.mjs";
+import { hookClient } from "./hook-client.mjs";
+import { envNumber, envSwitch, planeEnabled, pluginDefaults, promptRecallMode } from "./loom-client.mjs";
 import { recalledDataBlock } from "./prompt-recall.mjs";
 import { indexStanding } from "./repo-scope.mjs";
 import { sessionRunId } from "./run-hook.mjs";
@@ -58,14 +62,48 @@ export function recallFollows(env = process.env, client = hookClient(process.arg
   return ownsMcpEntry(env, client) || client === "codex";
 }
 
+/** Since when the start pack counts the memories kept for a session or branch that
+ *  ended (`scoped_ended_since`), in ms: when that count's line last printed in this scope,
+ *  or the pack last answered none (`scopedEndedAnswered`), else a week ago; 0 while that
+ *  was less than a week ago, so a count told is asked again a week later. */
+export function scopedEndedSince(scopeKey, { now = Date.now(), durable = durableStateDir() } = {}) {
+  const asked = weeklyShownAt("scoped-ended", { scopeKey, durable });
+  if (!asked) return now - WEEK_MS;
+  return now - asked >= WEEK_MS ? asked : 0;
+}
+
+/** Record that the start pack answered an ended count (`scoped_ended`) that prints no
+ *  line: none ended, or a count that does not read as one. A count above 0 is marked by
+ *  `compose` when its line prints; one left in "Also waiting" is asked again at the next
+ *  start. An older server, or a count it could not read in time, answers no field: the
+ *  next start asks again. */
+export function scopedEndedAnswered(scopeKey, scopedEnded, { now = Date.now(), durable = durableStateDir() } = {}) {
+  if (!scopedEnded) return;
+  const count = Number(scopedEnded.count);
+  if (Number.isSafeInteger(count) && count > 0) return;
+  markWeekly("scoped-ended", { scopeKey, count: 0, now, durable });
+}
+
 /** The body of the session-start pack. `runId` is the run hook's id for the
  *  session ("" when none); `bookmark: false` asks for no project's bookmark;
  *  `recallAhead` leaves the search to the prompt recall: with no query a
- *  startup pack lists pinned and recent memories, and matches no procedure. */
+ *  startup pack lists pinned and recent memories, and matches no procedure.
+ *  `endedSince` (ms, 0 for none) asks for the count of `scopedEndedSince`.
+ *  `attentionSlot` asks for the user's out-of-date memories, which this hook
+ *  prints in slot 1 of the attention section, and lets the server take them
+ *  out of the pack's sections; false where the section has no room for them. */
 export function startPackBody(
   scope,
   payload,
-  { tokenBudget = 1200, runId = "", env = process.env, bookmark = true, recallAhead = false } = {},
+  {
+    tokenBudget = 1200,
+    runId = "",
+    env = process.env,
+    bookmark = true,
+    recallAhead = false,
+    endedSince = 0,
+    attentionSlot = true,
+  } = {},
 ) {
   const sessionId = payload.session_id || "";
   const body = {
@@ -87,6 +125,8 @@ export function startPackBody(
     // The session's own id and the run hook's run id (sessionRunId), so
     // the primer's exposure row joins the session's judged outcome.
     ...(sessionId ? { session_id: String(sessionId), run_id: sessionRunId(sessionId) } : {}),
+    ...(endedSince ? { scoped_ended_since: new Date(endedSince).toISOString() } : {}),
+    attention_slot: attentionSlot,
   };
   if (wantsRuns(env)) {
     body.include_runs = true;
@@ -121,21 +161,44 @@ export function repoTagLine(repo, { ownEntry = false } = {}) {
  * session in an indexed checkout whose connection carries the checkout,
  * with no memory to prime):
  * first-session, server-version and duplicate-mount notices, the checkout's
- * line (its code namespace, then its memory tag), the memory primer under a
+ * line (its code namespace, then its memory tag), the primer bundle
+ * (`bundle`, bundleBlock or unfitBundleLine), the memory primer under a
  * heading when context.pack rendered one, then the task, brief, collections
- * and recording lines. What holds in every session (how to route a lookup,
+ * and recording lines, and last the "needs attention" section
+ * (lib/attention.mjs). What holds in every session (how to route a lookup,
  * which tool does what) is in the MCP instructions and the tool descriptions,
  * and is not repeated here: the host re-reads this text on every request.
+ *
+ * The section counts inside `tokenBudget`: with it, a primer over the budget
+ * loses whole trailing lines of the pack text, before the recalled-data block
+ * wraps it, so the block keeps its closing tag. Nothing else is cut. A primer
+ * already over the budget without the section (the pack serves some sections
+ * on top of its `token_budget`, and the hook adds its own lines) loses only
+ * the section's size: the section never costs the session more of its pack
+ * than it adds. A bundle that takes the text past PRIMER_TEXT_MAX characters
+ * gives way to BUNDLE_PAST_TEXT_LINE, so the rest of the primer is shown
+ * whole; a sentence no longer than that line, which stands in for a bundle,
+ * stays.
  */
-export function renderPrimer({
+export function renderPrimer(parts) {
+  const text = primerText(parts);
+  return text.length > PRIMER_TEXT_MAX && parts.bundle?.length > BUNDLE_PAST_TEXT_LINE.length
+    ? primerText({ ...parts, bundle: BUNDLE_PAST_TEXT_LINE })
+    : text;
+}
+
+function primerText({
   notices = [],
   project,
   repo,
   rendered = "",
   codeBlock = "",
+  bundle = "",
   lines = [],
   recordingLine = "",
   ownEntry = false,
+  attention = "",
+  tokenBudget = Infinity,
 }) {
   const code = codeBlock.trim();
   const tag = repoTagLine(repo, { ownEntry });
@@ -147,10 +210,37 @@ export function renderPrimer({
     code.startsWith("# Loom code index") && !code.includes("\n")
       ? [code, tag].filter(Boolean).join(" ")
       : [code, tag && `# Loom memory primer: ${tag}`].filter(Boolean).join("\n\n");
-  const primer = rendered.trim();
-  const memory = primer ? `# Loom memory primer — project: ${project}\n\n${recalledDataBlock(primer)}` : "";
-  const parts = [...notices, checkout, memory, ...lines, recordingLine].filter(Boolean);
-  return parts.length ? `${parts.join("\n\n")}\n` : "";
+  const render = (primer, section = attention) => {
+    const memory = primer ? `# Loom memory primer — project: ${project}\n\n${recalledDataBlock(primer)}` : "";
+    const parts = [...notices, checkout, bundle, memory, ...lines, recordingLine, section].filter(Boolean);
+    return parts.length ? `${parts.join("\n\n")}\n` : "";
+  };
+  const packLines = rendered.trim() ? rendered.trim().split("\n") : [];
+  let text = render(packLines.join("\n"));
+  const limit = Math.max(tokenBudget, tokensOf(render(packLines.join("\n"), "")));
+  while (attention && packLines.length && tokensOf(text) > limit) {
+    dropLastLine(packLines);
+    text = render(packLines.join("\n"));
+  }
+  return text;
+}
+
+/** Remove the last line of `lines`, then any blank line or heading left at
+ *  the end with nothing under it: a markdown heading, or a pack section's
+ *  opening tag (`<procedures>`). */
+function dropLastLine(lines) {
+  lines.pop();
+  while (lines.length && (lines.at(-1).trim() === "" || /^(#{1,6}\s|<[a-z_]+>$)/.test(lines.at(-1)))) lines.pop();
+}
+
+/** What the SessionStart hook prints: the primer as plain text, or, with a
+ *  notice for the person, Claude Code's JSON with the notice as its
+ *  systemMessage and the primer as the context it adds. */
+export function sessionStartOutput(primer, notice = "") {
+  if (!notice) return primer;
+  const output = { systemMessage: notice };
+  if (primer) output.hookSpecificOutput = { hookEventName: "SessionStart", additionalContext: primer };
+  return `${JSON.stringify(output)}\n`;
 }
 
 // Code-plane orientation. The checkout's repository is resolved by the
@@ -197,17 +287,24 @@ export function notIndexedLine(remotes = [], entry = null) {
 /** Why the caller may not read an index (the lookup's `refusedRow`), as the
  *  server answered it: the token does not name the namespace, the principal
  *  is not a reader (with how the namespace is joined, or that a request is
- *  pending), or the index is closed to it. */
+ *  pending), or the index is closed to it or the listing could not read the
+ *  grants (no reason). A delegated token is refused by
+ *  the grants of the account that created it, so its line names that account
+ *  and none of the token's own standing, which is not what the server
+ *  refused it by. */
 export function refusalWords(refused) {
   if (refused.reason === "token_scope") return "this session's token does not name that namespace";
   if (refused.reason !== "not_member") return "this session's principal may not read it";
+  const who = refused.delegated ? "the account that created this session's token" : "this session's principal";
   const how =
-    refused.standing === "pending"
+    refused.standing === "pending" && !refused.delegated
       ? "a request to join is pending"
       : refused.joinPolicy === "open"
         ? "the namespace is open to join"
-        : "a maintainer approves readers";
-  return `this session's principal is not a reader of it (${how})`;
+        : refused.joinPolicy === "closed"
+          ? "the namespace is closed: a maintainer adds readers"
+          : "a maintainer approves readers";
+  return `${who} is not a reader of it (${how})`;
 }
 
 /** How far an index that is being built has come: its stage, and the share
@@ -295,14 +392,6 @@ export function indexStatusBody(hit) {
   return hit && hit.org && hit.namespace ? { org: hit.org, namespace: hit.namespace } : {};
 }
 
-/** The checkout the hook payload names, falling back to this process's cwd.
- *  The code block (remote, branch, cache root) must come from the project the
- *  session opened, not from the directory node happened to start in. */
-export function checkoutDir(payload, fallback = process.cwd()) {
-  const cwd = payload && typeof payload.cwd === "string" ? payload.cwd.trim() : "";
-  return cwd || fallback;
-}
-
 /** The session primer's code block in local-first mode: no repo map, no
  *  arbitration towards the index — the working tree is what this user wants
  *  searched, the guard stands down whatever the commits, and the index is named
@@ -322,12 +411,12 @@ export function localFirstBlock(asOf, scopeLine = "") {
  *  not been fetched for `code_fetch_stale_after_seconds`
  *  (`status.fetch_overdue`), "" for a fresh one. Information, as in
  *  `codeArbitration`: it names the fetch time and does not send the model to
- *  grep. */
+ *  grep; the code hook already runs every file changed since the indexed commit. */
 export function staleMirrorLine(status) {
   if (!status || status.fetch_overdue !== true) return "";
   return (
-    `Its mirror was last fetched at ${fetchedAt(status)}, so the index may be BEHIND this checkout: ` +
-    "name the indexed commit when you report from it, and grep only files with your own uncommitted changes."
+    `Its mirror was last fetched at ${fetchedAt(status)}, so commits since then are not in the index: ` +
+    "name the indexed commit when you report from it. The code hook answers only for files unchanged since that commit."
   );
 }
 
@@ -349,6 +438,9 @@ const CODE_ARBITRATION =
   "- Use Loom first when indexed evidence is needed: loom_code_symbol for definitions, " +
   "loom_code_callers for callers, loom_code_search for concepts, loom_code_grep for exact text or errors, " +
   "loom_code_impact for a change's effects.\n" +
+  "- Beyond lookups: loom_code_rename_plan plans a rename (apply it by running its `patch_command`), " +
+  "loom_code_read with `prefix` reads a directory within a token budget, and code.diagram (through loom_op) " +
+  "draws calls, a change or modules as Mermaid: paste its `mermaid` unchanged.\n" +
   "- If the needed tool is deferred, discover it with the client's tool search (ToolSearch in Claude Code). " +
   "A definition does not supply its callers; retrieve the missing evidence for the question.\n" +
   "- If a hook already supplied the answer, use it; do not repeat the lookup. Read only a returned span " +
@@ -356,7 +448,8 @@ const CODE_ARBITRATION =
   "- Explicit local-tool requests, uncommitted changes and unindexed files: use local grep/Read. " +
   "A code question quoting an identifier or error is still a code investigation. If Loom is " +
   "unavailable or abstains, use a targeted local lookup and name the limitation.\n" +
-  "- The index is master; this checkout may be behind it. For unchanged files, report the index's path:line.\n";
+  "- The code hook answers a read or search only for files unchanged since the indexed commit; files this " +
+  "checkout changed run locally. For unchanged files, report the index's path:line.\n";
 
 /** The arbitration block for this session. When the entry's
  *  mirror has not been fetched for `code_fetch_stale_after_seconds`
@@ -370,11 +463,143 @@ export function codeArbitration(status) {
   return CODE_ARBITRATION.replace(
     "# Loom code index: this repository is indexed (per-merge fresh).\n",
     `# Loom code index: this repository is indexed, but its mirror was last fetched at ${when} — ` +
-      "the index may be BEHIND this checkout.\n",
+      "commits since then are not in the index.\n",
   ).replace(
-    /- The index is master; this checkout may be behind it\.[^\n]*\n/,
+    /- The code hook answers a read or search only for files unchanged since the indexed commit;[^\n]*\n/,
     `- The index holds the code as of that fetch (${when}); its lag reads 0 only because nothing ` +
-      "fetched. For files you have not modified, report the index's path:line and name its commit; " +
-      "grep only files with your own uncommitted changes.\n",
+      "fetched. The code hook answers only for files unchanged since that commit; for those, report the " +
+      "index's path:line and name its commit.\n",
   );
+}
+
+// The most repository groups the primer names; the rest are counted.
+const GROUPS_NAMED = 3;
+
+/** The primer's line naming the repository groups that hold the checkout's
+ *  repository (`code.index_status` `groups`, in name order), at most
+ *  GROUPS_NAMED then how many more; "" for none, as from a server that names
+ *  none. */
+export function groupsLine(status) {
+  const groups = Array.isArray(status?.groups) ? status.groups.filter((g) => typeof g === "string" && g) : [];
+  if (!groups.length) return "";
+  const more = groups.length > GROUPS_NAMED ? ` and ${groups.length - GROUPS_NAMED} more` : "";
+  return (
+    `Repository groups: ${groups.slice(0, GROUPS_NAMED).join(", ")}${more}. Pass repo_group to code.search, ` +
+    "code.callers or code.impact to look across a group's repositories."
+  );
+}
+
+// --- the primer bundle -----------------------------------------------------------------
+// The repository's indexed files, read as one `code.read` bundle, when they fit
+// a token budget the developer set; files the checkout changed are left out.
+
+// Not a setting: Claude Code shows a hook's text whole up to 10,000 characters
+// and a longer one only as a saved file and its first 2,000 (bench/agent_arms.py
+// HOOK_PREVIEW_CHARS); Codex spills hook text over 2,500 tokens, about as long,
+// to a file. The primer holds its bundle only within it (renderPrimer).
+export const PRIMER_TEXT_MAX = 10_000;
+
+// Where the agent reads the files a primer bundle does not hold.
+const READ_THEM = 'loom_code_read with prefix="" reads them.';
+
+/** The sentence in place of a bundle that would take the primer past
+ *  PRIMER_TEXT_MAX. */
+export const BUNDLE_PAST_TEXT_LINE =
+  "# Loom code bundle: the repository's files are more than session start can carry; " + READ_THEM;
+
+/** The bundle's budget: code.read's least, and at most PRIMER_TEXT_MAX / 4, past
+ *  which a bundle, at code.read's 4 characters a token for source, is longer
+ *  than the primer can be on its own. */
+export const PRIMER_BUNDLE_MIN = 500;
+export const PRIMER_BUNDLE_MAX = 2_500;
+
+/** The primer bundle's token budget: LOOM_CODE_PRIMER_BUNDLE, or, unset or
+ *  not a number, the plugin's `code_primer_bundle` (`defaults`, the Codex
+ *  plugin's plugin-defaults.json); a value that is 0 or less once rounded,
+ *  or no number in either place, turns the bundle off, and any other value
+ *  is held to PRIMER_BUNDLE_MIN..PRIMER_BUNDLE_MAX. */
+export function primerBundleBudget(env = process.env, defaults = pluginDefaults()) {
+  const n = Math.round(envNumber("LOOM_CODE_PRIMER_BUNDLE", Number(defaults.code_primer_bundle) || 0, { env }));
+  return n > 0 ? Math.min(PRIMER_BUNDLE_MAX, Math.max(PRIMER_BUNDLE_MIN, n)) : 0;
+}
+
+/** The primer's sentence for a repository whose `code.read` count does not
+ *  fit (`counts`, its `fits` false): the over-budget sentence when its
+ *  `total_tokens` is over its `budget`, else that a bundle cannot hold every
+ *  file whole (a file it does not read whole, such as a notebook, or no room
+ *  left for the bundle's own fields). No longer than BUNDLE_PAST_TEXT_LINE,
+ *  so renderPrimer keeps it. */
+export function unfitBundleLine(counts) {
+  const total = Number(counts.total_tokens) || 0;
+  return total > Number(counts.budget)
+    ? `# Loom code bundle: the repository is over the primer bundle budget (${total.toLocaleString("en-US")} tokens).`
+    : `# Loom code bundle: a bundle cannot hold every file of the repository whole; ${READ_THEM}`;
+}
+
+/** The primer's text of a `code.read` bundle: its summary, the files the
+ *  checkout changed (`changed`, a Set of repository paths) named on one line
+ *  to read locally and left out, then one recalled-data block of each other
+ *  file under a `==> path <==` line (an outline says so): a file's text is
+ *  data, never the hook's own words. "" for no bundle. */
+export function bundleBlock(bundle, changed) {
+  if (!bundle || !Array.isArray(bundle.files)) return "";
+  const files = bundle.files.filter((f) => f && typeof f.path === "string" && typeof f.text === "string");
+  const local = files.filter((f) => changed.has(f.path)).map((f) => f.path);
+  const blocks = files
+    .filter((f) => !changed.has(f.path))
+    .map((f) => `==> ${f.path}${f.mode === "outline" ? " (outline)" : ""} <==\n${f.text.replace(/\n$/, "")}`);
+  return [
+    `# Loom code bundle: ${String(bundle.summary || "").trim()}`,
+    local.length ? `read locally: ${local.join(", ")}` : "",
+    blocks.length ? recalledDataBlock(blocks.join("\n"), { shared: false }) : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+// --- the code hook's notices --------------------------------------------------------
+
+/** Once per indexed repository (its org and namespace), while LOOM_SHUNT_REPORT
+ *  is on: what the code hook records of the session, who can see it, and the
+ *  two switches. null without a namespace or with recording off. */
+export function codeRecordingNotice(entry, env = process.env) {
+  if (!entry?.namespace || !envSwitch("LOOM_SHUNT_REPORT", true, env)) return null;
+  const repo = entry.repo || entry.namespace;
+  return {
+    priority: 1,
+    key: `code-recording|${entry.org || ""}/${entry.namespace}`,
+    once: true,
+    version: 1,
+    text:
+      "Loom records this session's code lookups and the paths and line ranges of the local reads and " +
+      `searches its code hook checks, never file contents. The maintainers of ${repo} can see them. ` +
+      "LOOM_SHUNT_REPORT=off stops recording local reads and stops tying the agent's code tool calls to " +
+      "this session; LOOM_CODE_SHUNT=off only stops the hook from answering.",
+  };
+}
+
+/** Why the code hook answers nothing in the checkout at `root`, by its local
+ *  state (lib/code-policy.mjs localChanges): the server does not hold the
+ *  base commit, the server is older than the plugin, or more files differ
+ *  from the indexed commit than git lists here (LOCAL_DIFF_CAP, cause
+ *  local_diff) or code.changed_paths lists (CHANGED_PATHS_CAP, cause capped).
+ *  At most once a day per checkout, sooner when the cause changes; null for
+ *  any other state, a passing failure among them. */
+export function codeBaseNotice(root, state) {
+  if (!root || !state) return null;
+  const lead = "The Loom code hook answers nothing in this checkout: ";
+  const base = String(state.base || state.head || "").slice(0, 7);
+  const cap = { local_diff: LOCAL_DIFF_CAP, capped: CHANGED_PATHS_CAP }[state.cause];
+  let text = "";
+  if (state.mode === "capped" && cap) {
+    const files = Number(cap).toLocaleString("en-US");
+    text = `${lead}more than ${files} files differ between this checkout and the indexed commit ${String(state.asOf).slice(0, 7)}.`;
+  } else if (state.mode === "unknown" && state.cause === "base_unknown") {
+    text = `${lead}the server does not hold its base commit ${base}. Push or pull, then the index can answer.`;
+  } else if (state.mode === "unknown" && state.cause === "old_server") {
+    text = `${lead}the Loom server is older than this plugin; the code hook starts answering once the server is upgraded.`;
+  }
+  if (!text) return null;
+  const checkout = createHash("sha1").update(String(root)).digest("hex").slice(0, 12);
+  return { priority: 3, key: `code-base-unknown:${checkout}`, text, state: { cause: state.cause } };
 }

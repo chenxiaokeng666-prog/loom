@@ -120,6 +120,7 @@ export function AddSourceToDestination({
   destinations,
   onOpenChange,
   onAdded,
+  onAssigned,
 }: {
   org: string;
   /** The place the dialog opened from: offered first, whatever the list's state. Null from a
@@ -131,7 +132,11 @@ export function AddSourceToDestination({
   admin: boolean;
   destinations: SourceDestinations;
   onOpenChange: (open: boolean) => void;
-  onAdded: (name: string, to: { namespace: string; title: string }) => void;
+  /** `shared`: everyone who can see `to` reads the source's copies. */
+  onAdded: (name: string, to: { namespace: string; title: string }, shared: boolean) => void;
+  /** A source was assigned to a worker subject at `to`. `answered`: the server answered the
+   *  save; false when its answer was lost. */
+  onAssigned?: (name: string, to: { namespace: string; title: string } | undefined, answered: boolean) => void;
 }) {
   const subject = useStore((s) => s.whoami?.subject ?? "");
   const { collections } = destinations;
@@ -528,10 +533,17 @@ export function AddSourceToDestination({
         noun={openedNoun ?? "collection"}
         destination={destination}
         onOpenChange={onOpenChange}
-        onAdded={(name, to) => {
+        onAdded={(name, to, shared) => {
           if (!to) return;
           addedTo.current = to.namespace;
-          onAdded(name, to);
+          onAdded(name, to, shared);
+        }}
+        onAssigned={(name, to, answered) => {
+          if (!to) return;
+          // Saved, or sent with its answer lost: either way the destination may hold a
+          // source, so a collection made here is not reported as left with none.
+          addedTo.current = to.namespace;
+          onAssigned?.(name, to, answered);
         }}
       />
       {/* Mounted per open, at the top level: its own Create is the only thing that makes one. */}

@@ -6,7 +6,8 @@ final failure at ERROR, request headers at DEBUG. The logger carries a
 ``NullHandler`` (the application decides where lines go) and a
 ``SensitiveHeadersFilter`` that rewrites any bearer token or credential
 header value that reaches a record, so a header dict logged verbatim by
-mistake still cannot leak the key. ``LOOM_LOG_LEVEL`` (a stdlib level name,
+mistake still cannot leak the key. A header is a credential by the end of
+its name (``is_credential_header``). ``LOOM_LOG_LEVEL`` (a stdlib level name,
 or off) sets the logger's level when the application has not; unset leaves
 it to the root configuration.
 """
@@ -21,12 +22,21 @@ from collections.abc import Mapping
 
 logger = logging.getLogger("loom")
 
-#: Credential headers: the scheme and the last four characters survive.
-CREDENTIAL_HEADERS: frozenset[str] = frozenset(
-    {"authorization", "proxy-authorization", "x-api-key", "cookie", "set-cookie"}
-)
+#: A credential header is one whose name, stripped and in lower case, ends in one of these
+#: words (`X-Api-Key`, `Proxy-Authorization`, `X-Auth-Token`, `apikey`): at most the last
+#: four characters of the last word of its value survive, and for a name that ends in
+#: `authorization` a scheme word of `SCHEMES`.
+CREDENTIAL_SUFFIXES: tuple[str, ...] = ("authorization", "cookie", "key", "secret", "token")
 
-_BEARER_RE = re.compile(r"(?i)\b(Bearer|Basic|Token)\s+([A-Za-z0-9._~+/=-]{8,})")
+#: The one name that ends in such a word and is shown: a replay label, read to tell which
+#: send a retry repeats.
+NOT_A_CREDENTIAL = "idempotency-key"
+
+#: The scheme words a line keeps, in lower case, in a header and in free text. Any other
+#: first word of a header is part of the secret.
+SCHEMES: tuple[str, ...] = ("bearer", "basic", "token")
+
+_BEARER_RE = re.compile(rf"(?i)\b({'|'.join(SCHEMES)})\s+([A-Za-z0-9._~+/=-]{{8,}})")
 
 
 def redact_secret(secret: str) -> str:
@@ -34,14 +44,38 @@ def redact_secret(secret: str) -> str:
     return f"…{secret[-4:]}" if len(secret) > 8 else "…"
 
 
+def _after_scheme(scheme: str, secret: str) -> str:
+    """`secret` behind its scheme word. A Basic credential decodes to a user name and a
+    password, so no character of it is shown."""
+    return f"{scheme} …" if scheme.lower() == "basic" else f"{scheme} {redact_secret(secret)}"
+
+
+def is_credential_header(name: object) -> bool:
+    """Whether a header of this name may hold a credential. A name that is not `str`
+    (httpx sends a `bytes` name) is one: what cannot be read is not shown."""
+    if not isinstance(name, str):
+        return True
+    lower = name.strip().lower()
+    return lower != NOT_A_CREDENTIAL and lower.endswith(CREDENTIAL_SUFFIXES)
+
+
 def redact_header_value(name: str, value: str) -> str:
-    """The value of header `name` as it may appear in a log line."""
-    if name.lower() not in CREDENTIAL_HEADERS:
+    """The value of header `name` as it may appear in a log line. No name and no value
+    makes it raise, whatever their types: a caller can pass a header httpx carries as
+    `bytes`, or a value httpx refuses."""
+    if not is_credential_header(name):
         return value
-    parts = value.strip().split(None, 1)
-    if len(parts) == 2:
-        return f"{parts[0]} {redact_secret(parts[1])}"
-    return redact_secret(value)
+    # A credential that is not text is never converted: no character of it is shown.
+    if not isinstance(name, str) or not isinstance(value, str):
+        return "…"
+    # The eight characters are counted on the last word, so a short one shows no character.
+    words = value.split()
+    if not words:
+        return "…"
+    keeps_scheme = name.strip().lower().endswith("authorization") and words[0].lower() in SCHEMES
+    if len(words) > 1 and keeps_scheme:
+        return _after_scheme(words[0], words[-1])
+    return redact_secret(words[-1])
 
 
 def redact_headers(headers: Mapping[str, str]) -> dict[str, str]:
@@ -51,7 +85,7 @@ def redact_headers(headers: Mapping[str, str]) -> dict[str, str]:
 
 def redact_text(text: str) -> str:
     """Rewrite bearer / basic / token credentials embedded in free text."""
-    return _BEARER_RE.sub(lambda m: f"{m.group(1)} {redact_secret(m.group(2))}", text)
+    return _BEARER_RE.sub(lambda m: _after_scheme(m.group(1), m.group(2)), text)
 
 
 class SensitiveHeadersFilter(logging.Filter):

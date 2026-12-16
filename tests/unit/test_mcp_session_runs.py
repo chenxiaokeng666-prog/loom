@@ -122,6 +122,22 @@ def test_a_conversation_update_keeps_the_threads_run() -> None:
     assert not mcp_runs.stamps_run(OPERATIONS_BY_NAME["conversation.update"])
 
 
+def test_a_brief_save_that_names_no_run_is_labelled_and_fills_none(ledger: _Ledger) -> None:
+    """A brief save's `run_id` names the run whose change summary the save fills, which
+    the session's run is not: a save over MCP that names no run still names none, so no
+    summary is filled, and the call is labelled with the session's run."""
+    save = OPERATIONS_BY_NAME["session.brief_save"]
+
+    async def _run() -> None:
+        arguments = {"sections": {"done": [{"what": "pinned the runner image"}]}}
+        _, stamped = await _call(save, arguments)
+        assert not stamped and "run_id" not in arguments
+        assert run_context.current_ledger_run() == rid("s")
+        assert [b.run_id for b in ledger.begins] == [rid("s")]
+
+    asyncio.run(_run())
+
+
 def test_writes_stamp_reads_label_ledger_and_code_never() -> None:
     ops = OPERATIONS_BY_NAME
     assert mcp_runs.stamps_run(ops["memory.set"])
@@ -136,6 +152,8 @@ def test_writes_stamp_reads_label_ledger_and_code_never() -> None:
         assert not mcp_runs.takes_run(ops[name]), name
     code = [o for n, o in ops.items() if n.startswith("code.")]
     assert code and not any(mcp_runs.takes_run(o) for o in code)
+    # A question is asked on the run the call names or claims, never the session's.
+    assert not mcp_runs.takes_run(ops["question.ask"])
 
 
 def test_the_label_is_the_id_of_the_sessions_run_and_empty_where_it_has_none() -> None:
@@ -175,6 +193,7 @@ def test_a_run_begin_in_the_wait_after_a_failed_begin_still_records_the_session_
 
     begin, read = OPERATIONS_BY_NAME["run.begin"], OPERATIONS_BY_NAME["knowledge.get"]
     ch = RecordingCH()
+    ch.on("FROM loom.run_state FINAL", [])  # the run has no live state yet
     monkeypatch.setattr(h, "get_client", lambda: ch)
 
     async def _run() -> None:
@@ -352,7 +371,7 @@ def test_ensure_mints_one_run_per_session_and_reuses_it(ledger: _Ledger) -> None
         r3 = await mcp_runs.ensure("sess-2", DEFAULTS, CALLER, now=102.0)
         assert r1 is not None and r2 is r1 and r1.run_id == rid("sess-1")
         assert r3 is not None and r3.run_id == rid("sess-2")
-        assert list(mcp_runs._RUNS) == [rid("sess-1"), rid("sess-2")]  # least recent first
+        assert rid("sess-1") in mcp_runs._RUNS and rid("sess-2") in mcp_runs._RUNS
         await mcp_runs.drain_ledger_writes()  # run.begin lands off the call's path
         b = ledger.begins[0]
         assert b.run_id == rid("sess-1")
@@ -422,14 +441,15 @@ def test_begin_failure_is_swallowed_and_not_retried_every_call(ledger: _Ledger) 
 
 
 def test_failed_begins_are_capped_like_the_runs(ledger: _Ledger, monkeypatch) -> None:
-    monkeypatch.setattr(mcp_runs, "SESSION_RUN_CAP", 2)
+    monkeypatch.setattr(mcp_runs._BEGIN_FAILED_AT, "_maxsize", 2)
 
     async def _run() -> None:
         ledger.fail_begin = True
         for session in ("a", "b", "c"):
             await mcp_runs.ensure(session, DEFAULTS, CALLER, now=10.0)
         await mcp_runs.drain_ledger_writes()
-        assert list(mcp_runs._BEGIN_FAILED_AT) == [rid("b"), rid("c")]
+        failed = [s for s in "abc" if rid(s) in mcp_runs._BEGIN_FAILED_AT]
+        assert failed == ["b", "c"]
 
     asyncio.run(_run())
 
@@ -456,7 +476,7 @@ def test_close_session_completes_with_outcome_none(ledger: _Ledger) -> None:
 def test_the_cap_forgets_the_idlest_run_without_closing_it(ledger: _Ledger, monkeypatch) -> None:
     """A cap, not a sign the session ended: the evicted session's next call joins
     its run, which only the idle sweep or a DELETE closes."""
-    monkeypatch.setattr(mcp_runs, "SESSION_RUN_CAP", 2)
+    monkeypatch.setattr(mcp_runs._RUNS, "_maxsize", 2)
 
     async def _run() -> None:
         await mcp_runs.ensure("a", DEFAULTS, CALLER, now=0.0)
@@ -524,17 +544,234 @@ def test_call_tool_stamps_writes_only_and_binds_the_ledger_run() -> None:
     call = inspect.getsource(mcp_call._call_tool)
     stamp_at = call.index("_stamp_session_run(op, arguments, defaults, mcp_session_id)")
     validate_at = call.index("_named_input(")
-    admitted_at = call.index("refused = await _admission_refusal(call)")
-    begin_at = call.index("await _bind_session_run(op, defaults, mcp_session_id, run_caller)")
+    authorized_at = call.index("await _authorize_call(")
+    slot_at = call.index("_hold_tenant_slot(call, slots)")
+    admitted_at = call.index("await _admission_refusal(call)")
+    begin_at = call.index("input_obj = await _input_with_session_run(call, defaults, run_caller)")
     handler_at = call.index("result = await op.handler(input_obj)")
-    # Stamped before validation; begun only once the call is admitted.
-    assert stamp_at < validate_at < admitted_at < begin_at < handler_at
+    # Stamped before validation; a call whose token names no org takes its org's slot once
+    # authorized and before admission; begun only once the call is admitted, and before
+    # the handler.
+    assert stamp_at < validate_at < authorized_at < slot_at < admitted_at < begin_at < handler_at
     src = inspect.getsource(mcp_call._stamp_session_run)
-    assert 'arguments["run_id"] = run_id' in src
+    assert src.count('arguments["run_id"] =') == 1
     assert "set_ledger_run(session_run_id)" in inspect.getsource(mcp_call._bind_session_run)
-    # Reads are never stamped: the only assignment is guarded by stamps_run.
-    guard = src[src.index("if run_id and _mcp_runs.stamps_run(op)") :].split("\n", 1)[0]
-    assert "stamps_run(op)" in guard and 'arguments.get("run_id")' in guard
+    # Reads are never stamped, and a run the caller names is kept: the only assignment
+    # follows both checks.
+    named_at = src.index('if not run_id or named(str(arguments.get("run_id") or "")):')
+    guard_at = src.index("if _mcp_runs.stamps_run(op, at_home=")
+    assert named_at < guard_at < src.index('arguments["run_id"] = run_id')
+
+
+@pytest.mark.parametrize("admitted", [False, True], ids=["refused", "admitted"])
+def test_a_decision_reads_its_claimed_run_only_once_admitted(
+    ledger: _Ledger, monkeypatch: pytest.MonkeyPatch, admitted: bool
+) -> None:
+    """A `decision.record` the gates refuse reads no claimed run; an admitted one that
+    names no run hands its handler the run the header claims, in place of the session's."""
+    import dataclasses
+
+    checked: list[str] = []
+    served: list[Any] = []
+
+    async def _defaults(auth: Any, client_name: str | None = None) -> dict[str, str]:
+        return DEFAULTS
+
+    async def _admission(call: Any) -> dict[str, Any] | None:
+        return None if admitted else {"jsonrpc": "2.0", "id": call.req_id, "result": {}}
+
+    async def _claimed(org: str, namespace: str, run_id: str) -> bool:
+        checked.append(run_id)
+        return True
+
+    base = OPERATIONS_BY_NAME["decision.record"]
+
+    async def _handler(inp: Any) -> Any:
+        served.append(inp)
+        return base.output_model.model_construct()
+
+    op = dataclasses.replace(base, handler=_handler)
+    monkeypatch.setitem(mcp_call.TOOLS_BY_NAME, op.mcp_tool_name, op)
+    monkeypatch.setattr(mcp_call, "_caller_defaults", _defaults)
+    monkeypatch.setattr("server.transport.mcp_identity.caller_org", lambda auth: DEFAULTS["org"])
+    monkeypatch.setattr(mcp_call, "_admission_refusal", _admission)
+    monkeypatch.setattr(mcp_call, "claimed_active_run", _claimed)
+    decision = {"category": "c", "scenario": "s", "reasoning": "r", "outcome": "o"}
+    params = {"name": op.mcp_tool_name, "arguments": decision}
+
+    async def _run() -> None:
+        run_context.set_claimed_run("cc-1")
+        await mcp_call._call_tool(1, params, mcp_session_id="s")
+        await mcp_runs.drain_ledger_writes()
+
+    asyncio.run(_run())
+    if admitted:
+        assert checked == ["cc-1"] and [inp.run_id for inp in served] == ["cc-1"]
+    else:
+        assert checked == [] and served == []
+
+
+# ---- an op that reads its run in the call's namespace ----
+
+REPORT_OP = "knowledge.reports.submit"
+REPORT = {"org": "clickhouse", "namespace": "ns-a", "kind": "missing", "problem": "no runbook"}
+MEMORY = {"org": "clickhouse", "namespace": "ns-b", "agent": "cursor", "memory_key": "k"}
+
+
+def test_only_the_report_op_reads_its_run_and_it_is_one_the_session_stamps() -> None:
+    """The set is the one place that names such ops. A name in it that no stamped op
+    carries would guard nothing."""
+    ops = OPERATIONS_BY_NAME
+    assert {name for name, op in ops.items() if mcp_runs.reads_run(op)} == {REPORT_OP}
+    assert mcp_runs.stamps_run(ops[REPORT_OP])
+    assert not mcp_runs.stamps_run(ops[REPORT_OP], at_home=False)
+    # Every other stamped op takes the run wherever its call is addressed.
+    others = [op for op in ops.values() if mcp_runs.stamps_run(op) and op.name != REPORT_OP]
+    assert others and all(mcp_runs.stamps_run(op, at_home=False) for op in others)
+
+
+def test_a_report_takes_the_sessions_run_only_where_the_run_is_filed(ledger: _Ledger) -> None:
+    """The session's run is filed in the default org and namespace, and a report's run
+    is read in the report's namespace. Stamped into a report addressed elsewhere it
+    names a run that namespace does not hold, which the handler refuses, and the caller
+    cannot opt out: '-' and the empty string name no run either."""
+    report, write = OPERATIONS_BY_NAME[REPORT_OP], OPERATIONS_BY_NAME["memory.set"]
+
+    async def _run() -> None:
+        # A padded name is the default one, as the gates read it.
+        for at_home in ({}, {"namespace": " ns-a "}, {"org": " clickhouse"}):
+            home = {**REPORT, **at_home}
+            assert (await _call(report, home))[1] is True and home["run_id"] == rid("s")
+        for away in ({"namespace": "ns-b"}, {"org": "other"}, {"namespace": "ns-b", "run_id": "-"}):
+            arguments = {**REPORT, **away}
+            assert (await _call(report, arguments))[1] is False
+            assert arguments.get("run_id") == away.get("run_id")
+            # The call is still a call of the session: its ledger row names the run.
+            assert run_context.current_ledger_run() == rid("s")
+        # A run the caller names is the caller's, at home or away: the handler reads it.
+        named = {**REPORT, "namespace": "ns-b", "run_id": "run-9"}
+        assert (await _call(report, named))[1] is False and named["run_id"] == "run-9"
+        # A memory written in another namespace carries the session's run.
+        memory = {**MEMORY, "value": "v"}
+        assert (await _call(write, memory))[1] is True and memory["run_id"] == rid("s")
+
+    asyncio.run(_run())
+    assert [(b.namespace, b.run_id) for b in ledger.begins] == [("ns-a", rid("s"))]
+
+
+async def _admitted(
+    op_name: str, arguments: dict[str, Any], monkeypatch: pytest.MonkeyPatch, *, left_s: float
+) -> Any:
+    """A call of session `s` stamped, validated and bound as `_call_tool` does it, with
+    `left_s` seconds of its latency budget left, up to where the handler would run. The
+    begin it starts is not awaited."""
+    op = OPERATIONS_BY_NAME[op_name]
+    monkeypatch.setattr(mcp_call, "request_time_left_s", lambda _op: left_s)
+    caller, stamped = mcp_call._stamp_session_run(op, arguments, DEFAULTS, "s")
+    input_obj = op.input_model.model_validate(arguments)
+    call = mcp_call._AdmittedCall(
+        1, op, input_obj, arguments, None, "r", "s", "", "", SimpleNamespace(), stamped
+    )
+    await mcp_call._bind_session_run(op, DEFAULTS, "s", caller)
+    return call
+
+
+@pytest.fixture
+def held_begin(ledger: _Ledger, monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    """The run's first begin writes its row only once the event is set."""
+    import server.tasks.app.run as h
+
+    release = asyncio.Event()
+
+    async def begin(inp: Any, *, started_at: Any) -> None:
+        await release.wait()
+        await ledger.begin(inp, started_at=started_at)
+
+    monkeypatch.setattr(h, "begin_session_run", begin)
+    return release
+
+
+def test_a_report_that_is_the_sessions_first_call_waits_for_the_runs_row(
+    ledger: _Ledger, held_begin: asyncio.Event, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The run's row is written beside the first call. A report that goes on to its
+    handler at once has its run read before the row lands, and is refused."""
+
+    async def _run() -> None:
+        call = await _admitted(REPORT_OP, dict(REPORT), monkeypatch, left_s=float("inf"))
+        assert call.stamped_run and call.input_obj.run_id == rid("s")
+        waiting = asyncio.ensure_future(mcp_call._input_with_readable_run(call))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not waiting.done() and ledger.active == {}
+        held_begin.set()
+        held = await waiting
+        # The row is there before the handler is given the input that names it.
+        assert ledger.active == {rid("s"): "ns-a"}
+        assert held is call.input_obj and held.run_id == call.arguments["run_id"] == rid("s")
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("left_s", [0.0, 0.01])
+def test_a_report_whose_runs_row_is_not_written_in_time_names_no_run(
+    ledger: _Ledger, held_begin: asyncio.Event, monkeypatch: pytest.MonkeyPatch, left_s: float
+) -> None:
+    """The wait is the request's: with its budget spent, or spent while waiting, the
+    report is filed without the run. The begin is the session's and goes on. The call
+    stays a stamped one, so a retry under one idempotency key hashes the same whether or
+    not its run was kept."""
+
+    async def _run() -> None:
+        call = await _admitted(REPORT_OP, dict(REPORT), monkeypatch, left_s=left_s)
+        held = await mcp_call._input_with_readable_run(call)
+        assert held is call.input_obj and held.run_id == "" and "run_id" not in call.arguments
+        assert held == OPERATIONS_BY_NAME[REPORT_OP].input_model.model_validate(REPORT)
+        assert call.stamped_run and ledger.begins == []
+        held_begin.set()
+        await mcp_runs.drain_ledger_writes()
+        assert [b.run_id for b in ledger.begins] == [rid("s")]
+        # The session's next report finds the row and keeps the run, with no wait.
+        later = await _admitted(REPORT_OP, dict(REPORT), monkeypatch, left_s=0.0)
+        assert (await mcp_call._input_with_readable_run(later)).run_id == rid("s")
+
+    asyncio.run(_run())
+
+
+def test_a_report_after_a_failed_begin_names_no_run(
+    ledger: _Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A begin that fails writes no row: the report that waited for it is filed without
+    the run, as one on a process that does not hold the run is."""
+    ledger.fail_begin = True
+
+    async def _run() -> None:
+        call = await _admitted(REPORT_OP, dict(REPORT), monkeypatch, left_s=float("inf"))
+        assert call.stamped_run
+        held = await mcp_call._input_with_readable_run(call)
+        assert held.run_id == "" and "run_id" not in call.arguments
+        assert mcp_runs.current(rid("s")) is None
+        assert await mcp_runs.row_written(rid("s"), float("inf")) is False
+
+    asyncio.run(_run())
+
+
+def test_a_write_that_does_not_read_its_run_does_not_wait_for_the_row(
+    ledger: _Ledger, held_begin: asyncio.Event, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A memory write's run is provenance nobody reads back in the call: it carries the
+    session's run in another namespace, and the first call is not held for the begin."""
+
+    async def _run() -> None:
+        arguments = {**MEMORY, "value": "v"}
+        call = await _admitted("memory.set", arguments, monkeypatch, left_s=float("inf"))
+        held = await mcp_call._input_with_readable_run(call)
+        assert held is call.input_obj and held.run_id == arguments["run_id"] == rid("s")
+        assert ledger.begins == []
+        held_begin.set()
+        await mcp_runs.drain_ledger_writes()
+
+    asyncio.run(_run())
 
 
 def test_a_refused_call_begins_no_run(ledger: _Ledger, monkeypatch) -> None:
@@ -552,6 +789,7 @@ def test_a_refused_call_begins_no_run(ledger: _Ledger, monkeypatch) -> None:
         return {"jsonrpc": "2.0", "id": call.req_id, "result": {"isError": True}}
 
     monkeypatch.setattr(mcp_call, "_caller_defaults", _defaults)
+    monkeypatch.setattr("server.transport.mcp_identity.caller_org", lambda auth: DEFAULTS["org"])
     monkeypatch.setattr(mcp_call, "_admission_refusal", _refuse)
     params = {"name": "loom_memory_set", "arguments": {"memory_key": "k", "value": "v"}}
 
@@ -871,7 +1109,7 @@ class _Session:
 
         monkeypatch.setattr(mcp_call, "_caller_defaults", _defaults)
         self.receipts: list[dict[str, Any]] = []
-        monkeypatch.setattr(read_receipts, "_enqueue", self.receipts.extend)
+        monkeypatch.setattr(read_receipts.RECEIPTS, "enqueue", self.receipts.extend)
         monkeypatch.setattr(settings, "read_receipts_enabled", True)
         live = [{"schema_version": receipts_store.MIGRATION}]
         monkeypatch.setattr(instances, "live_rows", lambda: live)
@@ -969,9 +1207,10 @@ def test_a_document_read_under_a_scope_the_gate_cannot_complete_has_no_run(
 ) -> None:
     """`knowledge.get` takes no user or session, so no call completes the scope of an
     `own_session` token, or of an `own_user` token with no pin. The gate serves the read
-    with no scope bound and it gets no receipt. The user or session it names changes
-    nothing, since the input declares neither: the call begins and joins no session run
-    and its op ledger row names none. The session's run begins at the token's first call
+    with no scope bound, and its receipt is filed under the token's subject with user
+    `-` and no run. The user or session it names changes nothing, since the input
+    declares neither: the call begins and joins no session run and its op ledger row
+    names none. The session's run begins at the token's first call
     whose op declares them, filed under the user and session the gate bound. A caller
     read from every argument begins the run at the document read, under a session or a
     user the gate never bound."""
@@ -985,9 +1224,13 @@ def test_a_document_read_under_a_scope_the_gate_cannot_complete_has_no_run(
 
     asyncio.run(_run())
     assert (ledger.begins[0].user_id, ledger.begins[0].session_id) == owner
-    # The second read's receipt and row landed: the document read left neither a
-    # receipt nor a run on its row.
-    assert session.filed() == [("svc-reader", owner[0], session.label)]
+    # The document read is filed under the subject alone and under no run, on its
+    # receipt and on its row; the second read under the user the gate bound.
+    assert session.filed() == [
+        ("svc-reader", "-", "-"),
+        ("svc-reader", owner[0], session.label),
+    ]
+    assert session.receipts[0]["session_id"] == "-"
     assert session.ledger_runs() == ["", session.label]
 
 
@@ -1017,8 +1260,8 @@ def test_a_pinned_token_naming_another_user_has_a_caller_where_the_input_has_no_
     a user field, and the call has no caller there. Where the token's scope is not
     `own_session`, the gate serves the call on an op that takes the session's run, has
     no such field and may be called by a token narrowed below the namespace: on each of
-    these four the caller is the pin. `knowledge.search` is one, and MCP serves it only
-    to the assistant toolset, whose sessions have no run."""
+    these four the caller is the pin. `knowledge.search` is one: every listing that
+    carries `loom_op` calls it by name, and the assistant toolset's sessions have no run."""
     from server.identity.domain.read_scope import honours_read_scope
 
     reached = {

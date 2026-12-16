@@ -646,7 +646,7 @@ async def test_a_bulk_checking_its_revised_rows_edges_reads_once(ch, org, n) -> 
     write = MemoryBulkSetInput(org=org, namespace=NS, agent="bot", user_id=USER, entries=entries)
     counted = _Counted(ch)
     revised = {r.memory_id for r in results}
-    await _close_overtaken_edges(write, results, revised, high=set(), entity_map={}, ch=counted)
+    await _close_overtaken_edges(write, results, revised, high=set(), ch=counted)
     assert counted.sent == 1
 
 
@@ -793,7 +793,7 @@ async def test_failures_a_retry_would_leave_pending_hold_no_place_in_the_scan(
     await ch.insert("loom.memory_projection_failures", rows, settings={"async_insert": 0})
     try:
         scan = _OnlyOrgs(ch, [erasing, young, other])
-        scanned = await scan_active_projection_failures(limit=3, ch=scan)
+        scanned = await scan_active_projection_failures(limit=3, ch=scan, exclude_orgs=frozenset())
         assert [f.org for f in scanned] == [other]
     finally:
         await ch.execute(

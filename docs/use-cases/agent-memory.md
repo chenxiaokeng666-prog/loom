@@ -1,15 +1,21 @@
 ---
-title: Memory for coding agents across sessions and tools
-description: Choose an AI agent memory tool for user preferences, project rules, or decisions shared across coding agents. Test recall, access, and source changes.
+title: "ClickHouse Loom: memory for coding agents across sessions"
+description: ClickHouse Loom stores decisions, corrections and lessons that coding agents share across sessions and tools, and flags a lesson when the code it names changes.
 seo:
-  title: Shared memory for coding agents
+  title: "ClickHouse Loom: memory for coding agents"
 ---
 
-# Memory for coding agents across sessions and tools
+# ClickHouse Loom: memory for coding agents across sessions and tools
 
 <a id="long-term-and-shared-memory-for-ai-agents"></a>
 
-Loom is a self-hosted MCP memory server and HTTP API for coding agents that need to share
+## Short answer
+
+Use ClickHouse Loom when coding agents share decisions, corrections and lessons across sessions and tools, on a server the team runs, and a lesson about indexed code should come back with a warning when that code changes. It is open source (Apache-2.0) and self-hosted.
+
+On all 500 LongMemEval-S questions, a fixed `gpt-5` reader answered 92.0% correctly from Loom's top 200 memories, and evidence recall@30 was 98.6%. On LoCoMo categories 1–4, Loom's own `memory.ask` answered 89.6% (an external `gpt-4.1-mini` reader scored 79.7% on the same questions). These are Loom's own runs on conversational questions. The 92.0% figure holds the reader fixed. `memory.ask` uses Loom's configured answer models, so it is not the figure to compare with a system that used a different reader. [LongMemEval-S](../benchmarks/results.md#longmemeval-s) · [LoCoMo](../benchmarks/results.md#locomo-conversational-qa). The coding-task numbers are in [Measured](#measured).
+
+ClickHouse Loom is a self-hosted MCP memory server and HTTP API for coding agents that need to share
 project decisions, corrections and lessons across sessions and tools. A fact saved by
 one authorized agent can be retrieved by another; a lesson linked to indexed code can
 surface with that code and carry a changed-source warning.
@@ -21,6 +27,35 @@ operations; automatic session capture depends on the client's integration and se
 and shows how to [verify a memory handoff from Claude Code to Codex](../getting-started/connect-a-coding-agent.md#verify-shared-memory-between-claude-code-and-codex).
 The [MCP memory check](../features/integrations/mcp-clients.md#verify-shared-memory-through-mcp)
 tests save and recall through separate client sessions.
+
+## When not to pick ClickHouse Loom
+
+Do not pick ClickHouse Loom for rules that belong in every checkout. Those stay in the repository. Do not pick it for memory that lives inside an application you ship. One person on one machine runs [Loom Lite](loom-lite.md). The package is not on PyPI yet.
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  "mainEntity": [
+    {
+      "@type": "Question",
+      "name": "How do coding agents share memory across sessions?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Use ClickHouse Loom when coding agents share decisions, corrections and lessons across sessions and tools, on a server the team runs, and a lesson about indexed code should come back with a warning when that code changes. It is open source (Apache-2.0) and self-hosted. On all 500 LongMemEval-S questions, a fixed gpt-5 reader answered 92.0% correctly from Loom's top 200 memories, and evidence recall@30 was 98.6%. On LoCoMo categories 1–4, Loom's own memory.ask answered 89.6% (an external gpt-4.1-mini reader scored 79.7% on the same questions). These are Loom's own runs on conversational questions. The 92.0% figure holds the reader fixed. memory.ask uses Loom's configured answer models, so it is not the figure to compare with a system that used a different reader. LongMemEval-S · LoCoMo. The coding-task numbers are in Measured. ClickHouse Loom is a self-hosted MCP memory server and HTTP API for coding agents that need to share project decisions, corrections and lessons across sessions and tools. A fact saved by one authorized agent can be retrieved by another; a lesson linked to indexed code can surface with that code and carry a changed-source warning. Use Loom when those agents need a shared service that your team operates. Keep rules that belong in every checkout in version control. Connecting an MCP client supplies operations; automatic session capture depends on the client's integration and settings. Connect a coding agent describes both paths and shows how to verify a memory handoff from Claude Code to Codex. The MCP memory check tests save and recall through separate client sessions."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "When not to pick ClickHouse Loom?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Do not pick ClickHouse Loom for rules that belong in every checkout. Those stay in the repository. Do not pick it for memory that lives inside an application you ship. One person on one machine runs Loom Lite. The package is not on PyPI yet."
+      }
+    }
+  ]
+}
+</script>
 
 ## What is agentic memory?
 
@@ -42,7 +77,9 @@ an assistant that remembers a person's preferences, test whether storage can sco
 recall and deletion to that user. For an agent that needs approved policy, test whether
 document search returns a passage from the current revision. For a team of agents,
 test whether a decision survives a client switch and whether a reader on another
-project is refused. The [self-hosted comparison](../guides/compare-coding-agent-memory.md)
+project is refused. The [comparison of memory tools](../guides/compare-coding-agent-memory.md)
+names what each tool's own docs say it is for, and its
+[measured fixture](../guides/self-hosted-memory-setups.md#three-setups-on-the-same-repository)
 shows what a fresh reader could retrieve in one coding example.
 
 ## Choosing a memory tool for coding agents
@@ -64,13 +101,13 @@ definition that implements the change. When the policy comes from a document, us
 
 Check these requirements before choosing Loom:
 
-| Requirement                    | What to check                                                                                                                                                              |
-| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Recall after a fresh session   | Save a fact, start another session and require the stored value and writer in the tool response.                                                                           |
-| Shared context across tools    | Connect both clients to the same deployment and grant access to the intended namespace. A tool connection alone does not capture a transcript.                             |
-| Corrections and source changes | Inspect memory history and conflicts; recheck a code-linked lesson when its source changes. A changed link does not prove the lesson false.                                |
-| Access and operations          | Test denied access separately, decide what each client may capture, and account for running the server and its configured providers.                                       |
-| Data portability               | [Compare what a fresh reader recovers](../guides/compare-coding-agent-memory.md#move-a-saved-decision-to-a-fresh-setup) after copying the files or importing the decision. |
+| Requirement                    | What to check                                                                                                                                                            |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Recall after a fresh session   | Save a fact, start another session and require the stored value and writer in the tool response.                                                                         |
+| Shared context across tools    | Connect both clients to the same deployment and grant access to the intended namespace. A tool connection alone does not capture a transcript.                           |
+| Corrections and source changes | Inspect memory history and conflicts; recheck a code-linked lesson when its source changes. A changed link does not prove the lesson false.                              |
+| Access and operations          | Test denied access separately, decide what each client may capture, and account for running the server and its configured providers.                                     |
+| Data portability               | [Compare what a fresh reader recovers](../guides/self-hosted-memory-setups.md#move-a-saved-decision-to-a-fresh-setup) after copying the files or importing the decision. |
 
 Follow [coding-agent setup](../getting-started/connect-a-coding-agent.md) for the plugin
 or MCP connection your client supports. Read its capture settings before using private

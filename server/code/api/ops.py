@@ -5,6 +5,7 @@ The only module here that imports handlers; the model modules stay free of them.
 
 from __future__ import annotations
 
+from server.code.api.models_branch import CodeBranchDiffInput, CodeBranchDiffOutput
 from server.code.api.models_context import (
     CodeContextPackInput,
     CodeContextPackOutput,
@@ -34,13 +35,18 @@ from server.code.api.models_history import (
     CodeBisectCandidatesOutput,
     CodeBlameRangeInput,
     CodeBlameRangeOutput,
+    CodeCatchUpInput,
+    CodeCatchUpOutput,
     CodeFirstBuildInput,
     CodeFirstBuildOutput,
     CodeHistoryInput,
     CodeHistoryOutput,
     CodeSymbolHistoryInput,
     CodeSymbolHistoryOutput,
+    CodeWhyInput,
+    CodeWhyOutput,
 )
+from server.code.api.models_hooks import CodeChangedPathsInput, CodeChangedPathsOutput
 from server.code.api.models_ingest import (
     CodeCalibrateInput,
     CodeCalibrateOutput,
@@ -71,10 +77,16 @@ from server.code.api.models_repos import (
     CodeRepoAddOutput,
     CodeRepoRemoteBranchesInput,
     CodeRepoRemoteBranchesOutput,
+    CodeRepoRemoveAllInput,
+    CodeRepoRemoveAllOutput,
     CodeRepoRemoveInput,
     CodeRepoRemoveOutput,
     CodeRepoSetAccessInput,
     CodeRepoSetAccessOutput,
+    CodeRepoSetDocumentsInput,
+    CodeRepoSetDocumentsOutput,
+    CodeRepoSetPrDecisionsInput,
+    CodeRepoSetPrDecisionsOutput,
     CodeRepoSetSourceInput,
     CodeRepoSetSourceOutput,
     CodeReposInput,
@@ -136,6 +148,9 @@ from server.code.app.backport import handle_code_backport_gap
 from server.code.app.backport_gaps import handle_code_backport_gaps
 from server.code.app.bisect import handle_code_bisect_candidates
 from server.code.app.blame import handle_code_blame_range
+from server.code.app.branch_diff import handle_code_branch_diff
+from server.code.app.catch_up import handle_code_catch_up
+from server.code.app.changed_paths import handle_code_changed_paths
 from server.code.app.citations import handle_code_verify_citations
 from server.code.app.context import (
     handle_code_context_pack,
@@ -171,9 +186,13 @@ from server.code.app.repo_admin import (
     handle_code_repo_add_branch,
     handle_code_repo_remote_branches,
     handle_code_repo_remove,
+    handle_code_repo_remove_all,
     handle_code_repo_set_access,
+    handle_code_repo_set_documents,
+    handle_code_repo_set_pr_decisions,
     handle_code_repo_set_source,
     repo_add_audit_subject,
+    repo_remove_all_audit_subject,
 )
 from server.code.app.repos import handle_code_repos
 from server.code.app.review_brief import handle_code_review_brief
@@ -194,6 +213,7 @@ from server.code.app.symbol import (
     handle_code_verify,
 )
 from server.code.app.symbol_history import handle_code_symbol_history
+from server.code.app.why import handle_code_why
 from server.operations.base import Operation, Role
 
 OPERATIONS: list[Operation] = [
@@ -311,6 +331,42 @@ OPERATIONS: list[Operation] = [
         input_model=CodeBlameRangeInput,
         output_model=CodeBlameRangeOutput,
         handler=handle_code_blame_range,
+        idempotent=True,
+        required_role=Role.VIEWER,
+    ),
+    # The handler authorizes the repository's code namespace and each linked run's
+    # namespace: a call naming only `repo` has no namespace for the gate to check, and a
+    # refusal answers as an unknown repository.
+    Operation(
+        name="code.why",
+        maturity="experimental",
+        input_model=CodeWhyInput,
+        output_model=CodeWhyOutput,
+        handler=handle_code_why,
+        idempotent=True,
+        required_role=Role.VIEWER,
+        skip_namespace_authz=True,
+        row_scoped=True,
+    ),
+    # Gated in the handler, as code.why. A read; with `remember` it keeps the caller's
+    # position as a read receipt, the kind of row a memory read writes too.
+    Operation(
+        name="code.catch_up",
+        maturity="experimental",
+        input_model=CodeCatchUpInput,
+        output_model=CodeCatchUpOutput,
+        handler=handle_code_catch_up,
+        idempotent=True,
+        required_role=Role.VIEWER,
+        skip_namespace_authz=True,
+        row_scoped=True,
+    ),
+    Operation(
+        name="code.branch.diff",
+        maturity="experimental",
+        input_model=CodeBranchDiffInput,
+        output_model=CodeBranchDiffOutput,
+        handler=handle_code_branch_diff,
         idempotent=True,
         required_role=Role.VIEWER,
     ),
@@ -518,10 +574,21 @@ OPERATIONS: list[Operation] = [
         idempotent=True,
         required_role=Role.VIEWER,
     ),
+    # The code hook asks which files changed between its checkout's base commit and the
+    # indexed one, from this host's mirror, before it answers for a file from the index.
+    Operation(
+        name="code.changed_paths",
+        input_model=CodeChangedPathsInput,
+        output_model=CodeChangedPathsOutput,
+        handler=handle_code_changed_paths,
+        idempotent=True,
+        required_role=Role.VIEWER,
+        maturity="experimental",
+    ),
     # Org-level: the listing that says what a person may join cannot itself be
     # gated on the first code namespace — without org-readable widening that
     # would 403 every principal who has not joined the trunk. The handler
-    # authorizes each entry and lists the rest request-only.
+    # authorizes each entry and lists the rest request-only or not at all.
     Operation(
         name="code.repos",
         input_model=CodeReposInput,
@@ -533,7 +600,7 @@ OPERATIONS: list[Operation] = [
         # A scoped token (ns_roles) has no single namespace to bind this
         # org-level listing to, so the transport gate admits it by its best
         # per-namespace role instead of answering IDENTITY_INCOMPLETE; the handler still
-        # authorizes every entry per namespace and hides the rest.
+        # authorizes every entry per namespace and lists the rest request-only or not at all.
         deployment_scoped=True,
     ),
     # Org-level (no namespace to bind yet); the handler checks the caller belongs to the
@@ -580,6 +647,19 @@ OPERATIONS: list[Operation] = [
         audit=True,
     ),
     Operation(
+        name="code.repo.remove_all",
+        input_model=CodeRepoRemoveAllInput,
+        output_model=CodeRepoRemoveAllOutput,
+        handler=handle_code_repo_remove_all,
+        maturity="experimental",
+        idempotent=True,
+        required_role=Role.ADMIN,
+        audit=True,
+        audit_subject=repo_remove_all_audit_subject,
+        # One retirement per branch, then one erasure: past a 60 s client default.
+        client_timeout_s=300,
+    ),
+    Operation(
         name="code.repo.set_access",
         input_model=CodeRepoSetAccessInput,
         output_model=CodeRepoSetAccessOutput,
@@ -596,6 +676,28 @@ OPERATIONS: list[Operation] = [
         output_model=CodeRepoSetSourceOutput,
         handler=handle_code_repo_set_source,
         # One state write and one cache refresh
+        idempotent=True,
+        required_role=Role.ADMIN,
+        audit=True,
+        maturity="experimental",
+    ),
+    Operation(
+        name="code.repo.set_documents",
+        input_model=CodeRepoSetDocumentsInput,
+        output_model=CodeRepoSetDocumentsOutput,
+        handler=handle_code_repo_set_documents,
+        # One state read and one state write
+        idempotent=True,
+        required_role=Role.ADMIN,
+        audit=True,
+        maturity="experimental",
+    ),
+    Operation(
+        name="code.repo.set_pr_decisions",
+        input_model=CodeRepoSetPrDecisionsInput,
+        output_model=CodeRepoSetPrDecisionsOutput,
+        handler=handle_code_repo_set_pr_decisions,
+        # One state read and at most one state write
         idempotent=True,
         required_role=Role.ADMIN,
         audit=True,

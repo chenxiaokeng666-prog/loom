@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -10,7 +11,7 @@ import pytest
 
 from server import boot, worker_main
 from server.core import ch as ch_module
-from server.core import instances, retirement
+from server.core import instances, pg, retirement
 from server.insights.app import provider_barrier
 from server.memory.app import embedder_calibration
 from server.settings import settings
@@ -25,6 +26,7 @@ async def worker_boot(monkeypatch):
     expected = RuntimeError("first cell write failed")
     fail = [False]
     first_error = [expected]
+    sent = []  # the child's Postgres statements
     cleanup_errors = {}
     gate = retirement.get_gate()
 
@@ -43,10 +45,17 @@ async def worker_boot(monkeypatch):
     async def enroll():
         gate.enrolled = True
 
-    async def cell_beat(_ch):
-        events.append("cell beat")
-        if fail[0]:
-            raise first_error[0]
+    async def execute(sql, *_args):
+        sent.append(sql)
+        if sql == instances._UPSERT_CELL:
+            events.append("cell beat")
+            if fail[0]:
+                raise first_error[0]
+        return "OK"
+
+    @contextlib.asynccontextmanager
+    async def transaction():
+        yield SimpleNamespace(execute=execute)
 
     async def services(_ch):
         events.append("services")
@@ -96,12 +105,16 @@ async def worker_boot(monkeypatch):
     monkeypatch.setattr(boot, "start_cell_state", state)
     monkeypatch.setattr(boot, "leave_deployment", leave)
     monkeypatch.setattr(provider_barrier, "register_process", enroll)
-    monkeypatch.setattr(instances, "cell_beat", cell_beat)
+    monkeypatch.setattr(pg, "transaction", transaction)
     monkeypatch.setattr(worker_main, "_start_services", services)
     monkeypatch.setattr(worker_main, "get_supervisor", Supervisor)
     monkeypatch.setattr(worker_main, "_drain", drain)
     monkeypatch.setattr(child, "beat", AsyncMock())
     monkeypatch.setattr(embedder_calibration, "stop_refresh_loop", lambda: None)
+    # The real freeze collects the whole test process's heap, which takes seconds once other
+    # tests have filled it; test_workers_child.py runs the real one.
+    monkeypatch.setattr(boot, "build_embedder", lambda: events.append("embedder built"))
+    monkeypatch.setattr(boot, "freeze_startup_heap", lambda: events.append("heap frozen"))
     return SimpleNamespace(
         events=events,
         tasks=tasks,
@@ -109,6 +122,7 @@ async def worker_boot(monkeypatch):
         expected=expected,
         fail=fail,
         first_error=first_error,
+        sent=sent,
         cleanup_errors=cleanup_errors,
         gate=gate,
     )
@@ -121,9 +135,13 @@ async def test_worker_acknowledges_own_cell_before_work_and_stops_it_before_reti
         async with asyncio.timeout(1.0):
             await worker_main._serve(-1, -1)
         assert "cell beat" in value.events
+        # Committed after the local flush, so a stalled synchronous standby holds no boot.
+        assert value.sent[:2] == [instances.org_registry.LOCAL_COMMIT, instances._UPSERT_CELL]
         assert value.events.index("cell state") < value.events.index("cell beat")
         assert value.events.index("cell beat") < value.events.index("services")
-        assert value.events.index("services") < value.events.index("supervisor")
+        assert value.events.index("services") < value.events.index("embedder built")
+        assert value.events.index("embedder built") < value.events.index("supervisor")
+        assert value.events.index("supervisor") < value.events.index("heap frozen")
         assert value.producers and all(task.done() for task in value.producers)
         assert all(task.done() for task in value.tasks)
         assert value.events.index("drain") < value.events.index("retire")

@@ -1,7 +1,9 @@
 import { type CSSProperties, useEffect, useRef, useState } from "react";
 import { Button } from "@clickhouse/click-ui/Button";
 import { Select } from "@clickhouse/click-ui/Select";
-import { moveKnowledge, type KnowledgeMoveResult, type MoveRefusal } from "../api";
+import { inspectRemovalEffects, moveKnowledge, type KnowledgeMoveResult, type MoveRefusal } from "../api";
+import { type Effects, moveEffects } from "../lib/deletedDocuments";
+import { holdErrorCopy } from "../lib/legalHolds";
 import { toast } from "../components/Toast";
 import { Alert } from "../components/ui";
 import { CollectionsListNote } from "../components/ui/CollectionsListNote";
@@ -94,6 +96,17 @@ export function MoveDocumentsDialog({
   // Closing it stops the calls still to send; the one in flight runs to its answer.
   const stop = useRef<AbortController | null>(null);
   useEffect(() => () => stop.current?.abort(), []);
+  // What the move does to the decisions mined from the documents here, read once as it
+  // opens; unread (or a server that does not know it), the dialog says nothing of them.
+  const [effects, setEffects] = useState<Effects | null>(null);
+  const [asked] = useState(sourceUris); // the documents as it opened
+  useEffect(() => {
+    const ctrl = new AbortController();
+    void inspectRemovalEffects({ org, namespace: from }, asked, ctrl.signal).then((e) => {
+      if (!ctrl.signal.aborted) setEffects(e);
+    });
+    return () => ctrl.abort();
+  }, [org, from, asked]);
   const adding = action === "add-to-collection";
   const destinations = adding ? places.filter((p) => p.kind !== "namespace") : places;
   const target = destinations.find((p) => p.namespace === to) ?? null;
@@ -117,12 +130,18 @@ export function MoveDocumentsDialog({
       onClose();
       return;
     }
-    const gone = new Set(moved);
+    const held = holdErrorCopy(r.error, "move", left.length, from);
+    // A call a legal hold refuses before its claims moves nothing; one refused under a
+    // document's claims, by a hold placed or the holds unread while it ran, moves its other
+    // documents, which its words count.
+    const gone = new Set([...moved, ...(held?.moved ?? [])]);
     setLeft(left.filter((u) => !gone.has(u)));
     // A selection sent in several calls may have moved some before the stop.
     const before = moved.length ? ` ${documents(moved.length)} moved before that.` : "";
     if (!r.found) {
       setError(`You can no longer add documents to ${target.label}.${before}`);
+    } else if (held) {
+      setError(`${held.text}${before}`);
     } else {
       // The failed call may have moved some of its own before it failed. The error
       // words end the line: they may close with a retry tail.
@@ -172,6 +191,11 @@ export function MoveDocumentsDialog({
             ))}
           </Select>
           {target && <p className="text-sm text-text-muted">{sharing(target)}</p>}
+          {target && moveEffects(effects, target.label, left.length) && (
+            <p className="text-sm text-text-muted">
+              {`${left.length === 1 ? "It is" : "They are"} written there whole and deleted here. ${moveEffects(effects, target.label, left.length)}`}
+            </p>
+          )}
           <CollectionsListNote state={placesReading} />
           {destinations.length === 0 && !placesReading && (
             <p className="text-sm text-text-muted">

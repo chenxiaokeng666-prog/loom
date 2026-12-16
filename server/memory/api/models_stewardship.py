@@ -61,6 +61,9 @@ class StewardshipReview(BaseModel):
     # The same version as a decimal string, exact for a JavaScript caller (the number
     # is above 2^53, which JSON.parse rounds).
     target_version_text: str
+    # The document revision that held the reviewed text; null for a memory's review and
+    # for a review stored without one.
+    target_revision: int | None = None
 
 
 class StewardshipReviewRow(StewardshipReview):
@@ -91,6 +94,17 @@ class StewardshipItem(ProjectedRow):
     # When a confirmed review of the current content runs out; null without one.
     next_review_at: datetime | None = None
     last_review: StewardshipReview | None = None
+    # True when a document's text was stored again after its last review and its content
+    # hash is the reviewed one: the words are the same and the review stands. Always
+    # false for a memory, and for a review that stored no revision.
+    rewritten_since_review: bool = False
+    # Open marks on a document target's sections; null for a memory target and when the
+    # count could not be read.
+    open_marks: int | None = None
+    # Agents' drafts of a document target waiting for a person, to a writer of the
+    # namespace on stewardship.list; null for a memory target, to another reader, and
+    # when the count was not read.
+    open_drafts: int | None = None
 
 
 class StewardshipAssignOutput(BaseModel):
@@ -107,7 +121,7 @@ class StewardshipListInput(BaseModel):
     org: str
     namespace: str
     # Only items in one of these states; empty lists every state.
-    state: list[State] = Field(default_factory=list)
+    state: list[State] = Field(default_factory=list, fail_fast=True)
     # Only items whose steward has a problem.
     problems_only: bool = False
     # Only items the caller is responsible for.
@@ -127,6 +141,9 @@ class StewardshipCounts(BaseModel):
     by_state: dict[str, int] = Field(default_factory=dict)
     # Items per problem; a problem with no item is left out.
     by_problem: dict[str, int] = Field(default_factory=dict)
+    # Items that have a state and name nobody who can act: no steward that can, and no
+    # fallback steward that can.
+    nobody_to_act: int = 0
 
 
 class StewardshipListOutput(BaseModel):

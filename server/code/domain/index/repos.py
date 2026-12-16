@@ -8,7 +8,8 @@ either:
     single-repo shape; an empty LOOM_CODE_REPO (the default) configures no scalar
     entry, so a fresh install indexes nothing until a repository is configured; or
   * LOOM_CODE_REPOS_JSON — a JSON array of repo configs; when set it
-    REPLACES the scalar config entirely:
+    REPLACES the scalar config entirely, and an empty array configures no
+    operator entry at all (no error, no scalar fallback):
 
       [{"org": "acme", "namespace": "code-widgets",
         "repo": "acme/widgets",
@@ -21,15 +22,17 @@ either:
         "github_token": "", "org_readable": true,
         "git_extra_branches": "release/*",
         "git_proxy_identity": "", "forge": "",
-        "classification": "standard"}]
+        "classification": "standard", "indexer": "local"}]
 
 Missing per-repo fields fall back to the scalar settings, so a second repo only declares
 what differs; an entry that names no `org` or `repo` while the scalar setting is empty
 too is skipped (a configuration error, never a guess). `classification: "restricted"`
 marks a private repository's index: it forces `org_readable` off, registers the
 directory row restricted, and every read of the namespace needs a token that names it
-plus a live direct grant. Every worker iterates ``configured_repos()`` per pass; a
-failure on one repo never blocks the others (each is wrapped by the caller).
+plus a live direct grant. `indexer: "external"` marks an entry another Loom instance
+indexes: this deployment starts no git for it (`externally_indexed`). Every worker
+iterates ``configured_repos()`` per pass; a failure on one repo never blocks the others
+(each is wrapped by the caller).
 """
 
 from __future__ import annotations
@@ -40,7 +43,7 @@ import os
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from server.core.errors import BackendUnavailableError, ValidationError
@@ -68,8 +71,8 @@ class RepoConfig:
     # they can and should share the bare clone (`git_dir`).
     scip_checkout_dir: str = ""
     # Which compiler-tier producer indexes this entry's checkout: "clang", "typescript",
-    # "go" or "python". One per entry, like the checkout. '' reads it from the tree's
-    # build manifests (producer_inference).
+    # "go", "python" or "jvm". One per entry, like the checkout. '' reads it from the
+    # tree's build manifests (producer_inference).
     scip_producer: str = ""
     # Further compiler tiers over the same tree, each in its own checkout
     # (`checkout_for`) so two producers never move one working tree under each other:
@@ -141,8 +144,14 @@ class RepoConfig:
     # settings.code_git_proxy_identity. Not a secret.
     git_proxy_identity: str = ""
     # `forgejo` when the entry's remote is a Forgejo host: its pull requests are then
-    # read from that host's REST API. '' = the host says (GitHub) or has no PR source.
+    # read from that host's REST API. `git` for a self-hosted server whose `#N` names a
+    # pull request: its merged PRs are read from the mirror's first-parent history.
+    # '' = the host says (`pr_source`).
     forge: str = ""
+    # Who builds this entry's index: "local" (this deployment's workers clone, fetch and
+    # index it) or "external" (another Loom instance ships the index, and this deployment
+    # starts no git for the entry).
+    indexer: str = "local"
 
     @property
     def label(self) -> str:
@@ -163,11 +172,20 @@ class RepoConfig:
 
     @property
     def pr_source(self) -> str:
-        """Where the entry's merged-PR history is read from: `github`, `forgejo`, or ''
-        for a host with no PR source."""
+        """Where the entry's merged-PR history is read from: `github`, `forgejo`, `git`
+        (the mirror's first-parent history, for an entry with `forge: git` this deployment
+        indexes itself), or '' for none."""
         if self.forge == "forgejo":
             return "forgejo"
-        return "github" if self.provider == "github" else ""
+        if self.provider == "github":
+            return "github"
+        from server.code.domain.index.remote import public_provider
+
+        # The entry says its server's `#N` names a pull request; Loom cannot tell from the
+        # remote, and every reader of the ledger takes `#N` for a PR. On gitlab.com and
+        # bitbucket.org, under any alias, `#N` is an issue whatever the entry says.
+        on_server = (public_provider(self.git_remote) or self.provider) == "git"
+        return "git" if self.forge == "git" and on_server and not externally_indexed(self) else ""
 
     @property
     def profile(self) -> str:
@@ -244,13 +262,19 @@ def sibling_checkout(base: str, producer: str) -> str:
     return f"{base.rstrip('/')}.{producer}"
 
 
+def default_checkout_dir(scalar_checkout: str, namespace: str) -> str:
+    """An operator entry's default checkout: `checkout-<namespace>` beside the scalar
+    checkout (code_scip_checkout_dir)."""
+    parent = os.path.dirname(scalar_checkout.rstrip("/")) or "."
+    return os.path.join(parent, f"checkout-{namespace}")
+
+
 def _default_checkout_dir(base: RepoConfig, ns: str) -> str:
-    """The scalar checkout for the scalar namespace; a sibling directory
-    named after the namespace for every other entry."""
+    """The scalar checkout for the scalar namespace; default_checkout_dir for every
+    other entry."""
     if ns == base.namespace:
         return base.scip_checkout_dir
-    parent = os.path.dirname(base.scip_checkout_dir.rstrip("/")) or "."
-    return os.path.join(parent, f"checkout-{ns}")
+    return default_checkout_dir(base.scip_checkout_dir, ns)
 
 
 # A configuration error is a STATE, not an event. Every code worker calls
@@ -314,7 +338,8 @@ def registry_repos() -> list[RepoConfig]:
 
 
 _registry_namespaces: frozenset[tuple[str, str]] = frozenset()
-# Namespaces a member added from the page, active or removed (`set_registry_repos`).
+# Namespaces the page owns (`set_registry_repos`): a branch a member added, active or
+# removed, and an operator entry a maintainer retired (`repo_registry.retire_operator_entry`).
 _page_namespaces: frozenset[tuple[str, str]] = frozenset()
 # A read of loom.code_repos has reached the snapshot since the process started.
 _registry_loaded = False
@@ -333,7 +358,8 @@ def registry_namespaces() -> frozenset[tuple[str, str]]:
 
 def set_registry_repos(entries: list[RepoConfig], page: frozenset[tuple[str, str]]) -> None:
     """Replace the registry snapshot with a fresh read: the active entries, and the
-    (org, namespace) of every branch a member added from the page, removed ones too."""
+    (org, namespace) of every page row, removed ones too: a branch a member added, or an
+    operator entry a maintainer retired."""
     global _registry_repos, _registry_namespaces, _page_namespaces, _registry_loaded
     _registry_repos = list(entries)
     # An access row is not a branch (`_with_registry`).
@@ -345,8 +371,8 @@ def set_registry_repos(entries: list[RepoConfig], page: frozenset[tuple[str, str
 
 
 def page_namespaces() -> frozenset[tuple[str, str]]:
-    """(org, namespace) of every branch added from the page, removed ones too (no I/O);
-    empty while self-service is off."""
+    """(org, namespace) of every branch added from the page, removed ones too, and of every
+    operator entry retired there (no I/O); empty while self-service is off."""
     return _page_namespaces if settings.code_self_service_enabled else frozenset()
 
 
@@ -379,11 +405,12 @@ def configured_repos() -> list[RepoConfig]:
 
 
 def known_repo_count() -> int:
-    """How many entries this process knows are configured (no store read; a `realpath`
+    """How many entries this process knows it indexes itself (no store read; a `realpath`
     and a stat of each entry's clone dir): the operator's, and the self-service
-    registry's once it is read. Zero means no repository job is owed
-    (`sandbox.job_owed`)."""
-    return len(_operator_entries() if registry_unread() else configured_repos())
+    registry's once it is read, without the ones another Loom instance indexes. Zero
+    means no repository job is owed (`sandbox.job_owed`)."""
+    entries = _operator_entries() if registry_unread() else configured_repos()
+    return sum(1 for c in entries if not externally_indexed(c))
 
 
 def require_registry_read() -> None:
@@ -395,16 +422,17 @@ def require_registry_read() -> None:
 def default_code_namespace(org: str) -> str:
     """The deployment's code namespace (`code_namespace`), the default of a code call
     in `org` that names none. ValidationError when a member added that namespace from
-    the page: its operator entry is skipped (`_with_registry`), so the default never
-    lands on the member's branch. RegistryUnread while that is not known yet."""
+    the page or a maintainer retired it there: its operator entry is skipped
+    (`_with_registry`), so the default never lands on the member's branch or on a retired
+    index. RegistryUnread while that is not known yet."""
     ns = str(settings.code_namespace)
     if not ns:
         return ""
     require_registry_read()
     if (org, ns) in page_namespaces():
         raise ValidationError(
-            f"the default code namespace {org}/{ns} was added from the Repositories page "
-            "and is not this deployment's default; name the code namespace to read "
+            f"the default code namespace {org}/{ns} was added or retired on the Repositories "
+            "page and is not this deployment's default; name the code namespace to read "
             "(code.repos lists them)",
             code="DEFAULT_NAMESPACE_REFUSED",
         )
@@ -442,7 +470,8 @@ def config_entry(org: str, namespace: str) -> RepoConfig | None:
 def _with_registry(env_repos: list[RepoConfig]) -> list[RepoConfig]:
     """The operator's entries first, then the registry's. An entry whose namespace a
     member added from the page, even one removed since, is skipped: that member's
-    grants there must not become an operator entry's. A registry row for an entry's
+    grants there must not become an operator entry's. So is an entry a maintainer
+    retired, which leaves the same removed page row. A registry row for an entry's
     own namespace is a maintainer's ACCESS row: its classification and join policy win
     over the entry's (the entry keeps every other field), so the maintainer's decision
     survives every boot. An access row whose entry is gone is dropped."""
@@ -462,8 +491,9 @@ def _with_registry(env_repos: list[RepoConfig]) -> list[RepoConfig]:
             if c.label not in _skipped_logged:
                 _skipped_logged.add(c.label)
                 logger.warning(
-                    "code repo %s skipped: a member added that namespace from the "
-                    "Repositories page; list the entry under another namespace",
+                    "code repo %s skipped: its namespace was added or retired on the "
+                    "Repositories page; remove the entry from the deployment "
+                    "configuration, or list it under another namespace",
                     c.label,
                 )
             continue
@@ -589,19 +619,21 @@ def _configured_from_env(config: Settings, errors: dict[str, str]) -> list[RepoC
     """Parse explicit operator settings, collecting diagnostics without publishing them."""
     raw = config.code_repos_json.strip()
     if not raw:
-        scalar = _scalar_entries(config, errors)
-        return scalar
+        return _scalar_entries(config, errors)
     try:
         entries = json.loads(raw)
     except Exception:  # noqa: BLE001 — a malformed value falls back below, never fails the config read
         entries = None
-    if not (isinstance(entries, list) and entries):
+    if isinstance(entries, list) and not entries:
+        # An empty array names no operator entry: a deployment whose repositories all
+        # come from the registry says exactly that. No error, no scalar entry either.
+        return []
+    if not isinstance(entries, list):
         errors["json"] = (
             "LOOM_CODE_REPOS_JSON is not a JSON array — falling back to the "
             "scalar single-repo config"
         )
-        scalar = _scalar_entries(config, errors)
-        return scalar
+        return _scalar_entries(config, errors)
     base = _scalar_repo(config)
     repos: list[RepoConfig] = []
     seen: set[str] = set()
@@ -631,26 +663,14 @@ def _configured_from_env(config: Settings, errors: dict[str, str]) -> list[RepoC
                 f"code repo {ns} names no '{field}' and LOOM_CODE_{field.upper()} is empty, skipped"
             )
             continue
-        classification = str(e.get("classification") or "standard").strip().lower()
-        if classification not in ("standard", "restricted"):
-            errors[f"classification:{ns}"] = (
-                f"code repo {ns}: classification {classification!r} is not "
-                "standard|restricted — treated as restricted (fail closed)"
-            )
-            classification = "restricted"
-        org_readable = bool(e["org_readable"]) if "org_readable" in e else base.org_readable
-        if classification == "restricted" and org_readable:
-            # A restricted entry cannot be org-readable. The config said both: the
-            # narrower wins, and the contradiction is a state.
-            if "org_readable" in e:
-                errors[f"restricted_org_readable:{ns}"] = (
-                    f"code repo {ns}: classification=restricted overrides org_readable=true"
-                )
-            org_readable = False
+        classification, org_readable = _entry_reach(e, ns, base, errors)
         git_dir, git_remote = _entry_clone_fields(e, ns, repo_name, base)
         proxy_identity = _entry_git_proxy_identity(e, ns, errors)
-        if proxy_identity is None:
+        if (indexer := _entry_indexer(e, ns, errors)) is None or proxy_identity is None:
             continue
+        # An externally indexed entry holds no clone, but entries on one `git_dir` are
+        # read as branches of one repository (`trunk_entry`, the blame siblings): its
+        # directory is checked as any entry's.
         if _clone_taken(clone_holders, git_dir, git_remote, ns, errors):
             continue
         repos.append(
@@ -661,14 +681,11 @@ def _configured_from_env(config: Settings, errors: dict[str, str]) -> list[RepoC
                 git_dir=git_dir,
                 git_remote=git_remote,
                 git_branch=str(e.get("git_branch") or base.git_branch),
-                # An entry that names no prefixes indexes its whole tree (the denylist
-                # governs); the scalar's prefixes belong to the scalar entry alone
-                path_prefixes=_prefixes(str(e.get("path_prefixes") or "")) or WHOLE_TREE,
-                # The deployment's GitHub token never goes to another forge's host
-                github_token=str(
-                    e.get("github_token")
-                    or ("" if _entry_forge(e) == "forgejo" else base.github_token)
-                ),
+                # Prefixes as a JSON list or a comma-separated string, as `exclude` takes
+                # them. An entry that names none indexes its whole tree (the denylist
+                # governs); the scalar's prefixes belong to the scalar entry alone.
+                path_prefixes=_globs(e.get("path_prefixes")) or WHOLE_TREE,
+                github_token=str(e.get("github_token") or base.github_token),
                 org_readable=org_readable,
                 classification=classification,
                 public=(bool(e["public"]) if "public" in e else base.public)
@@ -701,8 +718,10 @@ def _configured_from_env(config: Settings, errors: dict[str, str]) -> list[RepoC
                 ignore_file=(str(e["ignore_file"]) if "ignore_file" in e else base.ignore_file),
                 git_proxy_identity=proxy_identity,
                 forge=_entry_forge(e),
+                indexer=indexer,
             )
         )
+        repos[-1] = _own_token_only(repos[-1], str(e.get("github_token") or ""))
     if not repos:
         repos = _scalar_entries(config, errors)
     return repos
@@ -775,9 +794,46 @@ def _entry_clone_fields(
     return git_dir, git_remote
 
 
+def _own_token_only(cfg: RepoConfig, entry_token: str) -> RepoConfig:
+    """`cfg` without the deployment's GitHub token where the entry names its host as
+    another server's (`forge: forgejo` or `git`): the token goes to github.com only, never
+    to a host whose remote names another, or does not parse."""
+    from server.code.domain.index.remote import public_provider
+
+    reads_github = cfg.pr_source == "github" and public_provider(cfg.git_remote) == "github"
+    if cfg.forge in ("forgejo", "git") and not entry_token and not reads_github:
+        return replace(cfg, github_token="")
+    return cfg
+
+
 def _entry_forge(e: dict[str, Any]) -> str:
     """An entry's `forge` ('' for GitHub), lowercased."""
     return str(e.get("forge") or "").strip().lower()
+
+
+def _entry_reach(
+    e: dict[str, Any], ns: str, base: RepoConfig, errors: dict[str, str]
+) -> tuple[str, bool]:
+    """An entry's `(classification, org_readable)`. An unknown classification reads as
+    restricted, and a restricted entry is never org-readable; `errors` gets the reason
+    when either overrides a value the entry itself gave. `public` is narrowed at the
+    call site."""
+    classification = str(e.get("classification") or "standard").strip().lower()
+    if classification not in ("standard", "restricted"):
+        errors[f"classification:{ns}"] = (
+            f"code repo {ns}: classification {classification!r} is not "
+            "standard|restricted — treated as restricted (fail closed)"
+        )
+        classification = "restricted"
+    org_readable = bool(e["org_readable"]) if "org_readable" in e else base.org_readable
+    if classification == "restricted" and org_readable:
+        # The config said both: the narrower wins, and the contradiction is a state.
+        if "org_readable" in e:
+            errors[f"restricted_org_readable:{ns}"] = (
+                f"code repo {ns}: classification=restricted overrides org_readable=true"
+            )
+        org_readable = False
+    return classification, org_readable
 
 
 def _entry_git_proxy_identity(e: dict[str, Any], ns: str, errors: dict[str, str]) -> str | None:
@@ -793,6 +849,20 @@ def _entry_git_proxy_identity(e: dict[str, Any], ns: str, errors: dict[str, str]
         f"code repo {ns} skipped: git_proxy_identity takes letters, digits and "
         ". _ ~ @ - only, at most 128 characters"
     )
+    return None
+
+
+INDEXER_VALUES: tuple[str, ...] = ("local", "external")
+
+
+def _entry_indexer(e: dict[str, Any], ns: str, errors: dict[str, str]) -> str | None:
+    """An entry's `indexer` (`local` when it names none), or None with the reason in
+    `errors` for a value that is neither: the entry is skipped, since indexing it here
+    would clone a repository the operator meant another instance to index."""
+    indexer = str(e.get("indexer") or "local").strip().lower()
+    if indexer in INDEXER_VALUES:
+        return indexer
+    errors[f"indexer:{ns}"] = f"code repo {ns} skipped: indexer {indexer!r} is not local|external"
     return None
 
 
@@ -812,6 +882,21 @@ def repo_for_namespace(org: str, namespace: str) -> RepoConfig | None:
         if cfg.org == org and cfg.namespace == namespace:
             return cfg
     return None
+
+
+# The tail of the mirror gates' answer for an externally indexed entry.
+INDEXED_ELSEWHERE = "is indexed by another Loom instance"
+
+
+def externally_indexed(cfg: Any) -> bool:
+    """Whether another Loom instance builds `cfg`'s index: this deployment then starts
+    no git for it. False for no entry."""
+    return cfg is not None and getattr(cfg, "indexer", "local") == "external"
+
+
+def local_repos() -> list[RepoConfig]:
+    """The configured entries this deployment indexes itself."""
+    return [c for c in configured_repos() if not externally_indexed(c)]
 
 
 # The branch names a repository's trunk entry carries.

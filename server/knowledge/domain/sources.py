@@ -9,13 +9,16 @@ caller-supplied host is ever connected to.
 A `gdrive`, `notion` or `linear` source reads a list of items (`parse_items`);
 `config` in the id-list form (`folder_ids`, `page_ids`, `project_ids`) is turned into
 items (`items_from_config`) and written alongside them while every item fits in
-it (`config_from_items`). A `recording` source keeps its config and has no items.
+it (`config_from_items`). A `recording` source keeps its config and has no items. A
+`slack` source reads channel items, each stamped with the time reading started
+(`read_from`), and keeps `backfill_days` and the workspace's `team_id` in its config.
 """
 
 from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -25,7 +28,7 @@ from server.tracker.domain.sources import SOURCE_NAME_RE
 
 # The kinds a source may be. Each has a config parser here and a probe in
 # `server.knowledge.app.source_probes`.
-KINDS = ("gdrive", "linear", "notion", "recording")
+KINDS = ("gdrive", "linear", "notion", "recording", "slack")
 
 # The shared-folder store's type of a folder: a folder, never a file the sync reads.
 _FOLDER_MIME = "application/vnd.google-apps.folder"
@@ -55,6 +58,22 @@ RECORDING_ID_RE = {
     "zoom": re.compile(r"[0-9]{9,12}"),
 }
 MAX_RECORDING_IDS = 20  # not a setting: the add op's wire contract (1 to 20 ids)
+# The title a recording turn gives a transcript from its listing (source_sync_recording),
+# which names the meeting: "Meeting <id> <YYYY-MM-DD HH:MM> UTC".
+LISTING_TITLE_RE = re.compile(
+    r"^Meeting ([0-9]{9,12}) [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2} UTC$"
+)
+
+# A Slack source's channels: public ones only, by id (C…); an old private (G…) or a
+# direct (D…) conversation is never read.
+SLACK_CHANNEL_ID_RE = re.compile(r"C[A-Z0-9]{6,20}")
+MAX_SLACK_CHANNELS = 50  # not a setting: the add and update ops' wire contract
+DEFAULT_BACKFILL_DAYS = 30  # not a setting: the wire default of backfill_days
+MAX_BACKFILL_DAYS = 365  # not a setting: the wire bound of backfill_days
+# The migration whose build first knows the `slack` kind: a `slack` source is added or
+# changed only once every live process runs it, since an older build's sync would run
+# its folder turn on the row.
+SLACK_SOURCE_MIGRATION = 237
 
 # A source's items, at most.
 MAX_ITEMS = 300  # not a setting: the add and update ops' wire contract
@@ -76,6 +95,8 @@ ITEM_FIELDS: dict[str, dict[str, frozenset[str]]] = {
     },
     "notion": {"page": frozenset({"id"}), "database": frozenset({"id"})},
     "linear": {"project": frozenset({"id", "slug_id"})},
+    # `read_from` is accepted as list answers it and dropped: the server stamps it.
+    "slack": {"channel": frozenset({"id", "read_from"})},
 }
 # A filter's fields go into a store query (escaped by the client), so each has a
 # narrow pattern: a name fragment of printable characters and an ISO date.
@@ -99,8 +120,34 @@ _PROJECT_SLUG_ID_RE = re.compile(r"[0-9a-f]{12}")
 # document is never a source's.
 SYNC_WORKER_ACTOR = "worker:knowledge-source-sync"
 
-# The sync state of a source lives in loom.code_index_state under this key.
+# The actor the code ingest pass writes the documents of a repository's Markdown files
+# as (`server.code.app.index.repo_documents`). No token writes as it either: a document
+# under a repository's address prefix with another actor is some other writer's. The
+# `source_*` metadata of its documents (the blob id, the link, the commit time) belongs
+# to the pass as a synced document's belongs to the worker.
+REPO_DOCUMENTS_ACTOR = "worker:code-repo-documents"
+
+# The actors whose documents keep the `source_*` metadata their writer recorded, each
+# with what the refusal of a change calls it.
+SOURCE_METADATA_OWNERS = {
+    SYNC_WORKER_ACTOR: "a document source's sync",
+    REPO_DOCUMENTS_ACTOR: "the code index, from a repository's Markdown file",
+}
+
+# The sync state of a source lives in loom.code_index_state under this key, and in
+# Postgres mode in loom.cursors (`server/core/pg_cursors.py`) under this consumer.
 STATE_KEY_PREFIX = "knowledge_source:"
+SYNC_STATE_CONSUMER = "knowledge_source"
+# The record of the copy of the ClickHouse sync rows into loom.cursors, which in Postgres
+# mode every read, write and erasure of the state waits for
+# (`server/knowledge/app/source_states_boot.py`).
+SYNC_STATE_COPY = "knowledge_source_copy"
+# The maps of a sync state keyed by document, which grow with the source: in Postgres mode
+# each entry is a row of loom.cursor_entries, so a write changes only the entries that
+# changed. The other fields stay in the head's `detail`.
+DOCUMENT_MAPS = frozenset(
+    {"mined", "extract_waits", "file_waits", "pictures_checked", "child_pages", "worker_copies"}
+)
 
 
 # `KnowledgeSource.access`: who a source's documents are shown to.
@@ -135,7 +182,8 @@ class KnowledgeSource:
     # `worker_history`. The store writes `stored_config(src)`.
     config: dict[str, Any] = field(default_factory=dict)
     # The things the source reads (`parse_items`); a row an older build wrote has them
-    # filled from `config_json` by the store.
+    # filled from `config_json` by the store. A slack source's channels each carry the
+    # `read_from` the server stamped when reading started.
     items: list[dict[str, Any]] = field(default_factory=list)
     # The sealed credential: in `credential_enc` while the source fits the id-list config
     # (a build without items can use it), else in `secret_enc`.
@@ -158,6 +206,12 @@ class KnowledgeSource:
     # The worker subject an administrator assigned the source to (`is_assigned`); '' on
     # every other row, and on one a build without the column rewrote.
     worker_subject: str = ""
+    # Whether the sync worker mines the source's documents for decisions (`mines`);
+    # stored only when off, so a row without the key reads on.
+    mine_decisions: bool = True
+    # The repository id its documents are tagged `repo:<id>` with, so their names written
+    # as code anchor there; '' none. Stored only when set.
+    repo: str = ""
     created_by: str = ""
     active: bool = True
     # On an inactive row: an admin asked for the source's documents to be retired.
@@ -247,6 +301,19 @@ def home(src: KnowledgeSource) -> tuple[str, str]:
     return src.mirror, source_id_tag(src.source_id)
 
 
+BACKFILL_KEY_PREFIX = "discussion_turn_backfill:"
+
+
+def backfill_state_at(src: KnowledgeSource) -> tuple[str, str]:
+    """The namespace and `loom.code_index_state` key of the turn backfill's state for
+    `src`: under its namespace by name, or for a mirrored source under its mirror by id,
+    as its sync state, since its cursor and failures name mirror addresses. ValueError as
+    `home`."""
+    namespace, _tag = home(src)
+    who = src.source_id if src.access == MIRRORED_ACCESS else src.name
+    return namespace, BACKFILL_KEY_PREFIX + who
+
+
 def source_tags(tags: list[str]) -> set[str]:
     """The `source:*` tags among `tags`."""
     return {t for t in tags if t.startswith("source:")}
@@ -254,8 +321,9 @@ def source_tags(tags: list[str]) -> set[str]:
 
 def source_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     """The `source_*` keys of a document's `metadata`: what a sync records about its
-    copy (the source, the revision, for an assigned source's upload or an MCP worker
-    copy the host's id and link, and for an upload the uploader)."""
+    copy (the source, the revision, the item's link and change time, for an assigned
+    source's upload or an MCP worker copy the host's id, and for an upload the
+    uploader)."""
     return {key: value for key, value in metadata.items() if key.startswith("source_")}
 
 
@@ -269,6 +337,11 @@ def parse_config(kind: str, config: dict[str, Any]) -> dict[str, Any]:
         return _notion_config(config)
     if kind == "recording":
         return _recording_config(config)
+    if kind == "slack":
+        raise BadConfigError(
+            "a slack source takes channel items or links, not config; backfill_days is its "
+            "own field"
+        )
     raise BadConfigError(f"no config rule for kind {shown(kind)}")
 
 
@@ -421,7 +494,8 @@ def max_items(kind: str) -> int:
     item on every pass and its listing has no pass-time bound, so those keep their 20; a
     `gdrive` turn stops at the pass deadline between walk levels and between items, though
     it walks its recursive folders and reads each `file` item's metadata on every pass."""
-    return {"linear": MAX_PROJECTS, "notion": MAX_PAGE_STORE_IDS}.get(kind, MAX_ITEMS)
+    limits = {"linear": MAX_PROJECTS, "notion": MAX_PAGE_STORE_IDS, "slack": MAX_SLACK_CHANNELS}
+    return limits.get(kind, MAX_ITEMS)
 
 
 def item_key(item: dict[str, Any]) -> str:
@@ -447,6 +521,8 @@ def _item(kind: str, raw: Any, where: str) -> dict[str, Any]:
         return _filter_item(raw, where)
     if item_type == "project":
         return _project_item(raw, where)
+    if item_type == "channel":
+        return _channel_item(raw, where)
     item_id = raw.get("id")
     if item_type in ("page", "database"):
         normal = _page_store_id(item_id) if isinstance(item_id, str) else ""
@@ -479,6 +555,25 @@ def _project_item(raw: dict[str, Any], where: str) -> dict[str, Any]:
     if not _PROJECT_ID_RE.fullmatch(value):
         raise BadConfigError(f"{where}.id: {shown(project)} is not a project id (a UUID)")
     return {"type": "project", "id": value}
+
+
+def channel_ids(values: Iterable[str]) -> list[str]:
+    """Slack channel ids as a source's items hold them: stripped, upper-cased, each once,
+    in the order given."""
+    return list(dict.fromkeys(v.strip().upper() for v in values))
+
+
+def _channel_item(raw: dict[str, Any], where: str) -> dict[str, Any]:
+    """A Slack channel by its id, upper-cased; a `read_from` sent back as list answers it
+    is dropped."""
+    channel = raw.get("id")
+    value = channel.strip().upper() if isinstance(channel, str) else ""
+    if not SLACK_CHANNEL_ID_RE.fullmatch(value):
+        raise BadConfigError(
+            f"{where}.id: {shown(channel)} is not a public channel id (C followed by capitals "
+            "and digits)"
+        )
+    return {"type": "channel", "id": value}
 
 
 def _filter_item(raw: dict[str, Any], where: str) -> dict[str, Any]:
@@ -605,7 +700,7 @@ def stored_items(raw: str) -> list[dict[str, Any]]:
 
 def options_in(kind: str, config: dict[str, Any]) -> dict[str, Any]:
     """The options alone of a config, without the ids its items came from."""
-    if kind == "recording":
+    if kind in ("recording", "slack"):
         return config
     return {"include": include_in(config)} if kind == "gdrive" else {}
 
@@ -648,6 +743,15 @@ def served(src: KnowledgeSource) -> bool:
     )
 
 
+def mines(src: KnowledgeSource) -> bool:
+    """Whether the sync worker mines `src`'s documents for decisions: a source this
+    build serves, with `mine_decisions` on. A mirrored document is shown only to the
+    readers its list admits and a decision row to every reader of the namespace, and a
+    source assigned to a worker subject is written by that subject's uploads: neither
+    is mined, whatever the row holds."""
+    return served(src) and src.mine_decisions
+
+
 def mirror_synced(src: KnowledgeSource) -> bool:
     """Whether the sync worker writes `src` into its namespace's mirror: a mirrored
     folder-store source or a person's connected page/project source."""
@@ -659,16 +763,31 @@ def mirror_synced(src: KnowledgeSource) -> bool:
     )
 
 
+def turn_mapped(src: KnowledgeSource) -> bool:
+    """Whether `src`'s meeting and chat documents get turn maps, from its sync
+    (`discussion_writes.write_item`) or, for the transcripts an older build wrote, from
+    the turn backfill: a Zoom recording source's transcripts, a Drive source's Meet
+    exports and a Slack source's threads and channel-days. A recording source of a
+    removed provider keeps transcripts that never get one."""
+    if src.kind == "recording":
+        return src.config.get("provider") == "zoom"
+    return src.kind in {"gdrive", "slack"}
+
+
 # `AccessRule.reader_policy`: who reads the copies a source stores
 # (docs/features/knowledge.md, Who reads a source's copies).
 POLICY_COLLECTION_WIDE = "collection_wide"  # every reader of the namespace or collection
 POLICY_SOURCE_PERMISSION_CHECKED = "source_permission_checked"  # a reader the provider admits
 POLICY_OWNER_ONLY = "owner_only"  # the source's owner
+# The owner, and each member who links their own account, through that account.
+POLICY_CURRENT_TEAM_ACCESS = "current_team_access"
 POLICY_UNAVAILABLE = "unavailable"  # nobody, for `reason`
 POLICY_NOT_STATED = "not_stated"  # the answer does not say; never "nobody"
 # `AccessRule.reason`: the switch that stops every read of an `unavailable` source.
 REASON_AUTH_OFF = "auth_off"
 REASON_MIRRORED_SOURCES_OFF = "mirrored_sources_off"
+REASON_WORKER_COPIES_OFF = "worker_copies_off"  # a copied worker source, copies off
+REASON_WORKER_PAUSED = "worker_paused"  # a paused worker registration
 # `AccessRule.limits`: the provider's shares the permission check does not follow.
 LIMIT_GROUPS_NOT_EXPANDED = "groups_not_expanded"
 LIMIT_SELECTED_GROUPS_ONLY = "selected_groups_only"
@@ -681,7 +800,8 @@ class AccessRule:
 
     reader_policy: str
     reason: str = ""
-    # Whether the source's mode stores copies; None when the rule is not stated.
+    # Whether the source's mode stores copies; None when the rule is not stated, or
+    # does not claim the copy state (`worker_access_rule`).
     stores_copy: bool | None = None
     limits: tuple[str, ...] = ()
 
@@ -699,16 +819,38 @@ def takes_later_matches(kind: str, items: list[dict[str, Any]]) -> bool:
     return not (kind == "gdrive" and items and all(i.get("type") == "file" for i in items))
 
 
-def access_rule(src: KnowledgeSource, *, auth_on: bool, mirrors_on: bool) -> AccessRule:
+def access_rule(
+    src: KnowledgeSource, *, auth_on: bool, mirrors_on: bool, team_reads_on: bool, copies_on: bool
+) -> AccessRule:
     """The rule of `src`, the first that matches. `auth_on`: the deployment requires
-    sign-in; `mirrors_on`: it serves connected and crawl sources. An assigned source has
-    one policy: the namespace reads the copy it always keeps. Any other worker row, and
-    an `access` or mode this build does not write, state no rule, never
-    `collection_wide`; a switch that stops every read answers `unavailable`."""
+    sign-in; `mirrors_on`: it serves connected and crawl sources and a worker source's
+    live reads; `team_reads_on` and `copies_on`: it serves a worker source's team reads
+    and keeps its copies. An assigned source has one policy: the namespace reads the
+    copy it always keeps. A source worker's registration states `worker_access_rule`. A
+    worker row this build cannot read as one, and an `access` or mode this build does
+    not write, state no rule, never `collection_wide`; a switch that stops every read
+    answers `unavailable`."""
     if is_assigned(src):
         return AccessRule(POLICY_COLLECTION_WIDE, stores_copy=True)
     if is_worker_source(src):
-        return AccessRule(POLICY_NOT_STATED)
+        # That module imports this one.
+        from server.knowledge.domain.mcp_worker_source import (
+            WorkerSourceRefused,
+            decode_worker_source,
+            worker_access_rule,
+        )
+
+        try:
+            config, _ = decode_worker_source(src)
+        except WorkerSourceRefused:
+            return AccessRule(POLICY_NOT_STATED)
+        return worker_access_rule(
+            config,
+            auth_on=auth_on,
+            mirrors_on=mirrors_on,
+            team_reads_on=team_reads_on,
+            copies_on=copies_on,
+        )
     if served(src):
         return AccessRule(POLICY_COLLECTION_WIDE, stores_copy=True)
     if not mirror_synced(src):
@@ -761,10 +903,27 @@ def json_object(raw: str) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+# Which bound cut a source's last turn short; '' means the turn ran to its end. A closed
+# set: nothing else is written or answered.
+CUT_DOCUMENTS = "documents"  # the pass's document bound was spent
+CUT_TIME = "time"  # the pass's time budget was spent
+CUT_RATE_LIMITED = "rate_limited"  # the source limited the requests
+# The source's own reader stopped before the end of its listing: a listing the store
+# could not search whole, an item that listed nothing, a result the store cut.
+CUT_READER_BOUND = "reader_bound"
+CUT_REASONS = (CUT_DOCUMENTS, CUT_TIME, CUT_RATE_LIMITED, CUT_READER_BOUND)
+
+# The files of one source whose write a required regression suite holds are recorded
+# in its sync state up to this many; past it a held file is counted and not recorded.
+CHECKS_HELD_RECORDED = 500  # not a setting: it bounds one source's stored sync state
+# The held files a source's status lists, by address; `checks_held_total` counts all.
+CHECKS_HELD_SHOWN = 20  # not a setting: a wire bound the status's readers rely on
+
 # The parts of a stored sync state a reader sees, with their types. The rest
 # (`full`, `full_listed_at`, `file_waits`, `waits_reset_for`, `retry_granted_for`,
-# `request_idle_at`, `push_delivered_at`, and a page store's `child_pages`) is the
-# worker's own bookkeeping.
+# `request_idle_at`, `push_delivered_at`, `cut_at`, and a page store's `child_pages`) is
+# the worker's own bookkeeping. `checks_held` and `checks_held_total` are derived from
+# the stored record of held files (`sync_of`).
 SYNC_FIELDS: dict[str, type] = {
     "requested_at": str,
     "last_synced_at": str,
@@ -776,20 +935,95 @@ SYNC_FIELDS: dict[str, type] = {
     "unconverted_reasons": dict,
     "skipped": int,
     "error": str,
+    "cut_reason": str,
     "pending_extract": int,
     "last_extracted_at": str,
     "extracted": int,
     "flagged_pinned": int,
     "unextracted": int,
     "extract_error": str,
+    "checks_held": list,
+    "checks_held_total": int,
+    # A Slack source's: when its next request may go out after Slack limited it, and
+    # up to when its follow-the-store legs reflect Slack's changes.
+    "next_due_at": str,
+    "slack_changes_reflected_at": str,
+    "slack_reply_edits_reflected_at": str,
+    "slack_old_reply_edits_reflected_at": str,
 }
+
+
+def meeting_id_of(metadata: Mapping[str, Any], title: str) -> str:
+    """A stored recording transcript's meeting id: `metadata["source_meeting_id"]` when it
+    is a string `RECORDING_ID_RE["zoom"]` accepts, else the id in a listing title
+    (`LISTING_TITLE_RE`), else ''. A title a speaker erasure rewrote names none."""
+    stated = metadata.get("source_meeting_id")
+    if isinstance(stated, str) and RECORDING_ID_RE["zoom"].fullmatch(stated):
+        return stated
+    found = LISTING_TITLE_RE.match(title or "")
+    return found.group(1) if found else ""
 
 
 def sync_of(detail: str) -> dict[str, Any]:
     """The parts of a stored sync state a reader sees, each of its type; {} before
-    any request or pass."""
+    any request or pass. The cut reason is the last turn's alone: a turn that stamps
+    `last_synced_at` and leaves `cut_at` (a build without the field wrote it) shows none,
+    and neither does a stored word outside `CUT_REASONS`. The files a required
+    regression suite holds are listed by address, at most `CHECKS_HELD_SHOWN`, each
+    with the hash results are recorded under; `checks_held_total` counts every one, the
+    ones past the record's bound included."""
     state = json_object(detail)
-    return {k: v for k, t in SYNC_FIELDS.items() if isinstance(v := state.get(k), t)}
+    shown = {k: v for k, t in SYNC_FIELDS.items() if isinstance(v := state.get(k), t)}
+    cut_at = state.get("cut_at")
+    of_last_turn = isinstance(cut_at, str) and cut_at == state.get("last_synced_at")
+    if not of_last_turn or shown.get("cut_reason") not in CUT_REASONS:
+        shown.pop("cut_reason", None)
+    shown.update(checks_held_shown(state))
+    # Governed state Loom could not read blocks the source whatever its last turn did:
+    # governance can block a source whose sync is off.
+    blocked = state.get("blocked")
+    if isinstance(blocked, list) and (reasons := [r for r in blocked if isinstance(r, str)]):
+        shown["status"], shown["reason"] = "blocked", reasons[0]
+    return shown
+
+
+def checks_held_shown(state: dict[str, Any]) -> dict[str, Any]:
+    """`checks_held` and `checks_held_total` as a source's status serves them, from its
+    sync state: the first CHECKS_HELD_SHOWN recorded entries by address, each in the
+    fields of the refusal's entry, and how many the source holds. {} when it holds
+    none."""
+    records, total = checks_held_in(state)
+    if not total:
+        return {}
+    records.sort(key=lambda r: str(r.get("source_uri") or ""))
+    return {
+        "checks_held": [_held_entry(r) for r in records[:CHECKS_HELD_SHOWN]],
+        "checks_held_total": total,
+    }
+
+
+def checks_held_in(state: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+    """A sync state's records of the files a required regression suite holds, and how
+    many it holds: the recorded ones and those past the record's bound."""
+    held = state.get("checks_held")
+    records = [r for r in held.values() if isinstance(r, dict)] if isinstance(held, dict) else []
+    over = state.get("checks_held_over")
+    return records, len(records) + (over if isinstance(over, int) else 0)
+
+
+def _held_entry(record: dict[str, Any]) -> dict[str, Any]:
+    """One recorded held file as a source's status serves it: the fields of the
+    refusal's entry for the address."""
+    return {
+        "source_uri": str(record.get("source_uri") or ""),
+        "suite": str(record.get("suite") or ""),
+        "revision": int(record.get("suite_revision") or 0),
+        "state": str(record.get("state") or ""),
+        "passed": int(record.get("passed") or 0),
+        "failed": int(record.get("failed") or 0),
+        "unavailable": int(record.get("unavailable") or 0),
+        "content_sha256": str(record.get("content_sha256") or ""),
+    }
 
 
 def prompt_not_before(detail: dict[str, Any], *, gap_s: float, hold_s: float) -> datetime | None:
@@ -820,50 +1054,77 @@ def _aware(stored: Any) -> datetime | None:
 # What a namespace's readers see of a mirrored source's sync: never its counts, its
 # reasons or its error text, which describe what the mirror holds.
 _MIRRORED_SYNC_SHOWN = frozenset({"requested_at", "last_synced_at", "status"})
+# What the extraction leg records about documents that wait. With mining off none
+# waits and the leg leaves the source out, so the stored values describe nothing.
+_WAITING_TO_BE_MINED = frozenset({"pending_extract", "extract_error"})
 
 
 def sync_shown(src: KnowledgeSource, detail: str) -> dict[str, Any]:
     """The sync state the namespace's readers are shown for `src` (`sync_of`)."""
     shown = sync_of(detail)
-    if served(src):
-        return shown
-    return {k: v for k, v in shown.items() if k in _MIRRORED_SYNC_SHOWN}
+    if not served(src):
+        return {k: v for k, v in shown.items() if k in _MIRRORED_SYNC_SHOWN}
+    if not src.mine_decisions:
+        return {k: v for k, v in shown.items() if k not in _WAITING_TO_BE_MINED}
+    return shown
 
 
 __all__ = [
     "ASSIGNED_SOURCE_MIGRATION",
+    "BACKFILL_KEY_PREFIX",
+    "CHECKS_HELD_RECORDED",
+    "CHECKS_HELD_SHOWN",
+    "CUT_DOCUMENTS",
+    "CUT_RATE_LIMITED",
+    "CUT_READER_BOUND",
+    "CUT_REASONS",
+    "CUT_TIME",
+    "DEFAULT_BACKFILL_DAYS",
+    "DOCUMENT_MAPS",
     "GDRIVE_DEFAULT_INCLUDE",
     "GDRIVE_MIME_TYPES",
     "ITEM_FIELDS",
     "KINDS",
+    "LISTING_TITLE_RE",
     "LIMIT_GROUPS_NOT_EXPANDED",
     "LIMIT_LINK_SHARES_NOT_READ",
     "LIMIT_SELECTED_GROUPS_ONLY",
     "MAX_DEPTH",
     "MAX_FOLDERS",
+    "MAX_BACKFILL_DAYS",
     "MAX_ITEMS",
     "MAX_PAGE_STORE_IDS",
     "MAX_PROJECTS",
     "MAX_RECORDING_IDS",
+    "MAX_SLACK_CHANNELS",
     "MAX_WALK_FOLDERS",
     "MIRRORED_ACCESS",
     "NAMESPACE_ACCESS",
     "POLICY_COLLECTION_WIDE",
+    "POLICY_CURRENT_TEAM_ACCESS",
     "POLICY_NOT_STATED",
     "POLICY_OWNER_ONLY",
     "POLICY_SOURCE_PERMISSION_CHECKED",
     "POLICY_UNAVAILABLE",
     "REASON_AUTH_OFF",
     "REASON_MIRRORED_SOURCES_OFF",
+    "REASON_WORKER_COPIES_OFF",
+    "REASON_WORKER_PAUSED",
     "RECORDING_ID_RE",
     "SAMPLE_ITEMS",
+    "SLACK_CHANNEL_ID_RE",
+    "SLACK_SOURCE_MIGRATION",
     "STATE_KEY_PREFIX",
     "SYNC_FIELDS",
+    "SYNC_STATE_CONSUMER",
+    "SYNC_STATE_COPY",
     "SYNC_WORKER_ACTOR",
     "AccessRule",
     "KnowledgeSource",
     "WorkerSourceHistory",
     "access_rule",
+    "backfill_state_at",
+    "channel_ids",
     "check_filters",
     "config_from_items",
     "fits_id_list",
@@ -877,7 +1138,9 @@ __all__ = [
     "item_key",
     "items_from_config",
     "json_object",
+    "meeting_id_of",
     "max_items",
+    "mines",
     "mirror_synced",
     "mirror_uri",
     "mirror_uri_suffix",
@@ -899,6 +1162,7 @@ __all__ = [
     "sync_of",
     "sync_shown",
     "takes_later_matches",
+    "turn_mapped",
     "unique_items",
     "unknown_keys",
     "unread_file_note",

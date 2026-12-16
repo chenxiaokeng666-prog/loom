@@ -128,7 +128,7 @@ async def _live_search(mp: pytest.MonkeyPatch) -> Any:
 async def _live_publish(mp: pytest.MonkeyPatch) -> Any:
     from server.knowledge.app import live_search as ls
 
-    return await ls.publish(SimpleNamespace(check=_boom))  # type: ignore[arg-type]
+    return await ls.publish(SimpleNamespace(check=_boom, outcomes=None))  # type: ignore[arg-type]
 
 
 async def _repo_docs_renewal(mp: pytest.MonkeyPatch) -> Any:
@@ -502,6 +502,14 @@ async def _freshness(mp: pytest.MonkeyPatch) -> Any:
     return await sources._freshness("o", "n")
 
 
+async def _feed_unread(mp: pytest.MonkeyPatch) -> Any:
+    from server.code.app import reads
+    from server.tracker.app import sources
+
+    mp.setattr(reads, "code_index", lambda: _src("all_state_many"))
+    return await sources._feed_views("o", ["qa"])
+
+
 async def _authorized(_org: str, _ns: str) -> tuple[str, str, str]:
     return "o", "code", ""
 
@@ -616,6 +624,28 @@ async def _term_leg_wait(mp: pytest.MonkeyPatch) -> Any:
     return await term_leg.outcome(asyncio.ensure_future(_slow()), 0.01)
 
 
+async def _glossary_wait(mp: pytest.MonkeyPatch) -> Any:
+    from server.knowledge.app import glossary_search
+
+    async def _slow() -> Any:
+        await asyncio.sleep(5)
+
+    task = asyncio.ensure_future(_slow())
+    await asyncio.sleep(0)
+    return glossary_search._outcome(task)
+
+
+async def _glossary_read(mp: pytest.MonkeyPatch) -> Any:
+    from server.knowledge.app import glossary_search
+
+    async def _broken() -> Any:
+        raise RuntimeError("shared read failed")
+
+    task = asyncio.ensure_future(_broken())
+    await asyncio.sleep(0)
+    return glossary_search._outcome(task)
+
+
 async def _term_leg_work(mp: pytest.MonkeyPatch) -> Any:
     from server.memory.app.search import term_leg
 
@@ -684,6 +714,7 @@ _CASES: list[tuple[Driver, str]] = [
     (_vector_catch_up, "tracker: vector_fresh_dropped (RuntimeError)"),
     (_contract_unchecked, "tracker: contract_unchecked (RuntimeError)"),
     (_freshness, "tracker: freshness_unread (RuntimeError)"),
+    (_feed_unread, "tracker: feed_unread (RuntimeError)"),
     (_churn_ledger, "code_index: churn_ledger_unread (RuntimeError)"),
     (_smell_chunks, "code_index: smell_chunks_unread (RuntimeError)"),
     (_test_candidates, "tracker: test_candidates_dropped (RuntimeError)"),
@@ -695,6 +726,8 @@ _CASES: list[tuple[Driver, str]] = [
     (_adoption_followed, "mentor.brief: adoption_unread (RuntimeError)"),
     (_term_leg_wait, "memory.search: term_definitions_withheld (TimeoutError)"),
     (_term_leg_work, "memory.search: term_definitions_withheld (TimeoutError)"),
+    (_glossary_wait, "knowledge.search: glossary_withheld (TimeoutError)"),
+    (_glossary_read, "knowledge.search: glossary_withheld (RuntimeError)"),
     (_branch_code_state, "code_lessons: branch_code_state_unread (GitError)"),
 ]
 

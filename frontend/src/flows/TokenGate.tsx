@@ -10,8 +10,9 @@ import { TabTrigger } from "../components/ui/TabTrigger";
 import { selfSignup, setToken, loginWithPassword } from "../api";
 import { SIGN_IN_FROM, markSignInStarted, type TokenClaims } from "../lib/boot";
 import { goToSso } from "../lib/navigation";
-import { errorRequestId } from "../lib/format";
+import { errorRequestId } from "../lib/errors";
 import { humanizeError } from "../lib/errorWords";
+import { invitedNamespace } from "../lib/inviteLink";
 import type { GateReason } from "../lib/state";
 import { Alert } from "../components/ui";
 import { DOCS_QUICKSTART_URL, DOCS_TOKENS_URL } from "../lib/docsLinks";
@@ -36,7 +37,8 @@ interface TokenGateProps {
  * `loom mint-token` CLI, which is not exposed here.
  *
  * With SSO on (the `__LOOM_SSO` boot flag) the gate is one button instead:
- * the server refuses password sign-in and sign-up there.
+ * the server refuses password sign-in and sign-up there. Where the server mails a
+ * person their orgs (`__LOOM_ORG_FIND`), it links to that form too.
  */
 export function TokenGate({ onLogin, reason = null, ssoAsked = false }: TokenGateProps) {
   if (window.__LOOM_SSO === true) return <SsoGate reason={reason} ssoAsked={ssoAsked} />;
@@ -111,6 +113,11 @@ function SsoGate({ reason, ssoAsked }: { reason?: GateReason; ssoAsked: boolean 
         <a href="/oauth/sso" onClick={startSso} className="gate-sso flex w-full items-center justify-center gap-2">
           <Icon name="lock" size="sm" aria-hidden="true" /> Sign in with SSO
         </a>
+        {window.__LOOM_ORG_FIND === true && (
+          <p className="m-0 text-sm text-text-muted">
+            Not sure which org you are in? <a href="/org/find">Get your orgs by email</a>
+          </p>
+        )}
       </Panel>
     </GateShell>
   );
@@ -176,6 +183,16 @@ export function LinkTokenConfirm({
   );
 }
 
+/** The gate's line under its title. Opened from an invitation link, which waits in the
+ *  address until the person is in, the sign-in tab names it; the sign-up tab does not, since
+ *  a new account lands in the sign-up org, maybe not the link's. */
+function gateLine(mode: "signin" | "signup"): string {
+  if (mode === "signup") return "Create a private namespace for your agents.";
+  const invited = invitedNamespace();
+  if (invited === null) return "Open your agent memory workspace.";
+  return invited ? `Sign in to accept your invitation to ${invited}.` : "Sign in to accept your invitation.";
+}
+
 function GateShell({ title, description, children }: { title: string; description?: string; children: ReactNode }) {
   return (
     <main className="gate-shell">
@@ -196,6 +213,9 @@ function PasswordGate({ onLogin, reason = null }: TokenGateProps) {
   // Sign-in fields
   const [signinIdent, setSigninIdent] = useState("");
   const [signinPassword, setSigninPassword] = useState("");
+  const [signinOrg, setSigninOrg] = useState("");
+  // An org host names its own org; elsewhere a sign-in names one, or the default org.
+  const onOrgHost = Boolean(window.__LOOM_HOST_ORG);
   // Sign-up fields
   const [name, setName] = useState("");
   const [signupEmail, setSignupEmail] = useState("");
@@ -220,7 +240,7 @@ function PasswordGate({ onLogin, reason = null }: TokenGateProps) {
     setErr(null);
     setErrRequestId("");
     try {
-      const r = await loginWithPassword(ident, signinPassword);
+      const r = await loginWithPassword(ident, signinPassword, onOrgHost ? "" : signinOrg.trim());
       setToken(r.token);
       onLogin();
     } catch (e) {
@@ -269,12 +289,7 @@ function PasswordGate({ onLogin, reason = null }: TokenGateProps) {
   };
 
   return (
-    <GateShell
-      title={mode === "signin" ? "Sign in to Loom" : "Create a Loom account"}
-      description={
-        mode === "signin" ? "Open your agent memory workspace." : "Create a private namespace for your agents."
-      }
-    >
+    <GateShell title={mode === "signin" ? "Sign in to Loom" : "Create a Loom account"} description={gateLine(mode)}>
       <Panel className="gate-panel">
         <GateNotice reason={reason} />
         <Tabs
@@ -313,6 +328,21 @@ function PasswordGate({ onLogin, reason = null }: TokenGateProps) {
                   The email you signed up with, or the name you picked at sign-up.
                 </p>
               </div>
+              {!onOrgHost && (
+                <div>
+                  <TextField
+                    id="gate-signin-org"
+                    label="Org"
+                    aria-describedby="gate-signin-org-help"
+                    value={signinOrg}
+                    onChange={setSigninOrg}
+                    autoComplete="organization"
+                  />
+                  <p id="gate-signin-org-help" className="mt-1 text-xs text-text-muted">
+                    The org your account is in. Leave it empty for the default org.
+                  </p>
+                </div>
+              )}
               <PasswordField
                 id="gate-signin-password"
                 label="Password"

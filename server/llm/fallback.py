@@ -10,11 +10,12 @@ routing.
 
 `FallbackLLMClient` wraps a primary client and a secondary one. A call goes
 to the primary; if it raises a PROVIDER-SIDE failure (rate limit, 5xx,
-transport or timeout — the same class the providers retry) the secondary
-answers. So does a request the primary's provider rejected outright (400,
-413, 422): the secondary parses a different payload against different
-limits. Authentication and unknown-model errors (401, 403, 404) are
-configuration and propagate unchanged.
+transport or timeout — the class the providers retry, raised as
+`ProviderUnavailableError` once their retries end) the secondary answers.
+So does a request the primary's provider rejected outright (400, 413, 422):
+the secondary parses a different payload against different limits.
+Authentication and unknown-model errors (401, 403, 404) are configuration
+and propagate unchanged.
 
 The result carries the model that actually answered (`LLMResult.model`),
 and each provider client reports its own tokens to the cost accumulator,
@@ -33,7 +34,8 @@ from typing import Any
 
 import httpx
 
-from server.llm._retry import is_provider_outage
+from server.clients._retry import last_failure
+from server.core.errors import ProviderUnavailableError
 from server.llm.client import LLMClient, LLMResult
 from server.observability import degradations
 
@@ -50,14 +52,18 @@ log = logging.getLogger(__name__)
 _REQUEST_REJECTED_STATUS = frozenset({400, 413, 422})
 
 
+def request_rejected(exc: BaseException) -> bool:
+    """True when the provider rejected the request for what it carries (400, 413, 422)."""
+    return (
+        isinstance(exc, httpx.HTTPStatusError)
+        and exc.response.status_code in _REQUEST_REJECTED_STATUS
+    )
+
+
 def hands_over(exc: BaseException) -> bool:
-    """True when the secondary should answer: an outage, or a request the
-    primary's provider rejected outright."""
-    if is_provider_outage(exc):
-        return True
-    if isinstance(exc, httpx.HTTPStatusError):
-        return exc.response.status_code in _REQUEST_REJECTED_STATUS
-    return False
+    """True when the secondary should answer: an outage the primary's retries could not
+    clear, or a request the primary's provider rejected outright."""
+    return isinstance(exc, ProviderUnavailableError) or request_rejected(exc)
 
 
 class FallbackLLMClient:
@@ -116,6 +122,7 @@ class FallbackLLMClient:
 
 
 def _reason(exc: BaseException) -> str:
+    exc = last_failure(exc)
     if isinstance(exc, httpx.HTTPStatusError):
         from server.clients._http_errors import provider_error_code
 

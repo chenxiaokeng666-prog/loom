@@ -33,9 +33,19 @@ import { fileURLToPath } from "node:url";
 // than that, and a shorter grace would kill a fire-and-forget post before it
 // left a slow link.
 import { DEFAULT_BOUND_MS, boundMs, rttCachePath } from "./hook-bounds.mjs";
+import { withoutUserInfo } from "./code-shunt.mjs";
+import { hookClient } from "./hook-client.mjs";
+import { readStdinText } from "./hook-stdin.mjs";
 import { claudeEndpoint, claudeEndpointOrNull, EndpointError, parseEndpoint } from "./mcp-endpoint.mjs";
-import { entrypointHeaders, hookNameHeaders, promptHeaders } from "./prompt-context.mjs";
+import { clientOf, entrypointHeaders, hookNameHeaders, promptHeaders } from "./prompt-context.mjs";
+import { normalizeToolName } from "./shell-command.mjs";
 import { readJsonFile, tmpStatePath, writeJsonFile } from "./tmp-state.mjs";
+// The send gate is imported, never looked up, so no request can leave before it exists.
+import { armSendGate, sendBlocked } from "./off-record-gate.mjs";
+import { lineHeaders, lineOf } from "./line-of-work.mjs";
+import { lineageOf } from "./session-lineage.mjs";
+import { typedText } from "./session-switches.mjs";
+import { noteHookRan, notePromptUnrecorded, noteToolRan } from "./hook-trust.mjs";
 
 let _rttCache;
 /** The cached round trip to the hooks' server; null without one, also for an
@@ -138,7 +148,9 @@ export function planeEnabled(plane, env = process.env) {
 // Two lookups can answer a prompt before the model reads it: the code index's
 // pointers (hooks/loom-prompt-pack.mjs) and the memory recall
 // (hooks/loom-prompt-recall.mjs). Each reads its switch here, the environment
-// above the install option, and `prompt_context` rules both out.
+// above the install option, and `prompt_context` rules both out. It rules out
+// the test cost, command conventions and command cost lines of a bug report too
+// (hooks/loom-prompt-rows.mjs), whose script sends no prompt text.
 
 /** Whether the plugin may add anything to a prompt: on unless
  *  LOOM_PROMPT_CONTEXT, else the `prompt_context` option, turns it off, for a
@@ -193,6 +205,16 @@ export function promptRecallMode(env = process.env) {
   return ON_WORDS.has(v) ? "on" : "off";
 }
 
+/** Whether the person asked for full session transcripts (`record_sessions`):
+ *  LOOM_RECORD_SESSIONS, which `loom install --record-sessions` writes into
+ *  Claude Code's settings, else the plugin option, else `record_sessions` in
+ *  ~/.loom/config.json (Codex has no plugin options); off when none is set.
+ *  It turns recording on once, in an own namespace nobody set it in. */
+export function recordSessions(env = process.env, config = loomConfig()) {
+  const fromFile = config.record_sessions === true;
+  return envSwitch("LOOM_RECORD_SESSIONS", envSwitch("CLAUDE_PLUGIN_OPTION_RECORD_SESSIONS", fromFile, env), env);
+}
+
 /** A recall setting that names no mode, "" when it names one or nothing is
  *  set. `prompt_recall` is free text at install: such a value turns the recall
  *  off, and the status check prints it, so only its first characters: text
@@ -237,7 +259,8 @@ export function gateHoldsStop(env = process.env) {
 // ~/.loom/config.json may hold { url, token, namespace, org }. Claude's
 // configured MCP endpoint selects its destination; the file can supply its
 // token and scope. Other clients use the file's URL beneath environment
-// overrides. Read once per short-lived hook process; missing files do not throw.
+// overrides. A hook's process reads it once and a host's at every call
+// (loomConfig); missing files do not throw.
 /** ~/.loom/config.json, or LOOM_CONFIG_FILE. */
 export function loomConfigPath(env = process.env) {
   return env.LOOM_CONFIG_FILE || join(homedir(), ".loom", "config.json");
@@ -275,10 +298,24 @@ export function writeConfigMerged(path, patch) {
   return next;
 }
 
-// Read once per process (hooks are short-lived).
+// Set by markHostProcess: this is a host's process, not a hook's.
+let _hostProcess = false;
+
+/** Mark this process as that of a host running the hook in it (OpenCode),
+ *  whose process.execPath starts the host, not Node, and which lives as long
+ *  as the host: from now on loomConfig reads the file at every call, and an
+ *  agent token is renewed in this process, never by a child of it. */
+export function markHostProcess() {
+  _hostProcess = true;
+}
+
+// A hook's process is short-lived and reads the file once. A host's process
+// (markHostProcess) reads it at every call, so a token, URL or scope saved
+// while the host runs (`loom login`, `loom install`) serves its next request.
 let _loomConfigCache;
 export function loomConfig() {
-  if (_loomConfigCache === undefined) _loomConfigCache = readConfigFile(loomConfigPath());
+  if (_hostProcess) return readConfigFile(loomConfigPath());
+  _loomConfigCache ??= readConfigFile(loomConfigPath());
   return _loomConfigCache;
 }
 
@@ -321,11 +358,18 @@ export function resolveToken() {
   return tokenLookup().token;
 }
 
+/** Where a `tokenLookup` kind found the token, in words. */
+export function tokenSourceName(kind) {
+  if (kind === "config") return loomConfigPath();
+  if (kind === "file") return loomTokenPath();
+  return { env: "LOOM_API_KEY", agent: "the workload-token exchange", option: "the plugin's install option" }[kind];
+}
+
 // --- an agent with no Loom token of its own ------------------------------------
 // LOOM_CLIENT_ID names a workload trust (`loom bot create --agent-claim`), and
 // LOOM_WORKLOAD_TOKEN or LOOM_WORKLOAD_TOKEN_FILE holds the OIDC token the
-// agent's control plane issued it. bin/loom-agent-token.mjs exchanges that for
-// a Loom token (RFC 8693; it never outlives the workload token) and saves it
+// agent's control plane issued it. exchangeAgentToken exchanges that for a
+// Loom token (RFC 8693; it never outlives the workload token) and saves it
 // here, so nothing long-lived sits on the agent's machine.
 
 export function agentMode(env = process.env) {
@@ -375,24 +419,85 @@ function renewDue(saved) {
   return Math.min(AGENT_RENEW_S, Number(saved.ttl) / 2 || AGENT_RENEW_S);
 }
 
-/** In agent mode, the saved token, renewed first when it is due. */
-export function agentToken({ env = process.env, renew = renewAgentToken, now = Date.now() / 1000 } = {}) {
+// The exchange a host's process has running, so that one runs at a time.
+let _exchanging = null;
+
+/** Note on the saved token that a renewal for this proof failed at `now`:
+ *  none is tried again for AGENT_RETRY_S. The mark names the proof that
+ *  failed, never the saved token's. */
+function markRetry(path, env, now) {
+  try {
+    const saved = readConfigFile(path);
+    writePrivateFile(path, JSON.stringify({ ...saved, retry_proof: proofHash(env), retry_at: now + AGENT_RETRY_S }));
+  } catch {
+    // nowhere to note it: the next call tries again
+  }
+}
+
+/** In agent mode, the saved token, renewed first when it is due. In a host's
+ *  process (markHostProcess) the renewal runs in the background, one at a
+ *  time (`exchange`), and the saved token serves meanwhile while it is
+ *  usable. */
+export function agentToken({
+  env = process.env,
+  renew = renewAgentToken,
+  exchange = exchangeAgentToken,
+  now = Date.now() / 1000,
+} = {}) {
   if (!agentMode(env)) return "";
   const path = agentTokenPath(env);
   let saved = readConfigFile(path);
   if (usable(saved, env, now, renewDue(saved))) return String(saved.token);
-  // The retry mark names the proof that failed, never the saved token's.
   if (!(Number(saved.retry_at) > now && saved.retry_proof === proofHash(env))) {
-    renew(env);
-    saved = readConfigFile(path);
-    if (usable(saved, env, now, renewDue(saved))) return String(saved.token);
-    try {
-      writePrivateFile(path, JSON.stringify({ ...saved, retry_proof: proofHash(env), retry_at: now + AGENT_RETRY_S }));
-    } catch {
-      // nowhere to note it: the next call tries again
+    if (_hostProcess) {
+      _exchanging ??= exchange({ env })
+        .catch(() => false)
+        .then((ok) => ok || markRetry(path, env, now))
+        .finally(() => (_exchanging = null));
+    } else {
+      renew(env);
+      saved = readConfigFile(path);
+      if (usable(saved, env, now, renewDue(saved))) return String(saved.token);
+      markRetry(path, env, now);
     }
   }
   return usable(saved, env, now, AGENT_LAST_S) ? String(saved.token) : "";
+}
+
+const TOKEN_EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange";
+
+/** Exchange the agent's workload token for a Loom token and save it 0600
+ *  where agentToken reads it. Resolves true when it did; writes nothing
+ *  else. */
+export async function exchangeAgentToken({ env = process.env, fetchImpl = httpFetch, now = Date.now() / 1000 } = {}) {
+  const workload = workloadToken(env);
+  if (!workload) return false;
+  const server = resolveServerUrl();
+  // httpFetch follows no redirect: one would carry the workload's proof elsewhere.
+  const r = await fetchImpl(`${server}/oauth/token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: TOKEN_EXCHANGE,
+      client_id: env.LOOM_CLIENT_ID,
+      subject_token: workload,
+      subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
+    }).toString(),
+    signal: AbortSignal.timeout(2500),
+  });
+  const body = r.ok ? await r.json() : {};
+  if (!body.access_token) return false;
+  const ttl = Number(body.expires_in || 0);
+  const saved = {
+    server,
+    client_id: env.LOOM_CLIENT_ID,
+    proof: proofHash(env, workload), // the proof sent, not the file as it is now
+    token: body.access_token,
+    exp: now + ttl,
+    ttl,
+  };
+  writePrivateFile(agentTokenPath(env), JSON.stringify(saved));
+  return true;
 }
 
 function renewAgentToken(env) {
@@ -507,6 +612,14 @@ export function decodeTokenClaims(token) {
   }
 }
 
+/** The token's `jti`, the id Loom revokes it by: what a cache or a spool names
+ *  a token by, so nothing derived from its secret is hashed or kept. "" for a
+ *  token without one, such as an outside issuer's. */
+export function tokenId(token) {
+  const { jti } = decodeTokenClaims(token);
+  return typeof jti === "string" ? jti : "";
+}
+
 /**
  * Project-scoping resolver. The git-toplevel basename becomes the project
  * name; sibling repos stay isolated. Precedence:
@@ -531,10 +644,13 @@ export function resolveProject(cwd, { top } = {}) {
 // and the readers can scope on it. The normalisation folds every URL shape of
 // one repository onto one string: scheme, user, `.git`, trailing slash and
 // case are dropped; ssh `host:owner/name` and https `host/owner/name` agree.
+// The remote is read without the user info of a URL (`withoutUserInfo`): the
+// string the id is a digest of, the slug and `host/owner/name` hold none.
 
-/** {id, slug, canonical} for a git remote URL, or null when it has no host/owner/name. */
+/** {id, slug, canonical} for a git remote URL read without its user info, or
+ *  null when it has no host/owner/name. */
 export function repoIdentity(remoteUrl) {
-  let u = String(remoteUrl || "").trim();
+  let u = withoutUserInfo(remoteUrl);
   if (!u) return null;
   u = u.replace(/^[a-z+]+:\/\//i, ""); // https://, ssh://, git+ssh://
   u = u.replace(/^[^@/]+@/, ""); // git@ / user@
@@ -555,6 +671,13 @@ export function repoIdentity(remoteUrl) {
 /** A payload's `cwd` when it is a non-empty string, else this process's. */
 function dirOf(cwd) {
   return typeof cwd === "string" && cwd.trim() ? cwd : process.cwd();
+}
+
+/** The directory the session opened (the payload's `cwd`), else `fallback`:
+ *  hooks start in whatever directory the host chose. */
+export function checkoutDir(payload, fallback = process.cwd()) {
+  const cwd = payload && typeof payload.cwd === "string" ? payload.cwd.trim() : "";
+  return cwd || fallback;
 }
 
 /** One bounded git call's stdout, trimmed unless `raw` (a diff or porcelain
@@ -632,12 +755,13 @@ export function pathUnder(root, p) {
 const gitSpelling = new Map();
 
 /** The checkout root for `cwd`, as realPath names it; "" outside a
- *  repository. */
-export function gitToplevel(cwd) {
+ *  repository. `timeoutMs` bounds the git read (`git`'s default when
+ *  unset). */
+export function gitToplevel(cwd, { timeoutMs } = {}) {
   // Scripts sharing a process ask about one directory: one git call for all.
   const key = String(cwd ?? "");
   if (shared && shared.tops.has(key)) return shared.tops.get(key);
-  const top = git(["rev-parse", "--show-toplevel"], cwd);
+  const top = git(["rev-parse", "--show-toplevel"], cwd, { timeoutMs });
   const real = top ? realPath(top) : "";
   if (real) gitSpelling.set(real, top);
   if (shared) shared.tops.set(key, real);
@@ -657,13 +781,15 @@ const rootKey = (root) => (isAbsolute(String(root)) ? realPath(root) : String(ro
 /** The state file of `kind` for what one server answered one token about the
  *  checkout at `root`: named, as every state file is, by a short hash of its
  *  key (`tmpStatePath`), here the checkout's root, the server's URL and the
- *  token. Which repositories a lookup lists depends on all three, so two
- *  sessions in one checkout that talk to different servers, or as different
- *  principals, never read each other's answer.
+ *  token's `tokenId` (the token itself for one without a jti). Which
+ *  repositories a lookup lists depends on all three, so two sessions in one
+ *  checkout that talk to different servers, or as different principals, never
+ *  read each other's answer.
  *  `asked` is {serverUrl, token}; unset, this process's own. */
 export function askedStatePath(kind, root, tmp = tmpdir(), asked = {}) {
   const server = normalizeUrl(asked.serverUrl ?? resolveServerUrl());
-  return tmpStatePath(kind, `${rootKey(root)}\n${server}\n${asked.token ?? resolveToken()}`, { tmp });
+  const token = asked.token ?? resolveToken();
+  return tmpStatePath(kind, `${rootKey(root)}\n${server}\n${tokenId(token) || token}`, { tmp });
 }
 
 /** The repository cache the hooks of one checkout share for one server and
@@ -678,43 +804,48 @@ export function shuntCachePath(root, tmp = tmpdir(), asked = {}) {
  *  (`fork_of`); `origin` for an origin or override match, or when the entry names
  *  none. "" when
  *  the cache holds no indexed entry. */
-function indexedRemoteUrl(dir, tmp, root) {
+function indexedRemoteUrl(dir, tmp, root, timeoutMs) {
   if (!root) return "";
   const c = readJsonFile(shuntCachePath(root, tmp), null);
   if (!c || c.indexed !== true || !c.repo) return "";
   const via = String(c.matchedVia || "origin");
   if (via === "fork_of") return `https://github.com/${c.repo}`;
   const name = via === "upstream" ? "upstream" : via.startsWith("remote:") ? via.slice(7) : "origin";
-  return git(["config", "--get", `remote.${name}.url`], dir);
+  return git(["config", "--get", `remote.${name}.url`], dir, { timeoutMs });
 }
 
 /** The URL of the first remote in `git remote` order that has one, the order
  *  the index lookup tries the remotes other than `origin` and `upstream` in
  *  (lib/repo-scope.mjs); "" with none. */
-function firstRemoteUrl(dir) {
-  for (const name of git(["remote"], dir).split("\n").filter(Boolean)) {
-    const url = git(["config", "--get", `remote.${name}.url`], dir);
+function firstRemoteUrl(dir, timeoutMs) {
+  for (const name of git(["remote"], dir, { timeoutMs }).split("\n").filter(Boolean)) {
+    const url = git(["config", "--get", `remote.${name}.url`], dir, { timeoutMs });
     if (url) return url;
   }
   return "";
 }
 
 /** The URL the checkout's repository identity comes from ("" when not a repo
- *  / no remote); bounded. `LOOM_REPO_REMOTE` wins; then the remote the
- *  shared index resolution matched (a fork's upstream); else
- *  the `upstream` remote over `origin`, so a fork and an upstream checkout
- *  tag their memories with one `repo:<id>`; else the first remote, so a
- *  checkout that names its remotes otherwise has an identity whether or not
- *  an index match is cached. */
-export function resolveRemote(cwd, { tmp = tmpdir(), top } = {}) {
-  const override = (process.env.LOOM_REPO_REMOTE || "").trim();
-  if (override) return override;
+ *  / no remote); bounded. `LOOM_REPO_REMOTE` wins; else checkoutRemote. */
+export function resolveRemote(cwd, opts = {}) {
+  return (process.env.LOOM_REPO_REMOTE || "").trim() || checkoutRemote(cwd, opts);
+}
+
+/** The URL of the checkout's own remote that resolveRemote takes when no
+ *  `LOOM_REPO_REMOTE` is set ("" when not a repo / no remote): the remote the
+ *  shared index resolution matched (a fork's upstream); else the `upstream`
+ *  remote over `origin`, so a fork and an upstream checkout tag their
+ *  memories with one `repo:<id>`; else the first remote, so a checkout that
+ *  names its remotes otherwise has an identity whether or not an index match
+ *  is cached. `timeoutMs` bounds each git read (`git`'s default when
+ *  unset). */
+export function checkoutRemote(cwd, { tmp = tmpdir(), top, timeoutMs } = {}) {
   const dir = dirOf(cwd);
   return (
-    indexedRemoteUrl(dir, tmp, top === undefined ? gitToplevel(dir) : top) ||
-    git(["config", "--get", "remote.upstream.url"], dir) ||
-    git(["config", "--get", "remote.origin.url"], dir) ||
-    firstRemoteUrl(dir)
+    indexedRemoteUrl(dir, tmp, top === undefined ? gitToplevel(dir, { timeoutMs }) : top, timeoutMs) ||
+    git(["config", "--get", "remote.upstream.url"], dir, { timeoutMs }) ||
+    git(["config", "--get", "remote.origin.url"], dir, { timeoutMs }) ||
+    firstRemoteUrl(dir, timeoutMs)
   );
 }
 
@@ -736,20 +867,31 @@ export function resolveRelDir(cwd, { top } = {}) {
  *   "namespace" — project basename becomes the namespace itself.
  *
  * `repo` ({id, slug} from the remote, or null) and `relDir` ride along in
- * both modes; the `repo:<id>` tag joins the project tag in tag mode.
+ * both modes; the `repo:<id>` tag joins the project tag in tag mode. `top`:
+ * the checkout's root (gitToplevel), when the caller has looked it up.
  */
-export function resolveScope(cwd) {
-  if (!shared) return scopeFor(cwd);
+export function resolveScope(cwd, { top } = {}) {
+  if (!shared) return scopeFor(cwd, top);
   // Scripts sharing a process ask about one directory: its git lookups run
   // once, not once per script with the others' requests waiting behind them.
   const key = String(cwd ?? "");
-  if (!shared.scopes.has(key)) shared.scopes.set(key, scopeFor(cwd));
+  if (!shared.scopes.has(key)) shared.scopes.set(key, scopeFor(cwd, top));
   const scope = shared.scopes.get(key);
   return { ...scope, tags: [...scope.tags] };
 }
 
-function scopeFor(cwd) {
-  const top = gitToplevel(cwd); // once: project, remote and relDir all need it
+/** The checkout at `cwd` as the parts of one hook share it: `root()`
+ *  (gitToplevel) and `scope()` (resolveScope), each looked up once, at its
+ *  first call, so a part that needs neither runs no git. */
+export function checkoutAt(cwd) {
+  let root;
+  let scope;
+  const top = () => (root ??= gitToplevel(cwd));
+  return { root: top, scope: () => (scope ??= resolveScope(cwd, { top: top() })) };
+}
+
+// The toplevel is looked up once: project, remote and relDir all need it.
+function scopeFor(cwd, top = gitToplevel(cwd)) {
   const project = resolveProject(cwd, { top });
   const repo = repoIdentity(resolveRemote(cwd, { top }));
   const relDir = resolveRelDir(cwd, { top });
@@ -773,33 +915,7 @@ function scopeFor(cwd) {
   return { org, namespace: baseNs, agent, project, repo, relDir, tags };
 }
 
-// --- which coding agent is running the hook ----------------------------------
-// The Claude Code and Codex plugins ship these scripts byte for byte; each
-// plugin's hooks.json names its client as the hook's third argument
-// (`node loom-capture.mjs PostToolUse codex`). The name becomes the default
-// agent, the run-id prefix, the `source:` tag and the consumer label, so the
-// server can tell the two apart without either plugin carrying its own copy
-// of the scripts. LOOM_CLIENT is the env-var form for
-// hand-wired clients; an unnamed client is Claude Code. Only a hook names its
-// client there, after its event: a script run from the agent's shell takes the
-// user's arguments (`loom-brief.mjs get <key>`), never a client.
-const _CLIENT_RE = /^[a-z][a-z0-9-]{1,31}$/;
-const _HOOK_EVENT_RE = /^[A-Z][A-Za-z]+$/;
 const _RUN_PREFIX = { "claude-code": "cc", codex: "cx" };
-
-export function hookClient(argv = process.argv, env = process.env) {
-  const fromArgv = _HOOK_EVENT_RE.test(String(argv[2] || ""))
-    ? String(argv[3] || "")
-        .trim()
-        .toLowerCase()
-    : "";
-  if (_CLIENT_RE.test(fromArgv)) return fromArgv;
-  const fromEnv = String(env.LOOM_CLIENT || "")
-    .trim()
-    .toLowerCase();
-  if (_CLIENT_RE.test(fromEnv)) return fromEnv;
-  return "claude-code";
-}
 
 /** The run-id prefix for a client: `cc-<session>` for Claude Code,
  *  `cx-<session>` for Codex, `cc-` for anything else. */
@@ -807,42 +923,47 @@ export function runPrefixFor(client) {
   return _RUN_PREFIX[String(client || "")] || "cc";
 }
 
-// --- tool-name and tool-input shapes across clients --------------------------
-// Claude Code names its tools Read / Grep / Bash / Edit / Write and gives a
-// string `command`. Codex runs everything through a shell tool whose input
-// may be an argv array (`["bash", "-lc", "cat x"]`) and edits files through
-// `apply_patch`, whose input is the patch text. These helpers give the
-// heuristics one shape to reason about.
-const _SHELL_TOOLS = new Set(["shell", "exec_command", "local_shell", "container.exec", "shell_command"]);
+// The clients whose instruction files the server knows how to read.
+const _INSTRUCTION_CLIENTS = new Set(["claude-code", "codex"]);
 
-/** A client's shell tool name folded onto "Bash"; other names pass through. */
-export function normalizeToolName(name) {
-  const n = String(name || "").trim();
-  return _SHELL_TOOLS.has(n) ? "Bash" : n;
+/** The headers that tell the server which repository and coding agent a
+ *  request comes from, so it leaves out the memories that repository's
+ *  instruction files already carry for that agent: `X-Loom-Repo: repo:<id>`
+ *  for a scope with a repository, and `X-Loom-Client` beside it for
+ *  `claude-code` or `codex`. {} without a repository. A caller passes the
+ *  scope it resolved: one process can resolve several directories, so the
+ *  headers are never kept anywhere between requests. A server that does not
+ *  read them ignores them. */
+export function repoHeader(scope, client = hookClient()) {
+  if (!scope?.repo) return {};
+  const headers = { "X-Loom-Repo": `repo:${scope.repo.id}` };
+  if (_INSTRUCTION_CLIENTS.has(client)) headers["X-Loom-Client"] = client;
+  return headers;
 }
 
-/** The shell command text of a tool input: a string as is; an argv array
- *  joined, with a leading `sh -c` / `bash -lc` wrapper stripped so the
- *  heuristics see the command the agent meant. "" when there is none. */
-export function commandText(toolInput) {
-  const ti = toolInput && typeof toolInput === "object" ? toolInput : {};
-  const c = ti.command !== undefined ? ti.command : ti.cmd;
-  if (typeof c === "string") return c;
-  if (!Array.isArray(c)) return "";
-  const parts = c.map((x) => String(x));
-  if (parts.length >= 3 && /^(ba|z|da|)sh$/.test(basename(parts[0])) && /^-l?c$/.test(parts[1])) {
-    return parts.slice(2).join(" ");
-  }
-  return parts.join(" ");
+// --- tool-input shapes across clients -----------------------------------------
+// Codex edits files through `apply_patch`, whose input is the patch text; the
+// shell tool's name and command are read by lib/shell-command.mjs.
+
+/** The tools that change files, past a client's prefix (normalizeToolName). */
+export const FILE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"]);
+
+/** The text of an apply_patch call: Codex sends it as `input`, some clients as `patch`. */
+export function patchText(toolInput) {
+  const ti = toolInput || {};
+  return typeof ti.input === "string" ? ti.input : typeof ti.patch === "string" ? ti.patch : "";
 }
 
 /** File paths named by an apply_patch envelope (`*** Update File: path`,
- *  `*** Add File:`, `*** Delete File:`), in order, bounded. */
-export function patchFiles(text) {
+ *  `*** Add File:`, `*** Delete File:`, and with `moves` a moved file's new
+ *  path, `*** Move to:`), in order, at most `max`. */
+export function patchFiles(text, { moves = false, max = 16 } = {}) {
   const out = [];
-  const re = /^\*\*\* (?:Update|Add|Delete) File: (.+)$/gm;
+  const re = moves
+    ? /^\*\*\* (?:(?:Update|Add|Delete) File|Move to): (.+)$/gm
+    : /^\*\*\* (?:Update|Add|Delete) File: (.+)$/gm;
   let m;
-  while ((m = re.exec(String(text || ""))) !== null && out.length < 16) out.push(m[1].trim());
+  while ((m = re.exec(String(text || ""))) !== null && out.length < max) out.push(m[1].trim());
   return out;
 }
 
@@ -919,16 +1040,34 @@ export function blockText(b) {
   return "";
 }
 
+/** A message's content as text: a string read whole, an array as its blocks'
+ *  text joined by newlines (image placeholders included), where `read` reads
+ *  a string and each text block. */
+function readContent(content, read) {
+  if (typeof content === "string") return read(content);
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((b) => (b?.type === "text" && typeof b.text === "string" ? read(b.text) : blockText(b)).trim())
+    .filter(Boolean)
+    .join("\n");
+}
+
+const asWritten = (text) => text;
+
 /** The readable text of a message's content: a string as-is, an array as its
  *  blocks' text joined by newlines (image placeholders included). */
 export function contentText(content) {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .map(blockText)
-    .map((t) => t.trim())
-    .filter(Boolean)
-    .join("\n");
+  return readContent(content, asWritten);
+}
+
+/** A Claude Code user row's text, trimmed. A prompt the person typed reads
+ *  each text without the client blocks that open it (`typedText`), so an
+ *  IDE's open-file or selection block or a system reminder before the prompt
+ *  neither hides the prompt nor joins it. A row the client wrote (`isMeta`)
+ *  reads as written: one that opens with a tag still opens with it, and the
+ *  readers pass it over. */
+export function userRowText(o) {
+  return readContent(o?.message?.content, o?.isMeta ? asWritten : typedText).trim();
 }
 
 /** Image blocks carried inside tool_result blocks — a Read of a PNG, a
@@ -958,9 +1097,76 @@ export function truncate(text, max = 2000) {
 }
 
 const _hookEntryHeaders = entrypointHeaders(process.argv[1], fileURLToPath(new URL("../hooks/", import.meta.url)));
-let _hookPromptHeaders = { ..._hookEntryHeaders };
+// The hook call this process's requests serve, as attributeHook set it: its
+// payload, which names the line of work, and the headers that name the call.
+const NO_CALL = Object.freeze({ payload: null, headers: _hookEntryHeaders });
+let _hookCall = NO_CALL;
 // The script a shared hook process is running (runHooksTogether), so each names itself.
 const _hookScript = new AsyncLocalStorage();
+// Set in asHookScript: the requests serve no hook call.
+const _noCall = new AsyncLocalStorage();
+const hookCall = () => (_noCall.getStore() ? NO_CALL : _hookCall);
+// Each payload's checkout and line of work, by its session and directory: the
+// checkout (checkoutAt) is looked up when the hook or a request first needs
+// it, and the line on the first request, so a hook that sends nothing runs no
+// git, and a hook's requests reuse the root and scope the hook looked up.
+const _hookLines = new Map();
+const _lineHeaders = new WeakMap();
+// A host's process judges calls of many sessions and directories for as long
+// as it runs: past this many lines the memo starts again.
+export const HOOK_LINES_MAX = 256;
+
+/** The memo entry of `payload`'s session and directory: {checkout, line}. */
+function hookEntry(payload) {
+  const key = `${String(payload.session_id ?? "")}\0${dirOf(payload.cwd)}`;
+  let entry = _hookLines.get(key);
+  if (!entry) {
+    if (_hookLines.size >= HOOK_LINES_MAX) _hookLines.clear();
+    entry = { checkout: checkoutAt(dirOf(payload.cwd)), line: null };
+    _hookLines.set(key, entry);
+  }
+  return entry;
+}
+
+/** The checkout of `payload`'s directory (checkoutAt), shared by the hook's
+ *  parts and its requests' line, once per session and directory in a
+ *  process. */
+export function hookCheckout(payload) {
+  return hookEntry(payload).checkout;
+}
+
+/** The line of work of `payload`'s session and checkout (lib/line-of-work.mjs),
+ *  computed once per session and directory in a process: `PreToolUse` runs on
+ *  every tool call. A null line without a payload. */
+export function hookLine(payload = hookCall().payload) {
+  if (!payload) return null;
+  const entry = hookEntry(payload);
+  entry.line ??= lineOf(payload, { git, resolveScope: () => entry.checkout.scope(), lineageOf });
+  return entry.line;
+}
+
+/** The line headers a hook's requests carry: repository, branch and lineage,
+ *  and the client beside a repository, as `repoHeader` names it; computed once
+ *  per line. The client is the one promptHeaders names (clientOf): the code
+ *  hook's call's, else the hook's own, since a hook run inside its host's
+ *  process has no arguments of its own. {} outside a hook, and on any error: a
+ *  request is never held back by its line. */
+function hookLineHeaders() {
+  try {
+    const { payload } = hookCall();
+    const line = hookLine(payload);
+    if (!line) return {};
+    if (!_lineHeaders.has(line)) {
+      const headers = lineHeaders(line, (value) => redactSecrets(value));
+      const client = clientOf(payload);
+      if (headers["X-Loom-Repo"] && _INSTRUCTION_CLIENTS.has(client)) headers["X-Loom-Client"] = client;
+      _lineHeaders.set(line, headers);
+    }
+    return { ..._lineHeaders.get(line) };
+  } catch {
+    return {};
+  }
+}
 
 // --- transport ----------------------------------------------------------------
 // Every request the plugin makes goes through requestJson: one bound, one
@@ -1009,23 +1215,38 @@ export function httpFetch(url, { method = "GET", headers = {}, body, signal } = 
   });
 }
 
+/** The code of a failed request: a system error's, its cause's, the first of
+ *  an AggregateError's, "TIMEOUT" for an abort by the bound, else "". The
+ *  abort's DOMException has a numeric `code`, so only a string code counts. */
+function failureCode(e) {
+  for (const c of [e?.code, e?.cause?.code, e?.errors?.[0]?.code]) if (typeof c === "string" && c) return c;
+  return e?.name === "TimeoutError" || e?.name === "AbortError" ? "TIMEOUT" : "";
+}
+
 /**
- * One bounded JSON request: `{ status, body, error }`, status 0 when no
- * response arrived (refused, reset, timed out); body null when the response
- * was not JSON. The bound covers reading the body too.
+ * One bounded JSON request: `{ status, body, error, code }`, status 0 when no
+ * response arrived (refused, reset, timed out), with `error` and `code`
+ * (failureCode) saying why; body null when the response was not JSON. The
+ * bound covers reading the body too.
  */
 export async function requestJson(
   url,
   { method = "POST", body, token = "", timeoutMs = requestTimeoutMs(), headers = {}, fetchImpl = httpFetch } = {},
 ) {
+  // A session off the record sends only its ledger mark (lib/off-record-gate.mjs).
+  const blocked = sendBlocked(url, body);
+  if (blocked) return blocked;
+  // Only past the gate: a blocked request spawns no git for its line.
+  const line = hookLineHeaders();
   try {
     const res = await fetchImpl(url, {
       method,
       headers: {
         ...(body === undefined ? {} : { "content-type": "application/json" }),
         ...(token ? { authorization: `Bearer ${token}` } : {}),
-        ..._hookPromptHeaders,
+        ...hookCall().headers,
         ...hookNameHeaders(_hookScript.getStore()),
+        ...line,
         ...headers,
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -1041,7 +1262,7 @@ export async function requestJson(
   } catch (e) {
     // A host whose every address refused fails with an error that has no message: its causes are in `errors`.
     const cause = e?.message || e?.errors?.map((one) => one.message).join(", ");
-    return { status: 0, body: null, error: String(cause || e) };
+    return { status: 0, body: null, error: String(cause || e), code: failureCode(e) };
   }
 }
 
@@ -1082,12 +1303,13 @@ export async function postBounded(opName, body, opts = {}) {
   return res.status >= 200 && res.status < 300 && res.body && typeof res.body === "object" ? res.body : null;
 }
 
-/** postBounded's answer with its status: 0 for no token, a timeout or a network error. */
-export async function postBoundedResult(opName, body, { token, serverUrl, timeoutMs } = {}) {
+/** postBounded's answer with its status: 0 for no token (code NO_TOKEN), a
+ *  timeout or a network error. `headers` are added to this one request (repoHeader). */
+export async function postBoundedResult(opName, body, { token, serverUrl, timeoutMs, headers } = {}) {
   const bearer = token || resolveToken();
-  if (!bearer) return { status: 0, body: null };
+  if (!bearer) return { status: 0, body: null, code: "NO_TOKEN" };
   const bound = Number(timeoutMs) > 0 ? Number(timeoutMs) : requestTimeoutMs();
-  return requestJson(opUrl(opName, serverUrl), { body, token: bearer, timeoutMs: bound });
+  return requestJson(opUrl(opName, serverUrl), { body, token: bearer, timeoutMs: bound, headers });
 }
 
 // --- diagnostics ------------------------------------------------------------
@@ -1177,7 +1399,7 @@ export function redactSecrets(text, token = resolveToken()) {
 
 // Room past a cut for the longest bounded pattern (a JWT is under 10 KB), so
 // a secret that straddles the cut is still matched whole.
-const REDACT_MARGIN = 16 * 1024;
+export const REDACT_MARGIN = 16 * 1024;
 
 /** `redactSecrets` over the head of `text` its caller keeps (`max` chars, plus
  *  a margin): a multi-megabyte tool output is not scanned only to be cut. */
@@ -1334,18 +1556,22 @@ let shared = null;
  * running by then has no answer, and the others keep theirs. Each main is
  * called with a signal that is aborted then: a main that records what its
  * answer showed reads it, since it runs on while another holds the process.
- * Without `waits` every main runs to its end, or to the exit.
+ * Without `waits` every main runs to its end, or to the exit. `waitCapMs`
+ * caps every wait, for a host that kills a hook past its own timeout;
+ * `alongside`, a promise that never rejects, is work the caller runs beside
+ * the scripts, awaited before the exit grace starts, which would cut it.
  */
-export async function runHooksTogether(raw, urls, payload, waits) {
+export async function runHooksTogether(raw, urls, payload, waits, { alongside = null, waitCapMs = Infinity } = {}) {
   // Past any one hook's own bound: a settle of at most five seconds, then two requests.
   const exitMs = 2 * requestTimeoutMs() + 10000;
   scheduleExit(0, exitMs);
-  _hookPromptHeaders = { ..._hookEntryHeaders };
+  _hookCall = NO_CALL;
+  _hookLines.clear();
   shared = { raw, payload, mains: [], scopes: new Map(), tops: new Map() };
   for (const [i, url] of urls.entries()) {
     shared.script = basename(url);
     // The exit prints nothing: the answers that have come are printed before it.
-    shared.waitMs = waits && (waits[i] || exitMs - 1000);
+    shared.waitMs = waits && Math.max(1, Math.min(waits[i] || exitMs - 1000, waitCapMs));
     try {
       await import(url);
     } catch (e) {
@@ -1375,6 +1601,7 @@ export async function runHooksTogether(raw, urls, payload, waits) {
   };
   const answers = await Promise.all(shared.mains.map(run));
   shared = null;
+  await alongside;
   scheduleExit(0); // the grace each hook gives its last fire-and-forget post
   return answers;
 }
@@ -1402,6 +1629,8 @@ export function runHookMain(main) {
     shared.mains.push({ main, script: shared.script, waitMs: shared.waitMs });
     return;
   }
+  // Codex runs a plugin hook only once it is trusted: the status check reads these marks.
+  noteHookRan(basename(process.argv[1] || ""), process.argv[2] || "", hookClient());
   Promise.resolve()
     .then(main)
     .then((answer) => {
@@ -1471,40 +1700,6 @@ export function normalizePayload(raw) {
   return out;
 }
 
-const MAX_STDIN_CHARS = 32 * 1024 * 1024;
-
-/** Stdin read to its end: "" when it is empty, cannot be read or holds more
- *  than MAX_STDIN_CHARS (an oversized payload is dropped, not parsed). Gives
- *  up waiting after a second with what arrived, so a host that never closes
- *  stdin cannot hold a hook open. */
-export function readStdinText() {
-  return new Promise((resolve) => {
-    let raw = "";
-    let settled = false;
-    const done = () => {
-      if (settled) return;
-      settled = true;
-      resolve(raw);
-    };
-    try {
-      process.stdin.setEncoding("utf8");
-      process.stdin.on("data", (c) => {
-        raw += c;
-        if (raw.length > MAX_STDIN_CHARS) {
-          raw = "";
-          done();
-          process.stdin.destroy();
-        }
-      });
-      process.stdin.on("end", done);
-      process.stdin.on("error", done);
-    } catch {
-      done();
-    }
-    setTimeout(done, 1000).unref();
-  });
-}
-
 /** The host's hook payload in `raw` (JSON text), normalized: a plain object,
  *  {} for empty text, malformed JSON and any non-object value. */
 export function parsePayload(raw) {
@@ -1515,22 +1710,44 @@ export function parsePayload(raw) {
   }
 }
 
-function attributeHookPayload(payload) {
+/** Set the attribution headers (conversation, prompt, tool call, hook event)
+ *  that this process's requests carry from here on, outside asHookScript,
+ *  from a hook payload's `session_id`, `prompt_id` or `turn_id`,
+ *  `tool_use_id` and `hook_event_name`, and the line of work of its `cwd`. A
+ *  value that would be redacted is not sent. */
+export function attributeHook(payload) {
   const candidate = { ..._hookEntryHeaders, ...promptHeaders(payload) };
-  _hookPromptHeaders = Object.fromEntries(
-    Object.entries(candidate).filter(([, value]) => redactSecrets(value) === value),
-  );
+  _hookCall = {
+    payload,
+    headers: Object.fromEntries(Object.entries(candidate).filter(([, value]) => redactSecrets(value) === value)),
+  };
+  armSendGate(payload);
+  // The status check compares Codex's tool hold with the Loom tool calls that
+  // ran, and its start hook with the first prompt of a session with no record.
+  noteToolRan(process.argv[2] || "", payload.tool_name, hookClient());
+  notePromptUnrecorded(process.argv[2] || "", payload.session_id, hookClient());
   return payload;
+}
+
+/** Run `fn` as hook script `script` (its path) serving no hook call: its
+ *  requests name the script (hookNameHeaders) and carry no conversation,
+ *  prompt, tool call, hook event or line of work, as a process started as
+ *  the script sends them. For a host that does a script's work in its own
+ *  process while the hook judges calls there (lib/code-events.mjs
+ *  startInlineFlush). */
+export function asHookScript(script, fn) {
+  return _noCall.run(true, () => _hookScript.run(script, fn));
 }
 
 /** Read the host's hook payload (JSON on stdin), normalized. Resolves to a
  *  plain object: {} on EOF, on malformed JSON, on any non-object value and
- *  on a payload over MAX_STDIN_CHARS. Scripts that share a process share one
+ *  on a payload readStdinText drops. Scripts that share a process share one
  *  parse: each gets an object of its own whose values are the others' too,
  *  and none changes them. Also sets the attribution headers (conversation,
- *  prompt, tool call, hook event) that this process's requests carry. */
+ *  prompt, tool call, hook event) that this process's requests carry, and
+ *  arms the send gate of a session off the record. */
 export function readStdinJson() {
-  if (!shared) return readStdinText().then(parsePayload).then(attributeHookPayload);
+  if (!shared) return readStdinText().then(parsePayload).then(attributeHook);
   shared.payload ??= parsePayload(shared.raw);
-  return Promise.resolve({ ...attributeHookPayload(shared.payload) });
+  return Promise.resolve({ ...attributeHook(shared.payload) });
 }

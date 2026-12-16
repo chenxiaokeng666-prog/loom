@@ -86,7 +86,7 @@ class _Authority:
             "_bulk_resolve_entities",
             AsyncMock(side_effect=AssertionError("entity lookup")),
         )
-        monkeypatch.setattr(pg_memory, "capture", AsyncMock(return_value={}))
+        monkeypatch.setattr(pg_memory, "capture", AsyncMock(return_value=({}, 0)))
         monkeypatch.setattr(memory_repo, "memory_rows_by_identity_keys", self.read_heads)
         monkeypatch.setattr(blacklist_guard, "find_match", self.find_match)
         monkeypatch.setattr(blacklist_guard, "note_hit", AsyncMock())
@@ -118,9 +118,11 @@ class _Authority:
         targets: list[int],
         admission: pg_memory.Admission,
         idempotent: bool,
+        documents: list[dict[str, Any]],
     ) -> pg_memory.Committed:
         self.commit_attempts += 1
         assert idempotent
+        assert not documents  # an episodic append embeds nothing to stage
         assert admission.recheck is not None
         for row in rows:
             key = identity_key(row)

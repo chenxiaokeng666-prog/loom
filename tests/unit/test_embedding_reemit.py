@@ -17,6 +17,7 @@ import pytest
 
 from server.core.hashing import sha256_value
 from server.memory import store as M
+from tests.unit.memory_store import heads_from
 
 
 @pytest.fixture(autouse=True)
@@ -412,8 +413,8 @@ def _native_admission(monkeypatch, ch):
     async def fetch(*args, **kwargs):
         return []
 
-    async def fetchval(*args, **kwargs):
-        return None
+    async def fetchval(sql, *args, **kwargs):
+        return True if "pg_try_advisory" in sql else None
 
     @asynccontextmanager
     async def transaction():
@@ -584,7 +585,7 @@ async def test_a_rejected_head_with_no_hash_retires_every_row_with_no_text(sha: 
     ch = _RMTCH()
     ch.emb += [{**_LIVE, "content_sha256": sha}, {**_LIVE, "embedding_model": "m2"}]
     head = {**_LIVE, "content_sha256": sha, "version": 50}
-    await lifecycle._reject_vectors([head], ch=ch)
+    await lifecycle._status_vectors([head], status="rejected", ch=ch)
     assert ch.live_emb() == []
     assert all((r["content_excerpt"], r["embedding"]) == ("", []) for r in ch.emb[2:])
 
@@ -602,7 +603,7 @@ async def test_a_rejected_head_with_no_search_document_copies_no_row_of_its_text
     ch = _RMTCH()
     ch.emb.append({**_LIVE, "content_sha256": sha})
     rejected = {**_LIVE, "memory_type": "semantic", "content_sha256": sha, "version": 50}
-    await lifecycle._reject_vectors([rejected | head], ch=ch)
+    await lifecycle._status_vectors([rejected | head], status="rejected", ch=ch)
     assert ch.live_emb() == []
     (tomb,) = ch.emb[1:]
     assert (tomb["version"], tomb["content_excerpt"], tomb["embedding"]) == (50, "", [])
@@ -803,6 +804,21 @@ async def test_an_active_vector_still_carrying_invalid_at_is_rewritten() -> None
 
 
 @pytest.mark.asyncio
+async def test_a_carried_column_rewrites_a_vector_whose_status_already_matches() -> None:
+    """A keep changes a capture's tags, which a search filters on. Fails when a vector with
+    the old tags is skipped as mirrored, or one with the new tags is written again."""
+    ch = _RMTCH()
+    ch.emb.append(dict(_LIVE))
+    head = {**_LIVE, "tags": ["t", "source_role:user"]}
+    head.pop("version")
+    assert await M.mirror_status_to_embeddings([head], ch=ch) == 0, "status alone matches"
+    assert await M.mirror_status_to_embeddings([head], ch=ch, carry=("tags",)) == 1
+    (live,) = ch.live_emb()
+    assert live["tags"] == ["t", "source_role:user"]
+    assert await M.mirror_status_to_embeddings([head], ch=ch, carry=("tags",)) == 0
+
+
+@pytest.mark.asyncio
 async def test_an_explicit_version_override_is_kept() -> None:
     ch = _CH([dict(_LIVE)])
     await M.reemit_embedding_rows_for_key(*_KEY, ch=ch, tombstoned_at=datetime.now(), version=99)
@@ -863,7 +879,7 @@ def _patch_memory_io(mp: pytest.MonkeyPatch, ch: Any, row: Any) -> None:
             on_inserted()
         return None
 
-    mp.setattr("server.memory.store.lifecycle.get_by_id", get_by_id)
+    mp.setattr("server.memory.store.lifecycle.heads_by_ids", heads_from(get_by_id))
     mp.setattr("server.memory.store.lifecycle.insert_memory_versions", no_insert)
     mp.setattr("server.memory.store.insert_memory_versions", no_insert)
     mp.setattr("server.memory.store.insert_versions_over_heads", no_insert)
@@ -1406,7 +1422,7 @@ async def test_a_reject_lands_above_a_head_from_a_clock_ahead(monkeypatch) -> No
     monkeypatch.setattr(lifecycle, "build_memory_version_row", lambda h, **o: {**h, **o})
     monkeypatch.setattr(pg_publish, "commit", _commit)
     monkeypatch.setattr(pg_publish, "publish", _nothing)
-    monkeypatch.setattr(lifecycle, "_reject_vectors", _nothing)
+    monkeypatch.setattr(lifecycle, "_status_vectors", _nothing)
     await lifecycle._reject_heads("o", "n", "a", "u", "k", "spam", ch=_RMTCH())
     assert [r["version"] for r in committed] == [ahead + 2]
 
@@ -1445,7 +1461,7 @@ async def test_a_reject_over_a_head_that_moved_reads_it_again(monkeypatch, moves
     monkeypatch.setattr(lifecycle, "_hydrate", _Head)
     monkeypatch.setattr(lifecycle, "build_memory_version_row", lambda h, **o: {**h, **o})
     monkeypatch.setattr(lifecycle, "version_over", lambda h: h.version + 1)
-    monkeypatch.setattr(lifecycle, "_reject_vectors", _nothing)
+    monkeypatch.setattr(lifecycle, "_status_vectors", _nothing)
     monkeypatch.setattr(pg_publish, "commit", _commit)
     monkeypatch.setattr(pg_publish, "publish", _nothing)
     if moves >= 3:
@@ -1517,11 +1533,14 @@ async def test_a_merge_retires_only_the_rows_still_holding_the_text_it_read(monk
 
 
 @pytest.mark.asyncio
-async def test_a_copy_of_one_content_leaves_another_versions_vectors_alone() -> None:
+@pytest.mark.parametrize("as_bytes", [False, True])
+async def test_a_copy_of_one_content_leaves_another_versions_vectors_alone(as_bytes: bool) -> None:
     """`of_content` copies only the rows of the head's hash: a row of another version's
     text, which a redaction may be purging, is not carried forward."""
     ch = _SiteCH()
-    ch.emb.append({**_LIVE, "content_sha256": sha256_value("text"), "version": 10})
+    digest = sha256_value("text")
+    raw_digest = digest.encode() if as_bytes else digest
+    ch.emb.append({**_LIVE, "content_sha256": raw_digest, "version": 10})
     ch.emb.append(
         {**_LIVE, "embedding_model": "m2", "content_sha256": sha256_value("old"), "version": 10}
     )
@@ -1529,8 +1548,8 @@ async def test_a_copy_of_one_content_leaves_another_versions_vectors_alone() -> 
     n = await M.reemit_embedding_rows_for_keys(
         [(_KEY, {"status": "conflicted", "version": 20})],
         ch=ch,
-        of_content={_KEY: sha256_value("text")},
+        of_content={_KEY: digest},
     )
     assert n == 1
     copied = [r for r in ch.emb if r["version"] == 20]
-    assert [r["content_sha256"] for r in copied] == [sha256_value("text")]
+    assert [r["content_sha256"] for r in copied] == [raw_digest]

@@ -276,6 +276,16 @@ def test_the_ingest_pass_moves_embedding_to_ready_when_covered() -> None:
     assert len(repo.stages) == n
 
 
+def test_the_ingest_pass_leaves_a_queued_entry_alone() -> None:
+    """With or without a watermark: the first build or a full backfill owns it."""
+    repo = _Repo(embeddable=100, embedded=100)
+    repo.state[bs.STAGE_KEY] = "queued"
+    assert asyncio.run(bs.maybe_finish_embedding(_cfg(), repo)) == ""
+    repo.state["git_head"] = "f" * 40
+    assert asyncio.run(bs.maybe_finish_embedding(_cfg(), repo)) == ""
+    assert repo.state[bs.STAGE_KEY] == "queued" and not repo.stages
+
+
 # ---- recovery batch ------------------------------------------------------------
 
 
@@ -471,7 +481,7 @@ async def test_code_repos_rows_carry_searchable_at_the_configured_threshold(
     monkeypatch.setattr(authz, "check_authorized", _allow)
 
     async def _state(auth: Any) -> Any:
-        return {}, {}, {}, None
+        return repos_mod._DirectoryState({}, {}, {}, {}, None)
 
     monkeypatch.setattr(repos_mod, "_repo_directory_state", _state)
     index_status.reset_repo_status_cache()

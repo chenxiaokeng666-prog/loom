@@ -34,6 +34,7 @@ from server.memory.domain.provenance import pipeline_actor_var
 from server.observability import audit
 from server.settings import settings
 from tests.unit.clock_fake import ManualClock
+from tests.unit.source_claims_fake import claims as claims  # the fixture
 
 ORG, NS = "acme", "code-acme-app"
 TOKEN = "ntn_integration_token_for_tests"
@@ -122,10 +123,14 @@ class _Store:
     async def inactive_namespaces(self, pairs: list[tuple[str, str]]) -> set[tuple[str, str]]:
         return set()
 
-    async def read_states(self, org: str, ns: str, names: list[str]) -> dict[str, Any]:
+    async def read_states(
+        self, org: str, ns: str, names: dict[str, str], **_: Any
+    ) -> dict[str, Any]:
         return {n: self.states[n] for n in names if n in self.states}
 
-    async def write_state(self, org: str, ns: str, name: str, *, state_value: str, detail: Any):
+    async def write_state(
+        self, org: str, ns: str, name: str, *, source_id: str, state_value: str, detail: Any
+    ):
         self.states[name] = {"state_value": state_value, "detail": json.dumps(detail)}
 
     async def get_source(self, org: str, ns: str, name: str) -> KnowledgeSource | None:
@@ -252,9 +257,15 @@ def world(monkeypatch: pytest.MonkeyPatch) -> _Store:
             "input": inp,
         }
 
-    async def _delete(inp: Any) -> Any:
-        gone = w.docs.pop(inp.source_uri, None)
-        return writes.KnowledgeDeleteOutput(deleted=gone is not None, chunks_tombstoned=1)
+    async def _delete(inp: Any, **_: Any) -> Any:
+        deleted = w.docs.pop(inp.source_uri, None) is not None
+        return writes.KnowledgeDeleteOutput(
+            deleted=deleted,
+            chunks_tombstoned=1,
+            outcome="deleted" if deleted else "unchanged",
+            revision=0,
+            written=deleted,
+        )
 
     async def _emit(event: str, **kw: Any) -> str:
         w.audits.append({"event": event, **kw})
@@ -1498,3 +1509,18 @@ def test_two_incomplete_data_sources_mark_the_turn_once(world: _Store) -> None:
     world.incomplete = True
     _run(full=True)
     assert _detail(world)["error"] == "listing: incomplete result"
+
+
+def test_a_quiet_turn_sends_the_stated_number_of_requests(world: _Store) -> None:
+    """Fails when a quiet turn of a shared page source (one page and one database of
+    two pages) sends more or fewer requests than tests/unit/source_quiet_turns.py and
+    the page state."""
+    from tests.unit.source_quiet_turns import by_name
+
+    first = _run()
+    assert (first.changed, _detail(world)["status"]) == (3, "ok")
+    world.requests.clear()
+    written = world.upserts
+    quiet = _run()
+    assert (quiet.changed, quiet.removed, world.upserts) == (0, 0, written)
+    assert len(world.requests) == by_name("notion").requests

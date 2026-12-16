@@ -1,11 +1,12 @@
 import { act, cleanup, render, screen, waitFor, within } from "../../test/rtl";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getMemory, type MemoryDetail, type MyNamespaceEntry, type WhoAmI } from "../../api";
+import { getMemory, isSingleUser, type MemoryDetail, type MyNamespaceEntry, type WhoAmI } from "../../api";
 import {
   assignStewardship,
   getStewardship,
   listStewardship,
+  reportCorrection,
   reviewStewardship,
   type StewardshipItem,
   type StewardshipList,
@@ -24,6 +25,7 @@ vi.mock("../../api/stewardship", () => ({
   listStewardship: vi.fn(),
   getStewardship: vi.fn(),
   assignStewardship: vi.fn(),
+  reportCorrection: vi.fn(),
   reviewStewardship: vi.fn(),
 }));
 // The dialog's suggestions, and the reads the memory drawer makes when it opens.
@@ -31,12 +33,15 @@ vi.mock("../../api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../api")>()),
   listGrants: vi.fn(async () => ({ rows: [] })),
   listMine: vi.fn(async () => []),
+  // The reminder line's read (Stewardship.reminder.test.tsx): no row, so it draws nothing.
+  getNamespace: vi.fn(async () => null),
   getMemory: vi.fn(),
   memoryHistory: vi.fn(async () => ({ rows: [] })),
   memoryRelated: vi.fn(async () => ({ results: [] })),
   memoryLineage: vi.fn(async () => ({ steps: [] })),
   getProvenance: vi.fn(async () => ({ found: false })),
   conflictKeys: vi.fn(async (): Promise<string[]> => []),
+  isSingleUser: vi.fn(() => false),
 }));
 vi.mock("../../api/memoryLifecycle", () => ({
   memoryEvidence: vi.fn(async () => ({ found: true, truncated: false, items: [] })),
@@ -90,13 +95,15 @@ const item = (key: string, over: Partial<StewardshipItem> = {}): StewardshipItem
 });
 
 /** A namespace as the server lists it: items with a problem first. */
+const ITEMS = [
+  item("sla-hours", { steward: "", responsible: "lead@example.com", problem: "unassigned" }),
+  item("on-call-rota", { steward: "group:ops", responsible: "lead@example.com", agent: "support" }),
+  item("old-runbook", { state: "missing" }),
+  item("refund-window"),
+];
+
 const LIST: StewardshipList = {
-  items: [
-    item("sla-hours", { steward: "", responsible: "lead@example.com", problem: "unassigned" }),
-    item("on-call-rota", { steward: "group:ops", responsible: "lead@example.com", agent: "support" }),
-    item("old-runbook", { state: "missing" }),
-    item("refund-window"),
-  ],
+  items: ITEMS,
   truncated: false,
   counts: { total: 4, by_state: { never_reviewed: 3, missing: 1 }, by_problem: { unassigned: 1 } },
   fallback_steward: "lead@example.com",
@@ -120,6 +127,7 @@ beforeEach(() => {
   vi.mocked(listStewardship).mockReset();
   vi.mocked(getStewardship).mockReset();
   vi.mocked(assignStewardship).mockReset();
+  vi.mocked(reportCorrection).mockReset();
   vi.mocked(reviewStewardship).mockReset();
   vi.mocked(getMemory).mockReset();
   vi.mocked(listStewardship).mockResolvedValue(LIST);
@@ -128,7 +136,17 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   useStore.setState({ whoami: null, myNamespaces: null, inspectedMemoryKey: null });
+  window.history.replaceState(null, "", "/");
 });
+
+const TAB = "/admin/review_queue?tab=stewardship";
+const GONE = "That item is not under stewardship any more.";
+/** The items of the table, by the link of each row, in the order drawn. */
+const drawn = (table: HTMLElement) =>
+  within(table)
+    .getAllByRole("row")
+    .slice(1)
+    .map((row) => row.querySelector("[data-row-open]")?.textContent);
 
 describe("the Stewardship tab", () => {
   // Fails when the tab draws from anything but its own read, or drops a column of it.
@@ -269,6 +287,30 @@ describe("the Stewardship tab", () => {
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Fallback steward" })).toBeNull());
   });
 
+  // Fails when the items nobody can act on are left out of the line, or a zero is shown.
+  it("the counts line shows nobody to act", async () => {
+    vi.mocked(listStewardship).mockResolvedValue({
+      ...LIST,
+      counts: { total: 4, by_state: { overdue: 4 }, by_problem: { steward_no_grant: 2 }, nobody_to_act: 2 },
+    });
+    seed("admin");
+    render(<StewardshipPanel />);
+    expect(
+      await screen.findByText(
+        "In this namespace: 4 items under stewardship. Overdue 4 · Steward has no writer grant 2 · Nobody to act 2",
+      ),
+    ).toBeVisible();
+    cleanup();
+    resetNamespaceRoleCache();
+    vi.mocked(listStewardship).mockResolvedValue({
+      ...LIST,
+      counts: { total: 4, by_state: { overdue: 4 }, by_problem: {}, nobody_to_act: 0 },
+    });
+    seed("admin");
+    render(<StewardshipPanel />);
+    expect(await screen.findByText("In this namespace: 4 items under stewardship. Overdue 4")).toBeVisible();
+  });
+
   // Fails when a write made from the memory drawer over the tab leaves the register as it
   // was read before the write.
   it("reads again after a write from the memory drawer", async () => {
@@ -325,6 +367,115 @@ describe("the Stewardship tab", () => {
     render(<StewardshipPanel />);
     expect(await screen.findByText("Your role on this namespace is still loading.")).toBeVisible();
     expect(listStewardship).not.toHaveBeenCalled();
+  });
+
+  // Fails when a link to one item opens the tab on the list's own order with nothing to
+  // tell the item apart, or when another item of the same key is taken for it.
+  it("shows the item the address names first", async () => {
+    // Two memories of one key under two agents, and a document spelled like a memory.
+    vi.mocked(listStewardship).mockResolvedValue({
+      ...LIST,
+      items: [
+        ...ITEMS,
+        item("refund-window", { agent: "support" }),
+        item("refund-window", { target_kind: "document" }),
+      ],
+    });
+    window.history.replaceState(null, "", `${TAB}&target_kind=memory&target_key=refund-window&target_agent=support`);
+    seed("admin");
+    const { container } = render(<StewardshipPanel />);
+    const table = await screen.findByRole("table", { name: "Stewardship" });
+    // The fifth item of the list leads; the others keep the list's order.
+    expect(drawn(table)).toEqual([
+      "refund-window",
+      "sla-hours",
+      "on-call-rota",
+      "old-runbook",
+      "refund-window",
+      "refund-window",
+    ]);
+    const [first, ...others] = within(table).getAllByRole("row").slice(1);
+    expect(first).toHaveAttribute("aria-current", "true");
+    expect(within(first).getByText("Selected")).toBeVisible();
+    expect(within(first).getByText("support")).toBeVisible();
+    expect(within(first).queryByText("Document")).toBeNull();
+    for (const other of others) {
+      expect(other).not.toHaveAttribute("aria-current");
+      expect(within(other).queryByText("Selected")).toBeNull();
+    }
+    // The focus is on the item's link, and the line for a missing item is not said.
+    await waitFor(() => expect(first.querySelector("[data-row-open]")).toHaveFocus());
+    expect(screen.queryByText(GONE)).toBeNull();
+    // Its menu holds what every row's does.
+    await userEvent.click(within(first).getByRole("button", { name: "Actions for refund-window" }));
+    expect(await screen.findByRole("menuitem", { name: "Review…" })).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    // A read of the same list leaves the focus where the person put it.
+    const mine = screen.getByRole("button", { name: "Mine" });
+    await userEvent.click(mine);
+    await waitFor(() => expect(listStewardship).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByRole("table", { name: "Stewardship" })).not.toHaveAttribute("aria-busy"));
+    expect(mine).toHaveFocus();
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  // Fails when a document's link marks the memory of the same key, or a link with no agent
+  // misses a document, whose agent is `-`.
+  it("tells a document from a memory of the same key", async () => {
+    vi.mocked(listStewardship).mockResolvedValue({
+      ...LIST,
+      items: [...ITEMS, item("refund-window", { target_kind: "document" })],
+    });
+    window.history.replaceState(null, "", `${TAB}&target_kind=document&target_key=refund-window`);
+    seed("viewer");
+    render(<StewardshipPanel />);
+    const table = await screen.findByRole("table", { name: "Stewardship" });
+    const [first] = within(table).getAllByRole("row").slice(1);
+    expect(first).toHaveAttribute("aria-current", "true");
+    expect(within(first).getByText("Document")).toBeVisible();
+    expect(within(table).getAllByText("Selected")).toHaveLength(1);
+  });
+
+  // Fails when a link to an item that left stewardship opens the tab as if nothing was
+  // asked, or when a filter that hides the item is read as the item being gone.
+  it("says the item is not under stewardship any more", async () => {
+    window.history.replaceState(null, "", `${TAB}&target_kind=memory&target_key=retired-key&target_agent=-`);
+    seed("writer");
+    render(<StewardshipPanel />);
+    const table = await screen.findByRole("table", { name: "Stewardship" });
+    expect(await screen.findByText(GONE)).toBeVisible();
+    // The list is shown as usual under the line.
+    expect(drawn(table)).toEqual(ITEMS.map((i) => i.target_key));
+    expect(within(table).queryByText("Selected")).toBeNull();
+    for (const row of within(table).getAllByRole("row")) expect(row).not.toHaveAttribute("aria-current");
+    // Under a filter the list is not the whole namespace: nothing is said about the item.
+    await userEvent.click(screen.getByRole("button", { name: "Mine" }));
+    await waitFor(() => expect(listStewardship).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByText(GONE)).toBeNull());
+  });
+
+  // Fails when a list that was cut before it reached the item is read as the item being gone.
+  it("says nothing about an item that a cut list does not hold", async () => {
+    vi.mocked(listStewardship).mockResolvedValue({ ...LIST, truncated: true });
+    window.history.replaceState(null, "", `${TAB}&target_kind=memory&target_key=past-the-cut&target_agent=-`);
+    seed("writer");
+    render(<StewardshipPanel />);
+    const table = await screen.findByRole("table", { name: "Stewardship" });
+    await waitFor(() => expect(table).not.toHaveAttribute("aria-busy"));
+    expect(screen.getByText("The first 500 are listed.")).toBeVisible();
+    expect(screen.queryByText(GONE)).toBeNull();
+    expect(drawn(table)).toEqual(ITEMS.map((i) => i.target_key));
+  });
+
+  // Fails when the tab says an item is gone to an address that names none.
+  it("marks nothing when the address names no item", async () => {
+    window.history.replaceState(null, "", TAB);
+    seed("writer");
+    render(<StewardshipPanel />);
+    const table = await screen.findByRole("table", { name: "Stewardship" });
+    expect(drawn(table)).toEqual(ITEMS.map((i) => i.target_key));
+    expect(within(table).queryByText("Selected")).toBeNull();
+    expect(screen.queryByText(GONE)).toBeNull();
   });
 });
 
@@ -600,12 +751,12 @@ describe("the review", () => {
     expect(region).toHaveAttribute("tabindex", "0");
     expect(region).toHaveTextContent("Refunds within 30 days");
     expect(record(box)).toBeDisabled();
-    await choose(box, "Needs a correction");
+    await choose(box, "Needs evidence");
     await userEvent.click(record(box));
-    await waitFor(() =>
-      expect(reviewStewardship).toHaveBeenCalledWith(SCOPE, TARGET, "correction_requested", HASH_READ),
-    );
+    await waitFor(() => expect(reviewStewardship).toHaveBeenCalledWith(SCOPE, TARGET, "needs_evidence", HASH_READ));
     expect(reviewStewardship).toHaveBeenCalledTimes(1);
+    // Only a correction request files a report.
+    expect(reportCorrection).not.toHaveBeenCalled();
     expect(getMemory).toHaveBeenCalledTimes(1);
     // The register reads again, and the dialog closes.
     await waitFor(() => expect(listStewardship).toHaveBeenCalledTimes(2));
@@ -681,6 +832,183 @@ describe("the review", () => {
     expect(reviewStewardship).toHaveBeenCalledTimes(1);
   });
 
+  const PROBLEM = "The window is 14 days since the spring price list.";
+  const EARLIER =
+    "Records that this content needs a correction and removes its verification. A review holds no text: edit the memory if you know the fix, or tell a writer of this namespace.";
+  const problemField = (box: HTMLElement) =>
+    within(box).getByRole("textbox", { name: "What needs correcting (required)" });
+  /** The correction request of refund-window as it was read, with `words` typed. */
+  const requestCorrection = async (words: string) => {
+    seed("writer");
+    // The number is what a JavaScript client holds of a nanosecond version: rounded.
+    vi.mocked(getMemory).mockResolvedValueOnce(
+      memory("Refunds within 30 days", HASH_READ, {
+        version: 1765000000000000000,
+        version_text: "1765000000000000123",
+      }),
+    );
+    vi.mocked(getMemory).mockResolvedValue(
+      memory("Refunds within 14 days", HASH_NOW, { version: 1765000000000000000, version_text: "1765000000000000999" }),
+    );
+    const box = await open("Refunds within 30 days");
+    await choose(box, "Needs a correction");
+    // A report says what is wrong: nothing is sent without the words.
+    expect(record(box)).toBeDisabled();
+    await userEvent.click(problemField(box));
+    await userEvent.paste(words);
+    return box;
+  };
+
+  // Fails when the report names another version or hash than the read on screen served (a
+  // rounded number, or a later read's), when the review is recorded without the report or
+  // before it, or when the report is filed for another result.
+  it("a correction request files a report on the reviewed hash", async () => {
+    const order: string[] = [];
+    vi.mocked(reportCorrection).mockImplementation(async () => {
+      order.push("report");
+      return { report_id: "r-1", state: "open" };
+    });
+    vi.mocked(reviewStewardship).mockImplementation(async () => {
+      order.push("review");
+      return { item: item("refund-window", { state: "correction_requested" }) };
+    });
+    const box = await requestCorrection(`  ${PROBLEM} `);
+    await userEvent.click(record(box));
+    await waitFor(() =>
+      expect(reviewStewardship).toHaveBeenCalledWith(SCOPE, TARGET, "correction_requested", HASH_READ),
+    );
+    expect(vi.mocked(reportCorrection).mock.calls).toEqual([
+      [SCOPE, TARGET, { kind: "memory", version: "1765000000000000123", sha256: HASH_READ }, PROBLEM],
+    ]);
+    expect(order).toEqual(["report", "review"]);
+    expect(getMemory).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  // Fails when a review is recorded after its report was refused, when the refusal is not
+  // said, or when a report refused because the content changed leaves the old text on screen.
+  it("a refused report records no review and shows the refusal", async () => {
+    vi.mocked(reportCorrection).mockRejectedValueOnce(
+      refused("an erasure is running for this namespace; retry after it finishes", 409, "ERASURE_RUNNING"),
+    );
+    const box = await requestCorrection(PROBLEM);
+    await userEvent.click(record(box));
+    expect(await within(box).findByRole("alert")).toHaveTextContent(/an erasure is running for this namespace/i);
+    expect(reviewStewardship).not.toHaveBeenCalled();
+    // The words stay for the next try. A memory written since the read refuses the report:
+    // the dialog reads it again, as after a refused review.
+    expect(problemField(box)).toHaveValue(PROBLEM);
+    vi.mocked(reportCorrection).mockRejectedValueOnce(
+      refused("memory 'refund-window' is not the version you read; read it again", 409, "PRECONDITION_FAILED"),
+    );
+    await userEvent.click(record(box));
+    expect(await within(box).findByText("Refunds within 14 days")).toBeVisible();
+    expect(within(box).queryByText("Refunds within 30 days")).toBeNull();
+    expect(within(box).getByRole("alert")).toHaveTextContent(
+      "This content changed while you were reading. Read it again, then record your review.",
+    );
+    for (const radio of within(box).getAllByRole("radio")) expect(radio).not.toBeChecked();
+    expect(reviewStewardship).not.toHaveBeenCalled();
+    // The next request names the write read now.
+    vi.mocked(reportCorrection).mockResolvedValue({ report_id: "r-2", state: "open" });
+    await choose(box, "Needs a correction");
+    await userEvent.click(record(box));
+    await waitFor(() =>
+      expect(reviewStewardship).toHaveBeenCalledWith(SCOPE, TARGET, "correction_requested", HASH_NOW),
+    );
+    expect(reportCorrection).toHaveBeenLastCalledWith(
+      SCOPE,
+      TARGET,
+      { kind: "memory", version: "1765000000000000999", sha256: HASH_NOW },
+      PROBLEM,
+    );
+  });
+
+  // Fails when words the reviewer used before, whose report is resolved or dismissed, record
+  // a review that has no open report, or when an earlier report that is still open, or
+  // other words, stop the review.
+  it("a closed earlier report in the same words records no review and asks what is wrong now", async () => {
+    const CLOSED =
+      "A report you filed in these words before is closed. Nothing was recorded: say what is wrong now in other words to file a new report.";
+    vi.mocked(reportCorrection).mockResolvedValueOnce({ report_id: "r-1", state: "resolved" });
+    const box = await requestCorrection(PROBLEM);
+    await userEvent.click(record(box));
+    expect(await within(box).findByRole("alert")).toHaveTextContent(CLOSED);
+    expect(reviewStewardship).not.toHaveBeenCalled();
+    // The text read and the words stay, for the reviewer to say what is wrong now.
+    expect(within(box).getByText("Refunds within 30 days")).toBeVisible();
+    expect(problemField(box)).toHaveValue(PROBLEM);
+    vi.mocked(reportCorrection).mockResolvedValueOnce({ report_id: "r-1", state: "dismissed" });
+    await userEvent.click(record(box));
+    await waitFor(() => expect(reportCorrection).toHaveBeenCalledTimes(2));
+    expect(await within(box).findByRole("alert")).toHaveTextContent(CLOSED);
+    await waitFor(() => expect(record(box)).toBeEnabled());
+    expect(reviewStewardship).not.toHaveBeenCalled();
+    // Other words name another report. One that is still open, here taken by a maintainer,
+    // is the report of this review.
+    const NOW = "The window is 14 days, and the price list it names was replaced.";
+    vi.mocked(reportCorrection).mockResolvedValueOnce({ report_id: "r-2", state: "taken" });
+    await userEvent.clear(problemField(box));
+    await userEvent.paste(NOW);
+    await userEvent.click(record(box));
+    await waitFor(() =>
+      expect(reviewStewardship).toHaveBeenCalledWith(SCOPE, TARGET, "correction_requested", HASH_READ),
+    );
+    expect(reportCorrection).toHaveBeenLastCalledWith(
+      SCOPE,
+      TARGET,
+      { kind: "memory", version: "1765000000000000123", sha256: HASH_READ },
+      NOW,
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  // Fails when the field a correction request adds has no name a screen reader reads.
+  it("the field for what needs correcting passes axe", async () => {
+    await requestCorrection(PROBLEM);
+    expect(await axeViolations(document.body)).toEqual([]);
+  });
+
+  // Fails when a server that serves no reports leaves a reviewer with an error and no review
+  // to record, records a review in the press that asked for a report, or shows the earlier
+  // sentence on a server that files reports.
+  it("keeps the earlier wording when the server lacks reports", async () => {
+    vi.mocked(reportCorrection).mockRejectedValueOnce(new ApiError({ status: 404, message: "Not Found" }));
+    const box = await requestCorrection(PROBLEM);
+    const correction = within(box).getByRole("radio", { name: "Needs a correction" });
+    expect(correction).not.toHaveAccessibleDescription(EARLIER);
+    await userEvent.click(record(box));
+    await waitFor(() => expect(correction).toHaveAccessibleDescription(EARLIER));
+    expect(within(box).getByRole("status")).toHaveTextContent(
+      "Reports are not available on this deployment yet. Nothing was recorded: a review can still be recorded without one.",
+    );
+    expect(within(box).queryByRole("textbox")).toBeNull();
+    expect(reviewStewardship).not.toHaveBeenCalled();
+    // The earlier flow: the review alone, of the text on screen.
+    expect(correction).toBeChecked();
+    await userEvent.click(record(box));
+    await waitFor(() =>
+      expect(reviewStewardship).toHaveBeenCalledWith(SCOPE, TARGET, "correction_requested", HASH_READ),
+    );
+    expect(reportCorrection).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  // Fails when the report's own 404, a memory that is gone or that the caller cannot read,
+  // is taken for a server without reports, so the next press records a review with no report.
+  it("a memory that is gone is not taken for a server without reports", async () => {
+    vi.mocked(reportCorrection).mockRejectedValueOnce(
+      refused("memory 'refund-window' was not found", 404, "RESOURCE_NOT_FOUND"),
+    );
+    const box = await requestCorrection(PROBLEM);
+    await userEvent.click(record(box));
+    expect(await within(box).findByRole("alert")).toHaveTextContent(/refund-window/);
+    expect(within(box).queryByRole("status")).toBeNull();
+    expect(problemField(box)).toHaveValue(PROBLEM);
+    expect(within(box).getByRole("radio", { name: "Needs a correction" })).not.toHaveAccessibleDescription(EARLIER);
+    expect(reviewStewardship).not.toHaveBeenCalled();
+  });
+
   // Fails when a confirm reads as a record only, so a reviewer does not know the memory
   // will read verified by them, or when a non-confirm hides that it removes a verification.
   it("confirm says it also verifies", async () => {
@@ -706,6 +1034,9 @@ describe("the review", () => {
       "Records your review of this content and marks the memory verified by you.",
     );
     expect(within(box).getByRole("radio", { name: "Needs a correction" })).toHaveAccessibleDescription(
+      /removes its verification\. What you write below is filed as a report/,
+    );
+    expect(within(box).getByRole("radio", { name: "Needs evidence" })).toHaveAccessibleDescription(
       /removes its verification\. A review holds no text/,
     );
     expect(
@@ -778,6 +1109,29 @@ describe("the review", () => {
     expect(getMemory).not.toHaveBeenCalled();
     // The operator's other controls stay theirs.
     expect(screen.getByRole("menuitem", { name: "Change steward…" })).not.toHaveAttribute("aria-disabled");
+  });
+
+  // Fails when the single user of a server only this machine reaches, whose review the
+  // server takes with sign-in off, is not offered one.
+  it("with sign-in off the single user of a local server reviews", async () => {
+    vi.mocked(isSingleUser).mockReturnValue(true);
+    try {
+      act(() => {
+        useStore.setState({
+          identity,
+          whoami: { authenticated: false, subject: "you" },
+          myNamespaces: [],
+          inspectedMemoryKey: null,
+        });
+      });
+      render(<StewardshipPanel />);
+      await screen.findByRole("table", { name: "Stewardship" });
+      await userEvent.click(screen.getByRole("button", { name: "Actions for refund-window" }));
+      const entry = await screen.findByRole("menuitem", { name: "Review…" });
+      expect(entry).not.toHaveAttribute("aria-disabled");
+    } finally {
+      vi.mocked(isSingleUser).mockReturnValue(false);
+    }
   });
 
   // Fails when a viewer is offered the review, or an unavailable item is offered one.

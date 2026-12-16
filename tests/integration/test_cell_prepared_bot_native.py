@@ -231,7 +231,11 @@ def _retired(births, nodes):
         identity, state, stale, transition, version = rows[0]
         assert state == "retired" and stale == 0 and str(transition) == str(UUID(int=0))
         assert version > 0 and provider_process.has_certificate(item["proof"])
-        assert provider_participants.running_queries_sync(node["ch"], identity) == 0
+        running = node["ch"].query(
+            provider_participants.RUNNING_LOCAL_SQL,
+            parameters={"tag": provider_process.participant_tag(identity)},
+        )
+        assert running.result_rows == [(0,)]
         participant_ids.append(str(identity))
     assert len(participant_ids) == len(set(participant_ids))
     for label, node in nodes.items():
@@ -453,7 +457,7 @@ def _fresh_node(case, name, public_port):
         "org": unique_org("native-bots-" + name),
     }
     bootstrap_env = {**env, "LOOM_CELL": "", "LOOM_CELL_ROUTER_TOKEN": ""}
-    child(["server.core.schema.migrate"], bootstrap_env)
+    child(["server.cli", "migrate"], bootstrap_env)
     # The ordinary paired authority initializer, before either bot or target web boot.
     authority = child(["tests.integration._prepared_authority"], bootstrap_env)
     node["deployment_id"] = authority.stdout.strip().splitlines()[-1]

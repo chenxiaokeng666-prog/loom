@@ -37,6 +37,7 @@ from server.memory.api.models_lifecycle import (
     MemoryPromoteOutput,
 )
 from server.memory.app.provenance import writer_actor
+from server.memory.app.review_routes import refuse_non_person
 from server.memory.app.sensitivity_level import decoded_text, detect_level
 from server.memory.domain.definition_check import liveness_lapse, sensitivity_lapse
 from server.memory.domain.definitions import (
@@ -47,6 +48,7 @@ from server.memory.domain.definitions import (
 from server.memory.domain.memory_types import (
     is_definition,
     is_searchable_type,
+    judged_alone,
 )
 from server.memory.domain.promotion_source import promotion_source
 from server.memory.domain.search_types import SHARED_AGENT
@@ -67,6 +69,8 @@ async def handle_memory_promote(
     import server.memory.store as memory_repo
     from server.memory.domain.excerpt import build_excerpt
 
+    # Before the source is read: both writes of a shared row are behind it.
+    await refuse_non_person(input.org, input.namespace)
     src = await memory_repo.get_by_key(
         memory_repo.Identity(
             org=input.org,
@@ -137,10 +141,12 @@ async def handle_memory_promote(
             )
             embedding = []
 
-        if embedding and not is_definition_promotion:
+        if embedding and not is_definition_promotion and not judged_alone(src):
             # A close shared row under a *different* key means promoting this
             # value would contradict the namespace's agreed knowledge — refuse. A
-            # definition's names decide instead (`_check_shared_definitions`).
+            # definition's names decide instead (`_check_shared_definitions`), and a
+            # requirement, hypothesis or experiment is judged against no row under
+            # another key.
             from server.memory.app import conflicts
 
             peers = await conflicts.check_against_shared(

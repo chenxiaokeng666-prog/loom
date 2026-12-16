@@ -32,6 +32,7 @@ CLIENT_CALL = (
     "called by a client program (a plugin hook, a bot, a CI job, an import or sync script), "
     "not by a person"
 )
+NEEDS_CHECKOUT = "needs a working tree and the repository's git history"
 
 
 def _named_once(*groups: dict[str, str]) -> dict[str, str]:
@@ -54,6 +55,7 @@ NOT_IN_DASHBOARD: dict[str, str] = _named_once(
             "code.backport_gaps",
             "code.bisect_candidates",
             "code.blame_range",
+            "code.branch.diff",
             "code.conventions",
             "code.coverage_claim",
             "code.edit_context",
@@ -68,7 +70,7 @@ NOT_IN_DASHBOARD: dict[str, str] = _named_once(
             "code.path_guards",
             "code.pr_check",
             "code.read",
-            "code.review_brief",
+            "code.rename_plan",
             "code.setting_facts",
             "code.symbol_history",
             "code.test_gate",
@@ -101,13 +103,16 @@ NOT_IN_DASHBOARD: dict[str, str] = _named_once(
             "context.pack",
             "conversation.append",
             "conversation.compact",
-            "decision.chain",
+            "conversation.import",
             "decision.outcome",
-            "decision.precedents",
             "decision.record",
             "help.get",
             "help.search",
-            "knowledge.outline",
+            "knowledge.corrections.checkpoint",
+            "knowledge.corrections.close",
+            "knowledge.corrections.open",
+            # the Library searches its documents with knowledge.search
+            "knowledge.grep",
             "knowledge.query",
             # an agent files a draft case; the suite's page lists it under Draft cases
             "knowledge.suites.add_draft",
@@ -121,14 +126,17 @@ NOT_IN_DASHBOARD: dict[str, str] = _named_once(
             "memory.extraction_retry_mine",
             "memory.extraction_status_mine",
             "memory.for_file",
-            "memory.link",
             "memory.outcome_run",
             "memory.outline",
-            "memory.recall",
             "memory.record.write",
             "memory.set_from_messages",
             "memory.stack",
             "memory.timeline",
+            # the agent asks the user and answers an offer; `loom memory user-corrections
+            # undecline` reopens one, and the Health page lists and dismisses corrections
+            "memory.user_corrections.accept",
+            "memory.user_corrections.decline",
+            "memory.user_corrections.undecline",
             "memory_schema.propose",
             "mentor.guide",
             "namespace.search_categories",
@@ -144,8 +152,12 @@ NOT_IN_DASHBOARD: dict[str, str] = _named_once(
             "profile.render",
             "profile.replace",
             "profile.structured",
+            # an agent asks a person and waits for the answer
+            "question.ask",
             "run.begin",
             "run.complete",
+            "run.intent",
+            "run.progress",
             "session.brief_save",
             "task.heartbeat",
             "task.progress",
@@ -164,29 +176,63 @@ NOT_IN_DASHBOARD: dict[str, str] = _named_once(
     dict.fromkeys(
         (
             "code.calibrate",
+            # the code hook checks which files changed since the indexed commit
+            "code.changed_paths",
             "code.coverage.unwatch",
             "code.coverage.watch",
+            "code.hook_events",
             "code.outcome",
             "code.scip_ingest",
             "code.scip_status",
+            # a person undoes their own `loom ingest-transcript` run from the CLI
+            "conversation.undo_import",
             "cost.record_turns",
             "knowledge.bulk_add",
             # an evaluation job records how a suite's cases went
             "knowledge.suites.submit_results",
             "memory.append_batch",
             "memory.bulk_set",
-            "memory.delete_version",
             "memory.export_evidence",
             "memory.import_evidence",
             "memory.keys",
+            # an SDK reads raw turns; an agent searches them through loom_search
+            "memory.recall",
+            # an SDK or a coding plugin lists and counts the link and kind suggestions
+            "memory.suggestions",
             "observe.crystallize",
             "observe.record",
             "ops.capabilities",
             # polled by clients; the dashboard shows deployment health on its own pages
             "ops.incidents",
             "run.retract_credit",
+            # a person types loom: work close in a coding agent, whose plugin sends it
+            "session.brief_close",
+            # billing reads each cell's month; a person reads one org's spend on the cost page
+            "usage.month",
         ),
         CLIENT_CALL,
+    ),
+    # ---- an org's default retention
+    dict.fromkeys(
+        ("org.retention", "org.set_retention"),
+        "an org admin sets the org's default retention from the API or an SDK; the "
+        "Namespaces page shows each namespace's own retention, and the value the org "
+        "default gives is in namespace.get's effective retention",
+    ),
+    dict.fromkeys(
+        ("org.sso.delete", "org.sso.get", "org.sso.set"),
+        "an org admin sets up the org's own sign-in connection once, from the API or an SDK, "
+        "with values from their identity provider's console",
+    ),
+    dict.fromkeys(
+        ("org.domain.add", "org.domain.list", "org.domain.remove", "org.domain.verify"),
+        "an org admin verifies the org's mail domain once, from the API or an SDK, and "
+        "publishes the TXT record it answers in their DNS provider's console",
+    ),
+    dict.fromkeys(
+        ("org.issuers.delete", "org.issuers.get", "org.issuers.set"),
+        "an org admin registers the org's own end-user token issuer once, from the API or an "
+        "SDK, with the issuer and key URL of the service that signs its users' tokens",
     ),
     # ---- a chat client's own feature
     dict.fromkeys(
@@ -200,6 +246,14 @@ NOT_IN_DASHBOARD: dict[str, str] = _named_once(
         "a chat client calls it for the message its user picks, and the user finds saved "
         "messages there",
     ),
+    # ---- a pull request's description, edited on the forge
+    {
+        "decision.pr_block": (
+            "a PR description is edited on the forge; the CLI and plugins render the block"
+        ),
+    },
+    # ---- a repository's instruction files, read from a checkout
+    dict.fromkeys(("memory.instructions_plan", "memory.instructions_sync"), NEEDS_CHECKOUT),
     # ---- the dashboard does this through another op
     {
         "grants.share_agent": (
@@ -214,12 +268,13 @@ NOT_IN_DASHBOARD: dict[str, str] = _named_once(
             "run by the program that exports from another memory system; the dashboard imports "
             "files with memory.import_curated"
         ),
-        "memory.apply": (
-            "the Memories page's bulk actions call the per-row ops (memory.pin, memory.delete)"
-        ),
         "memory.cross_promote": (
             "the memory drawer's Copy to… (memory.copy_to) makes the same copy with its lineage "
             "link; this by-id form needs admin on both namespaces"
+        ),
+        "memory.delete_version": (
+            "the Memories page deletes the rows ticked on it with memory.apply, which "
+            "tombstones each row at the version its preview showed"
         ),
         "memory.search_trace": "Recall Lab explains each ranking with memory.search explain=true",
         "memory.touch": (
@@ -256,26 +311,6 @@ NOT_IN_DASHBOARD: dict[str, str] = _named_once(
             "the assistant agent's SQL tool; no dashboard page calls it until the Assistant "
             "page's chat"
         ),
-        "knowledge.reports.submit": (
-            "an agent or client files a report when it finds a claim or passage wrong, "
-            "outdated or missing while it works"
-        ),
-        "knowledge.reports.evidence": (
-            "the reporter, an agent or client, adds evidence to its own report when a "
-            "maintainer asks for it"
-        ),
-        "knowledge.reports.get": (
-            "maintainers read a report through the API and SDKs; no dashboard page calls it "
-            "until the report queue page"
-        ),
-        "knowledge.reports.list": (
-            "maintainers read the queue through the API and SDKs; no dashboard page calls it "
-            "until the report queue page"
-        ),
-        "knowledge.reports.update": (
-            "maintainers act on a report through the API and SDKs; no dashboard page calls it "
-            "until the report queue page"
-        ),
         "knowledge.source.live": (
             "Requires a protected live result view; the dashboard reads stored copies"
         ),
@@ -295,15 +330,8 @@ NOT_IN_DASHBOARD: dict[str, str] = _named_once(
             "a worker subject's protocol with the server: it answers ids and hashes for "
             "the worker to compare; the Library shows the copies as documents"
         ),
-        "knowledge.source.worker_accounts": (
-            "Experimental source worker setup; the dashboard has no account enrollment view yet"
-        ),
         "knowledge.source.worker_approve": (
             "Experimental source worker setup; the dashboard has no worker approval view yet"
-        ),
-        "knowledge.source.worker_assign": (
-            "an account host's control plane assigns a source and is the only place it is "
-            "changed; the Sources page lists the source and who manages it"
         ),
         "knowledge.source.worker_enroll": (
             "Experimental source worker setup; the dashboard has no account enrollment view yet"
@@ -311,14 +339,8 @@ NOT_IN_DASHBOARD: dict[str, str] = _named_once(
         "knowledge.source.worker_link": (
             "Experimental source worker setup; the dashboard has no team source view yet"
         ),
-        "knowledge.source.worker_preview": (
-            "Experimental source worker setup; the dashboard has no worker source setup view yet"
-        ),
         "knowledge.source.worker_profiles": (
             "Experimental source worker setup; the dashboard has no worker approval view yet"
-        ),
-        "knowledge.source.worker_register": (
-            "Experimental source worker setup; the dashboard has no worker source setup view yet"
         ),
         "knowledge.source.worker_unlink": (
             "Experimental source worker setup; the dashboard has no team source view yet"

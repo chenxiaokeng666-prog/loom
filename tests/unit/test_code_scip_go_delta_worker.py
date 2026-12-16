@@ -6,6 +6,8 @@ harness over those only, an unbuildable module is named, not fatal."""
 from __future__ import annotations
 
 import json
+import os
+import stat
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -155,7 +157,7 @@ async def test_first_run_is_full_over_every_module_and_applies_each_delta(monkey
     monkeypatch.setattr(w, "_module_dirs", AsyncMock(return_value=["lib", "svc"]))
     applied: list[str] = []
 
-    async def fake_apply(repo, org, ns, delta):
+    async def fake_apply(repo, org, ns, delta, **_):
         applied.append(delta.paths[0])
         from server.code.app.index.scip_delta import ScipApplyStats
 
@@ -210,7 +212,7 @@ async def test_a_window_runs_only_the_modules_it_touched(monkeypatch, tmp_path: 
         res = await w.run_pass()
     assert harness_calls == [("a" * 40, ["svc"])]
     assert res.deltas_applied == 1 and res.modules_indexed == 0 and not res.errors
-    repo.set_state.assert_awaited_with("org", "code-go", "scip_commit_go", "b" * 40)
+    repo.set_state.assert_any_await("org", "code-go", "scip_commit_go", "b" * 40)
 
 
 @pytest.mark.asyncio
@@ -241,7 +243,7 @@ async def test_no_go_change_in_window_advances_the_watermark_without_the_harness
     with p1, p2:
         res = await w.run_pass()
     assert res.deltas_applied == 0 and not res.errors
-    repo.set_state.assert_awaited_with("org", "code-go", "scip_commit_go", "b" * 40)
+    repo.set_state.assert_any_await("org", "code-go", "scip_commit_go", "b" * 40)
 
 
 @pytest.mark.asyncio
@@ -264,7 +266,7 @@ async def test_a_changed_generated_rule_releases_a_refused_delta(monkeypatch, tm
         )
         return Unmasked(b"done lib\n")
 
-    async def fake_apply(repo, org, ns, delta):
+    async def fake_apply(repo, org, ns, delta, **_):
         from server.code.app.index.scip_delta import ScipApplyStats
 
         return ScipApplyStats(files=0)
@@ -299,16 +301,20 @@ async def test_a_changed_generated_rule_releases_a_refused_delta(monkeypatch, tm
     assert state["scip_commit_go"] == "b" * 40
 
 
-def test_harness_env_carries_the_entrys_generated_rule_and_the_modules(monkeypatch, tmp_path):
+def test_harness_env_carries_the_entrys_generated_rule_and_the_module_list(monkeypatch, tmp_path):
+    """The selected modules go in a NUL-separated file, not a newline-joined variable: a
+    module directory is a path, and one ending in a newline would be cut by the join."""
     monkeypatch.setenv("PATH", "/usr/local/go/bin:/host/go/bin:/usr/bin")
     monkeypatch.setattr(w.settings, "code_scip_go_bin_dir", str(tmp_path))
     monkeypatch.setattr(w.settings, "code_scip_go_private", "go.example.com")
-    env = w._harness_env(tmp_path, ["svc", "lib"], _Cfg())
-    assert env["MODULES"] == "svc\nlib" and env["EXCLUDE_GENERATED"] == "1"
+    env = w._harness_env(tmp_path, ["svc", "svc/e\n"], _Cfg())
+    assert "MODULES" not in env
+    assert Path(env["MODULES_FILE"]).read_bytes() == b"svc\0svc/e\n\0"
+    assert env["EXCLUDE_GENERATED"] == "1"
     assert env["GOPRIVATE"] == "go.example.com" and env["GOFLAGS"] == "-mod=mod"
     assert env["PATH"].startswith(str(tmp_path))
     assert "/usr/local/go/bin" in env["PATH"] and "/host/go/bin" in env["PATH"]
-    assert "MODULES" not in w._harness_env(tmp_path, [], _Cfg())
+    assert "MODULES_FILE" not in w._harness_env(tmp_path, [], _Cfg())
 
 
 def test_harness_env_carries_no_credential_into_module_downloads(monkeypatch, tmp_path):
@@ -338,6 +344,90 @@ def test_each_entry_gets_its_own_module_cache(monkeypatch, tmp_path):
     ]
     assert Path(mine["GOMODCACHE"]).is_dir()
     assert Path(mine["GOMODCACHE"]).is_relative_to(tmp_path / "modcache")
+
+
+def test_cache_entry_is_private_and_marked(monkeypatch, tmp_path):
+    """The entry and its org directory are 0700, and the marker names the go tier, so
+    the cache sweep removes the entry once no entry names it."""
+    from server.code.app.index import tier_caches
+
+    monkeypatch.setattr(w.settings, "code_scip_go_modcache", str(tmp_path / "modcache"))
+    (tmp_path / "modcache").mkdir()
+    (tmp_path / "modcache").chmod(0o755)
+    w._make_cache_dirs(_Cfg())
+    entry = tmp_path / "modcache" / "org" / "code-go"
+    assert stat.S_IMODE(os.stat(entry).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(entry.parent).st_mode) == 0o700
+    assert tier_caches.marker_tier(entry) == "go"
+    assert stat.S_IMODE(os.stat(tmp_path / "modcache").st_mode) == 0o755  # the root's own
+
+
+def test_unmarked_go_entry_adopted(monkeypatch, tmp_path):
+    """An entry a Go pass made before entries were marked holds mod/ and no marker: it
+    is marked and kept, its downloads with it."""
+    from server.code.app.index import tier_caches
+
+    monkeypatch.setattr(w.settings, "code_scip_go_modcache", str(tmp_path / "modcache"))
+    entry = tmp_path / "modcache" / "org" / "code-go"
+    (entry / "mod" / "cache").mkdir(parents=True)
+    (entry / "mod" / "cache" / "x.zip").write_text("zip")
+    w._make_cache_dirs(_Cfg())
+    assert tier_caches.marker_tier(entry) == "go"
+    assert (entry / "mod" / "cache" / "x.zip").read_text() == "zip"
+
+
+def test_jvm_marked_go_entry_refused(monkeypatch, tmp_path):
+    """An entry another tier marked is not the Go tier's: refused with kind permission,
+    and nothing is written into it."""
+    from server.code.app.index import tier_caches
+    from server.code.app.index.tier_health import ToolOutputError
+
+    monkeypatch.setattr(w.settings, "code_scip_go_modcache", str(tmp_path / "modcache"))
+    entry = tmp_path / "modcache" / "org" / "code-go"
+    entry.mkdir(parents=True)
+    tier_caches.write_marker(entry, tier_caches.MARKER, "jvm", "another tier's cache")
+    (entry / "m2").mkdir()
+    with pytest.raises(ToolOutputError) as refused:
+        w._make_cache_dirs(_Cfg())
+    assert refused.value.kind == "permission"
+    assert sorted(os.listdir(entry)) == [tier_caches.MARKER, "m2"]
+    assert tier_caches.marker_tier(entry) == "jvm"
+
+
+def test_planted_link_at_a_cache_dir_replaced(monkeypatch, tmp_path):
+    """A link left at mod/ (an earlier build without the sandbox could plant one) is
+    unlinked, never followed: GOMODCACHE is a real directory of the entry's own."""
+    monkeypatch.setattr(w.settings, "code_scip_go_modcache", str(tmp_path / "modcache"))
+    entry = tmp_path / "modcache" / "org" / "code-go"
+    entry.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep")
+    (entry / "mod").symlink_to(outside)
+    modcache, gopath = w._make_cache_dirs(_Cfg())
+    for d in (modcache, gopath):
+        assert stat.S_ISDIR(os.lstat(d).st_mode) and stat.S_IMODE(os.lstat(d).st_mode) == 0o700
+    assert os.listdir(modcache) == []
+    assert os.listdir(outside) == ["keep.txt"]
+
+
+@pytest.mark.asyncio
+async def test_unsafe_cache_root_skips(monkeypatch, tmp_path: Path):
+    """A module cache root tier_caches.unsafe_root refuses (here HOME) skips the entry
+    with the reason, and nothing is written under it."""
+    _host(monkeypatch, tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))  # Path.home() reads HOME
+    monkeypatch.setattr(w.settings, "code_scip_go_modcache", str(home))
+    p1, p2 = _patched(_repo("a" * 40, ""), [_Cfg()])
+    with p1, p2, patch.object(w, "_run_harness", new=AsyncMock()) as harness:
+        res = await w.run_pass()
+    [skip] = res.skipped
+    assert skip.startswith(f"code-go: code_scip_go_modcache {home}: ")
+    assert "HOME" in skip
+    harness.assert_not_awaited()
+    assert list(home.iterdir()) == []
 
 
 def test_registry_gives_the_go_worker_its_own_deadline(monkeypatch):
@@ -778,7 +868,7 @@ async def test_a_refused_retry_holds_its_own_run_not_the_window(
             )
         return Unmasked("".join(f"done {m}\n" for m in modules).encode())
 
-    async def fake_apply(repo, org, ns, delta):
+    async def fake_apply(repo, org, ns, delta, **_):
         from server.code.app.index.scip_delta import ScipApplyStats
 
         return ScipApplyStats(files=0)
@@ -834,7 +924,7 @@ async def test_two_refused_retries_are_both_held_and_the_window_runs(
             )
         return Unmasked("".join(f"done {m}\n" for m in modules).encode())
 
-    async def fake_apply(repo, org, ns, delta):
+    async def fake_apply(repo, org, ns, delta, **_):
         from server.code.app.index.scip_delta import ScipApplyStats
 
         return ScipApplyStats(files=0)
@@ -906,7 +996,7 @@ async def test_a_held_retry_keeps_the_tier_failing_whatever_its_window_does(
             log += _WINDOW_LOGS[window] if m == "lib" else "done svc\n"
         return Unmasked(log.encode())
 
-    async def fake_apply(repo, org, ns, delta):
+    async def fake_apply(repo, org, ns, delta, **_):
         from server.code.app.index.scip_delta import ScipApplyStats
 
         return ScipApplyStats(files=0)
@@ -1072,7 +1162,7 @@ async def test_a_pass_writes_the_record_its_own_modules_give_whatever_was_stored
             log += line
         return Unmasked(log.encode())
 
-    async def fake_apply(repo, org, ns, delta):
+    async def fake_apply(repo, org, ns, delta, **_):
         from server.code.app.index.scip_delta import ScipApplyStats
 
         return ScipApplyStats(files=0)
@@ -1188,7 +1278,7 @@ async def test_the_refusals_cap_line_survives_a_module_failing_then_building_bes
                 )
         return Unmasked((log[0] if "lib" in modules else "done svc\n").encode())
 
-    async def fake_apply(repo, org, ns, delta):
+    async def fake_apply(repo, org, ns, delta, **_):
         from server.code.app.index.scip_delta import ScipApplyStats
 
         return ScipApplyStats(files=0)
