@@ -33,7 +33,7 @@ import idna
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from server.auth import namespace_rows, pg_service_accounts, tenancy
+from server.auth import namespace_rows, pg_service_accounts, sign_in_client, tenancy
 from server.auth.attempts import Attempts, client_address
 from server.auth.claim_codes import hash_claim_code_off_loop
 from server.auth.directory import directory
@@ -57,6 +57,7 @@ from server.core import (
 from server.core.ch import get_client, sequential_reads, set_query_tag
 from server.core.datetimes import naive_utc_now_seconds
 from server.core.errors import GrantBusyError
+from server.core.principals import is_public
 from server.settings import settings
 
 router = APIRouter()
@@ -77,6 +78,7 @@ async def provision_account(
     tags: list[str] | None = None,
     ch: Any = None,
     index_role: str = "member",
+    owner_grant: bool = True,
 ) -> None:
     """Create a loom.namespaces row + the owner's admin self-grant.
 
@@ -88,7 +90,8 @@ async def provision_account(
     email-to-org index first (`identity_index.account_added`), as `index_role`: `owner`
     for an org's first owner, '' for a caller that posted it already. Under Postgres the
     registry write waits for its mirror row after the grant, or at the end of the caller's
-    `pg_registry.landing()`.
+    `pg_registry.landing()`. `owner_grant=False` writes the row alone: a namespace no
+    subject administers (the security canary's).
     """
     from server.auth import identity_index
 
@@ -118,7 +121,8 @@ async def provision_account(
             "updated_at": now,
         }
         await namespace_rows.write(org, [row], ch=ch)
-    await insert_owner_grant(org, namespace, subject, ch=ch)
+    if owner_grant:
+        await insert_owner_grant(org, namespace, subject, ch=ch)
 
 
 async def insert_owner_grant(org: str, namespace: str, subject: str, *, ch: Any = None) -> None:
@@ -317,6 +321,7 @@ async def _claim_checked(
         roles=["writer"],
         ttl_seconds=ttl_seconds,
         is_service_account=False,
+        sign_in_client=sign_in_client.DASHBOARD,
     )
     await provision_account(
         org=org,
@@ -400,8 +405,9 @@ def claimable_namespace(name: str) -> str:
     shared namespace shape — so it can never spell an email, a service-account
     `sa:` subject or a wildcard that grants under that subject would honour.
     `personal-*` is reserved for per-subject auto-provisioning and a collection name for
-    `collection.create`, as `namespace.register` refuses it. (SSO's `u-`
-    names need no check here: self-signup is closed whenever SSO is on.)"""
+    `collection.create`, as `namespace.register` refuses it, and `public` is a reserved
+    subject no token carries. (SSO's `u-` names need no check here: self-signup is closed
+    whenever SSO is on.)"""
     from server.auth.sharing import is_collection
     from server.core.naming import validate_namespace_name
 
@@ -425,6 +431,15 @@ def claimable_namespace(name: str) -> str:
             detail={
                 "code": "VALIDATION_FAILED",
                 "message": "'personal-' names are reserved for auto-provisioned namespaces",
+            },
+        )
+    if is_public(namespace):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "VALIDATION_FAILED",
+                "reason": "public_reserved",
+                "message": "'public' is a reserved name: pick a different one",
             },
         )
     return namespace

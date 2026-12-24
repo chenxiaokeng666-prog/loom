@@ -57,6 +57,7 @@ from server.core.principals import (
     USER,
     end_user_revocation_subject,
     has_aliases,
+    is_public,
     is_reserved_subject,
     principal_id,
 )
@@ -74,7 +75,12 @@ from server.identity.api.models_grants import (
     _InviteEntry,
 )
 from server.identity.app import mail
-from server.identity.app.grants import enforce_principal_target, store_grant
+from server.identity.app.grants import (
+    enforce_principal_target,
+    listed_subject,
+    public_reserved,
+    store_grant,
+)
 from server.identity.domain import invites as domain
 from server.identity.domain.grants import GrantState
 from server.identity.domain.join_policy import CODE_KIND, code_role_ceiling_violation, role_word
@@ -139,6 +145,8 @@ def _shown_name(subject: str) -> str:
 def _person(to: str) -> str:
     """`to` as a person's spelling, or a refusal that names the op for the others."""
     person = to.strip()
+    if is_public(person):
+        raise public_reserved()
     if not has_aliases(person.lower()) or is_reserved_subject(person):
         raise ValidationError(
             "invite a person by login handle or email; grants.create grants a service account "
@@ -159,8 +167,7 @@ async def _held(org: str, person: str) -> str | None:
 
     if "@" in person:
         return await verified_owner(org, person)
-    handle = await namespaces_repo.account_handle(org, person)
-    return handle or await grants_repo.granted_spelling(org, person)
+    return await listed_subject(org, person)
 
 
 async def handle_grants_invite(input: GrantsInviteInput) -> GrantsInviteOutput:
@@ -463,16 +470,16 @@ async def handle_grants_cancel_invite(input: GrantsCancelInviteInput) -> GrantsC
 
 
 def _accepter(org: str) -> str:
-    """The signed-in person accepting: a service account, a principal, a trusted caller
-    acting for someone or a token of another org is refused."""
-    from server.auth.context import current_auth
+    """The signed-in person accepting: a service account, a bot reading as a person, a
+    principal, a trusted caller acting for someone or a token of another org is refused."""
+    from server.auth.context import current_auth, process_caller
 
     auth = current_auth()
     if auth is None or not auth.subject:
         raise ValidationError("sign in to accept an invitation")
     subject = str(auth.subject)
     if (
-        auth.is_service_account
+        process_caller(auth)
         # An on-behalf request carries its bearer's flag, not the person's: refused either way.
         or auth.impersonated_by
         or not has_aliases(subject)

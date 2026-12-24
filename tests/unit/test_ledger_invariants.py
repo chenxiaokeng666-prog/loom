@@ -246,6 +246,29 @@ def test_error_row_names_its_exception_bounded(emitter: _Emitter) -> None:
     assert ev.success is False and ev.error_code == "INTERNAL_ERROR"
 
 
+def test_a_refusal_with_a_label_of_its_own_names_it(emitter: _Emitter) -> None:
+    """Fails when a grants-only bot's refused read leaves no trace of why on its row: the
+    row names the refusal's own bounded label beside its class."""
+    from server.auth.bot_flags import BotFlagRefusal
+
+    identity = {k: _ASK_ARGS[k] for k in ("org", "namespace", "agent", "user_id", "session_id")}
+    for error in (BotFlagRefusal("no", reason="grants_only_read"), PermissionError("no")):
+        ledger.emit_agent_event(
+            op_name="code.search",
+            identity=identity,
+            request_id="r3",
+            latency_ms=1,
+            success=False,
+            error_code="AUTH_INSUFFICIENT",
+            raw_args={},
+            error=error,
+        )
+    refused, plain = emitter.events
+    assert refused.args["error_class"] == "BotFlagRefusal"
+    assert refused.args["refusal"] == "grants_only_read"
+    assert "refusal" not in plain.args
+
+
 def test_error_message_is_first_line_redacted_and_bounded() -> None:
     from server.observability.event_args import bounded_error
 
@@ -401,3 +424,83 @@ def test_a_body_run_names_the_http_row_only_where_the_ops_input_declares_one(
         ("knowledge.get", "header-run"),
         ("memory.get", "body-run"),
     ]
+
+
+def _private_row(emitter: _Emitter, op_name: str, result: Any) -> dict[str, str]:
+    ledger.emit_agent_event(
+        op_name=op_name,
+        identity={"org": "o", "namespace": "n", "agent": "a", "user_id": "-", "session_id": "-"},
+        request_id=f"req-{len(emitter.events)}",
+        latency_ms=1,
+        success=True,
+        error_code="",
+        raw_args={"calls": [{"op": "n/tickets/open_by_owner", "params": {"owner": "ana"}}]},
+        result=result,
+    )
+    args = emitter.events[-1].args
+    # Nothing of the request reaches the row: neither its arguments nor their digest.
+    assert not {"calls", "_sha256"} & args.keys()
+    return {k: v for k, v in args.items() if k.startswith("out_")}
+
+
+def test_a_live_query_row_keeps_its_call_count_and_the_formats_served(emitter: _Emitter) -> None:
+    from server.live.api.models import LiveCallResult, LiveCallStats, LiveQueryOutput
+
+    table = LiveCallResult(
+        id="c0",
+        op="n/tickets/open_by_owner",
+        status="ok",
+        columns=[("title", "String")],
+        rows=[["Broken export"]],
+        row_count=1,
+        stats=LiveCallStats(elapsed_ms=12, upstream_calls=2),
+    )
+    args = _private_row(emitter, "live.query", LiveQueryOutput(request_id="r", calls=[table]))
+    assert args == {"out_calls": "1", "out_upstream_calls": "2", "out_format": "table"}
+
+    def call(rows: Any, row_count: int, status: str = "ok", sent: int = 1) -> dict[str, Any]:
+        return {
+            "status": status,
+            "columns": [["title", "String"]],
+            "rows": rows,
+            "row_count": row_count,
+            "stats": {"elapsed_ms": 3, "upstream_calls": sent},
+        }
+
+    refused = call(None, 0, status="refused")  # a refused call returned no rows
+    del refused["stats"]
+    mixed = {
+        "calls": [
+            call("title\nBroken export\n", 1),
+            call([{"title": "Broken export"}], 1, sent=0),  # a cached answer
+            refused,
+            call([], 0),
+        ]
+    }
+    assert _private_row(emitter, "live.query", mixed) == {
+        "out_calls": "4",
+        "out_upstream_calls": "2",
+        "out_format": "csv,objects",
+    }
+    assert _private_row(emitter, "live.query", {"calls": [call([], 0)]})["out_format"] == ""
+    # A flag is no count: neither a `true` row count nor a `true` upstream count counts.
+    flagged = {**call([["Broken export"]], 1), "row_count": True, "stats": {"upstream_calls": True}}
+    assert _private_row(emitter, "live.query", {"calls": [flagged]}) == {
+        "out_calls": "1",
+        "out_upstream_calls": "0",
+        "out_format": "",
+    }
+    # An answer without a list of calls measures nothing.
+    assert _private_row(emitter, "live.query", {"status": "ok"}) == {"out_status": "ok"}
+    assert _private_row(emitter, "live.query", {"calls": [call("a\n", 1)] * 257}) == {}
+
+
+def test_another_payload_free_row_keeps_only_its_status(emitter: _Emitter) -> None:
+    result = {"status": "ok", "calls": [{"rows": [["Broken export"]], "row_count": 1}]}
+    assert _private_row(emitter, "knowledge.source.live", result) == {"out_status": "ok"}
+
+
+def test_the_live_call_bound_is_the_live_query_inputs() -> None:
+    from server.live.api.models import CALLS_WIRE_MAX
+
+    assert ledger._LIVE_CALLS_MAX == CALLS_WIRE_MAX

@@ -20,9 +20,12 @@ import dataclasses
 import functools
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Final
+from types import MappingProxyType
+from typing import Any, Final, get_args
 
 from pydantic import BaseModel
+from pydantic import ValidationError as ModelError
+from pydantic_core.core_schema import ErrorType
 
 from server.auth import authz, machines
 from server.core import ch
@@ -32,17 +35,20 @@ from server.core.listed_names import quoted_name
 from server.core.naming import fits_namespace
 from server.identity.app.namespace_lifecycle import reach_of
 from server.knowledge.api.models_catalog import CardLintFinding, SourceCardSummary
+from server.knowledge.api.models_contract import TERMS_NOTE_MAX
 from server.knowledge.api.models_sources import (
     KnowledgeSourceUpdateInput,
     KnowledgeSourceUpdateOutput,
 )
-from server.knowledge.app import lifecycle
+from server.knowledge.app import contract_admin, contract_view, lifecycle, mode_advice
 from server.knowledge.domain import catalog_card as card
+from server.knowledge.domain import contract_choice
 from server.knowledge.domain import sources as domain
 from server.knowledge.domain.card_tag_state import OwnerState, source_state_key, tags_pending
 from server.knowledge.domain.catalog_card import CardFields, LintFinding
+from server.knowledge.domain.contract_choice import CardContract
 from server.knowledge.domain.source_links import KIND_HOSTS
-from server.knowledge.domain.sources import KnowledgeSource
+from server.knowledge.domain.sources import LINEAR_LIFECYCLE_MIGRATION, KnowledgeSource
 from server.knowledge.store import catalog as catalog_store
 from server.knowledge.store import sources as store
 from server.knowledge.store.catalog import CARD_DEFAULTS, CardRow
@@ -54,6 +60,9 @@ from server.settings import settings
 
 CATALOG_CARDS_MIGRATION: Final = 284  # the migration that creates the card table
 _IDENTITY = frozenset({"org", "namespace", "name"})
+# The pydantic rules whose message names the rule and its bounds, never the value; a
+# validator's own text (`value_error`, `assertion_error`, a custom type) may quote it.
+_RULE_ERRORS: Final = frozenset(get_args(ErrorType)) - {"value_error", "assertion_error"}
 _INSTRUCTS = "a card describes data and instructs no agent"
 # The tail of a refusal's message, by the rule of its first refusing finding.
 _WHY: Mapping[str, str] = {
@@ -75,6 +84,9 @@ class CardContext:
     # The names of the namespace's active sources, read under the lease when a sent field
     # needs them (`CardUpdate.needs_names`); empty otherwise.
     names: frozenset[str] = frozenset()
+    # The source's sync state, read under the lease when a sent field needs it
+    # (`CardUpdate.needs_detail`); empty otherwise.
+    detail: Mapping[str, Any] = dataclasses.field(default_factory=lambda: MappingProxyType({}))
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,10 +95,29 @@ class CardUpdate:
     # The column changes for the sent fields of this entry, from `ctx.stored`; raises the
     # entry's 422 refusals and writes nothing.
     changes: Callable[[CardContext, Mapping[str, Any]], Mapping[str, Any]]
+    # A check of the sent fields of this entry that reads, run before `changes` under the
+    # sources lease; raises the entry's 422 refusals.
+    check: Callable[[CardContext, Mapping[str, Any]], Awaitable[None]] | None = None
     # What runs once a write changed one of the entry's columns, after the sources lease.
     after: Callable[[KnowledgeSource], None] | None = None
+    # The card columns whose change runs `after`; empty for the columns its fields name.
+    after_on: tuple[str, ...] = ()
     # The fields whose changes read `ctx.names`, when sent.
     needs_names: tuple[str, ...] = ()
+    # Whether the entry's changes read `ctx.detail`.
+    needs_detail: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Cards:
+    """The cards `cards_of` read, by source name; both maps {} when they could not be
+    read."""
+
+    # Each card as an answer shows it.
+    summaries: dict[str, SourceCardSummary] = dataclasses.field(default_factory=dict)
+    # The contract columns each card's row holds, which the contract view reads; never
+    # served as they are.
+    contracts: dict[str, CardContract] = dataclasses.field(default_factory=dict)
 
 
 def _fields(row: Mapping[str, Any] | None) -> CardFields:
@@ -132,8 +163,50 @@ def _text_changes(ctx: CardContext, sent: Mapping[str, Any]) -> dict[str, Any]:
     return {name: columns[name] for name in sent}
 
 
-def _example_changes(_ctx: CardContext, sent: Mapping[str, Any]) -> dict[str, Any]:
-    """The sent examples, which replace the stored ones whole."""
+async def _call_problem(src: KnowledgeSource, example: card.CardExample) -> str | None:
+    """The first problem of the example's expected call as the probe sends it
+    (`catalog_probe.call_input`), as its handler checks it before any read
+    (`catalog_probe.check_before_read`) and as that handler refuses it once it reads, as
+    the probe's viewer, the card its address names (`catalog_probe.check_shown`); None
+    when it fits. An error of the card's read is not the call's: it raises."""
+    from server.knowledge.app import catalog_probe  # catalog_probe imports this module
+
+    try:
+        _op, payload = catalog_probe.call_input(src, example)
+        catalog_probe.check_before_read(payload)
+    except ValidationError as e:
+        return e.message
+    except ModelError as e:
+        first = e.errors(include_input=False)[0]
+        said = first["msg"] if first["type"] in _RULE_ERRORS else "holds a value the op refuses"
+        return f"{'.'.join(map(str, first['loc']))} {said}"
+    try:
+        await catalog_probe.check_shown(src, payload)
+    except ValidationError as e:
+        return e.message
+    return None
+
+
+async def _check_examples(ctx: CardContext, sent: Mapping[str, Any]) -> None:
+    """Each sent example's expected call checked (`_call_problem`): the first one refused
+    answers 422 `BAD_CONFIG` with reason `example_call_arguments` and the example's field,
+    naming the first problem and no value sent."""
+    src = ctx.src
+    assert src is not None  # a repository set writes through _place_card, which takes none
+    for i, example in enumerate(sent["examples"]):
+        if example.expected_call is None or (problem := await _call_problem(src, example)) is None:
+            continue
+        field = f"examples[{i}].expected_call.arguments"
+        raise BadConfigError(
+            f"{field} do not fit {example.expected_call.op}: {problem}",
+            reason="example_call_arguments",
+            field=field,
+        )
+
+
+def _example_changes(ctx: CardContext, sent: Mapping[str, Any]) -> dict[str, Any]:
+    """The sent examples, which replace the stored ones whole, once their check passed
+    (`_check_examples`)."""
     return {"examples": card.examples_json(sent["examples"])}
 
 
@@ -141,6 +214,14 @@ def _start_probe(src: KnowledgeSource) -> None:
     from server.knowledge.app import catalog_probe  # catalog_probe imports this module
 
     catalog_probe.start(src)
+
+
+def start_index(src: KnowledgeSource) -> None:
+    """The catalogue index of the source's namespace refreshed, beside the caller."""
+    # catalog_section reads the catalogue, which imports this module
+    from server.knowledge.app import catalog_section
+
+    catalog_section.start_refresh(src.org, src.namespace)
 
 
 def _preferred_entry(namespace: str, entry: str) -> str:
@@ -193,13 +274,27 @@ def _lifecycle_changes(ctx: CardContext, sent: Mapping[str, Any]) -> dict[str, A
 # Every card field of knowledge.source.update. A change that adds one appends its entry,
 # and `update_card` writes every sent card field of every entry in one row.
 CARD_UPDATES: tuple[CardUpdate, ...] = (
-    CardUpdate(_TEXT_FIELDS, _text_changes),
+    # The text a card's index line holds: its description's first sentence and its items'.
+    CardUpdate(
+        _TEXT_FIELDS,
+        _text_changes,
+        after=start_index,
+        after_on=("description", "item_descriptions"),
+    ),
     CardUpdate(
         ("archived_on", "preferred_sources"),
         _lifecycle_changes,
         needs_names=("preferred_sources",),
     ),
-    CardUpdate(("examples",), _example_changes, after=_start_probe),
+    CardUpdate(("examples",), _example_changes, check=_check_examples, after=_start_probe),
+    # A contract change moves the mode and tier the card's index line shows.
+    CardUpdate(
+        contract_admin.CONTRACT_FIELDS,
+        contract_admin.changes,
+        after=start_index,
+        after_on=contract_choice.CONTRACT_COLUMNS,
+        needs_detail=True,
+    ),
 )
 CARD_FIELDS = tuple(f for u in CARD_UPDATES for f in u.fields)
 REPO_CARD_FIELDS = ("description", "tags", "item_descriptions")  # a repository set takes no grade
@@ -238,10 +333,16 @@ def require_card_alone(input: KnowledgeSourceUpdateInput) -> None:
         )
 
 
-async def require_cards_fleet() -> None:
+async def require_cards_fleet(sent: Mapping[str, Any] | None = None) -> None:
     """A card write waits for every live replica to run the card table's migration, so
-    every build that erases a namespace deletes its cards."""
-    if not await machines.fleet_at(ch.get_client(), CATALOG_CARDS_MIGRATION):
+    every build that erases a namespace deletes its cards. One whose `sent` fields give a
+    tracker team's item tags waits for every replica to key a tracker copy by its team
+    (`LINEAR_LIFECYCLE_MIGRATION`): an older one would stamp the team's copies without
+    them under the card's digest, which a newer one then takes as applied."""
+    item_tags = (sent or {}).get("item_tags") or {}
+    teams = any(tags and key.startswith(card.TEAM_ITEM) for key, tags in item_tags.items())
+    at = LINEAR_LIFECYCLE_MIGRATION if teams else CATALOG_CARDS_MIGRATION
+    if not await machines.fleet_at(ch.get_client(), at):
         raise OverloadedError(
             machines.ROLLOUT_INCOMPLETE, retry_after_s=30, reason="rollout_incomplete"
         )
@@ -311,16 +412,22 @@ def _examples(fields: Mapping[str, Any]) -> list[card.CardExample]:
     return list(fields.get("examples") or ())
 
 
+def _example_texts(fields: Mapping[str, Any]) -> list[tuple[str, str, int]]:
+    """(field, text, bound) of each text the examples in `fields` show (`example_texts`)."""
+    examples = enumerate(_examples(fields))
+    return [t for i, e in examples for t in card.example_texts(e, f"examples[{i}]")]
+
+
 def linked_hosts(fields: Mapping[str, Any]) -> tuple[str, ...]:
-    """The hosts the texts and the examples' questions in `fields` link to."""
-    texts = [text for _, text, _ in _texts(fields)] + [e.query for e in _examples(fields)]
+    """The hosts the texts and the examples' texts in `fields` link to."""
+    texts = [text for _, text, _ in (*_texts(fields), *_example_texts(fields))]
     hosts = (h for text in texts for h in card.link_hosts(text))
     return tuple(dict.fromkeys(h for h in hosts if h))
 
 
 def _lint(fields: Mapping[str, Any], origins: Sequence[str] | None) -> list[LintFinding]:
     """The lint of the texts, tags and examples in `fields`; an empty text is not linted,
-    and an example's question takes the refusing rules alone."""
+    and an example's texts take the refusing rules alone."""
     names, said = registry_names(), phrases()
     found = card.check_tags(fields.get("tags") or (), field="tags")
     for key, tags in (fields.get("item_tags") or {}).items():
@@ -336,15 +443,16 @@ def _lint(fields: Mapping[str, Any], origins: Sequence[str] | None) -> list[Lint
         )
     for i, example in enumerate(_examples(fields)):
         found += card.check_example_tags(example.tags, field=f"examples[{i}].tags")
-        question = card.lint(
-            example.query,
-            field=f"examples[{i}].query",
-            max_chars=card.EXAMPLE_QUERY_MAX,
+    for field, text, most in _example_texts(fields):
+        findings = card.lint(
+            text,
+            field=field,
+            max_chars=most,
             origins=origins,
             registry_names=names,
             phrases=said,
         )
-        found += card.refusing(question)
+        found += card.refusing(findings)
     return found
 
 
@@ -394,6 +502,32 @@ def check_card(fields: Mapping[str, Any], *, origins: Sequence[str]) -> list[Lin
     return found
 
 
+def note_refusals(note: str) -> list[LintFinding]:
+    """The refusing findings on a source's terms note (`terms.note`): those of a card's
+    text, with no host a link may name, since the contract view that shows the note reads
+    no origin of its source. An empty note has none."""
+    if not note:
+        return []
+    found = card.lint(
+        note,
+        field="terms.note",
+        max_chars=TERMS_NOTE_MAX,
+        origins=(),
+        registry_names=registry_names(),
+        phrases=phrases(),
+    )
+    return card.refusing(found)
+
+
+def check_note(note: str) -> None:
+    """422 for a terms note a refusing finding holds (`note_refusals`), as for a card's
+    text, each finding counted."""
+    if refused := note_refusals(note):
+        for f in refused:
+            record_catalog_lint(f.rule, f.action)
+        raise _refusal(refused)
+
+
 def summary_for(
     fields: CardFields | None,
     *,
@@ -422,7 +556,8 @@ def summary_for(
         authority=shown.authority,
     )
     for i, example in enumerate(shown.examples):
-        found = caught_in(example.query, f"examples[{i}].query", card.EXAMPLE_QUERY_MAX)
+        parts = card.example_texts(example, f"examples[{i}]")
+        found = [f for field, text, most in parts for f in caught_in(text, field, most)]
         caught += found
         if not found:
             summary.examples.append(example)
@@ -440,9 +575,15 @@ def summary_for(
     return summary
 
 
+def shown_card(row: Mapping[str, Any] | None) -> SourceCardSummary:
+    """A stored card as every reader is shown it, its item texts included: what its
+    catalogue index lines say."""
+    return summary_for(_fields(row), admin=False, items=True, item_maps_for_all=True)
+
+
 def shown_examples(raw: str) -> list[card.CardExample]:
     """A card's stored examples (`raw`) as its answers show them (`summary_for`): each one
-    whose query no refusing finding holds now. The probe runs these, so each of its
+    whose texts no refusing finding holds now. The probe runs these, so each of its
     results indexes the list a reader sees."""
     stored = CardFields(examples=tuple(card.parse_examples(raw)))
     return summary_for(stored, admin=False).examples
@@ -455,16 +596,16 @@ async def cards_of(
     admin: Callable[[], Awaitable[bool]],
     items: bool = False,
     item_maps_for_all: bool = False,
-) -> dict[str, SourceCardSummary]:
+) -> Cards:
     """The cards of one namespace's sources by name, from one read per list of names a
-    parameter carries. `admin`, the caller's role check, runs first, so the item maps, a
-    card's largest columns, are read only where they are shown (`items`): to an admin, or
-    to every caller with `item_maps_for_all`, as the catalogue shows an item's text to
-    whoever sees the item. A list reads no map, and its `card_lint`, an admin's alone,
-    names the description's findings alone. A source with no card answers the blank card.
-    {} when the cards could not be read."""
+    parameter carries, with the contract columns of each. `admin`, the caller's role
+    check, runs first, so the item maps, a card's largest columns, are read only where
+    they are shown (`items`): to an admin, or to every caller with `item_maps_for_all`, as
+    the catalogue shows an item's text to whoever sees the item. A list reads no map, and
+    its `card_lint`, an admin's alone, names the description's findings alone. A source
+    with no card answers the blank card. No card when the cards could not be read."""
     if not srcs:
-        return {}
+        return Cards()
     shown = await admin()
     maps = catalog_store.ITEM_MAPS if items and (shown or item_maps_for_all) else ()
     try:
@@ -473,21 +614,22 @@ async def cards_of(
         )
     except Exception as e:  # noqa: BLE001 — the cards must not fail the sources' answer
         degradations.partial(op, "cards_unread", e)
-        return {}
+        return Cards()
     own = {s.name: rows.get((s.name, s.source_id)) for s in srcs}
     pending = await _tags_pending(srcs, own, op=op)
     reach = reach_of(srcs[0].org)
     archives = await lifecycle.card_lifecycles(srcs[0].namespace, list(own.values()), reach)
-    out: dict[str, SourceCardSummary] = {}
+    out = Cards()
     for (name, row), archive in zip(own.items(), archives, strict=True):
-        out[name] = summary_for(
+        out.summaries[name] = summary_for(
             _fields(row),
             admin=shown and row is not None,
             items=items,
             item_maps_for_all=item_maps_for_all,
         )
-        out[name].tags_pending = pending.get(name)
-        out[name].lifecycle = archive
+        out.summaries[name].tags_pending = pending.get(name)
+        out.summaries[name].lifecycle = archive
+        out.contracts[name] = contract_choice.card_contract(row)
     return out
 
 
@@ -574,17 +716,24 @@ async def write_changes(
     return await _write_card(src.org, src.namespace, src.name, src.source_id, stored, changes)
 
 
-def _changes(ctx: CardContext, sent: Mapping[str, Any]) -> dict[str, Any]:
-    """The column changes of every entry with a sent field; the first refusal wins."""
+async def _changes(ctx: CardContext, sent: Mapping[str, Any]) -> dict[str, Any]:
+    """The column changes of every entry with a sent field, each entry's check first; the
+    first refusal wins."""
     changes: dict[str, Any] = {}
     for u in CARD_UPDATES:
         if asked := {f: sent[f] for f in u.fields if f in sent}:
+            if u.check is not None:
+                await u.check(ctx, asked)
             changes |= u.changes(ctx, asked)
     return changes
 
 
 def _needs_names(sent: Mapping[str, Any]) -> bool:
     return any(f in sent for u in CARD_UPDATES for f in u.needs_names)
+
+
+def _needs_detail(sent: Mapping[str, Any]) -> bool:
+    return any(u.needs_detail and f in sent for u in CARD_UPDATES for f in u.fields)
 
 
 async def _source_names(org: str, namespace: str) -> frozenset[str]:
@@ -596,10 +745,14 @@ async def _context(
     src: KnowledgeSource, stored: CardRow | None, sent: Mapping[str, Any]
 ) -> CardContext:
     """The context of a write of `sent` to `src`'s card, under the namespace's sources
-    lease: the active source names read only when a sent field needs them."""
-    if not _needs_names(sent):
-        return CardContext(src, stored)
-    return CardContext(src, stored, await _source_names(src.org, src.namespace))
+    lease: the active source names and the sync state read only when a sent field needs
+    them."""
+    from server.knowledge.app.sources import sync_detail  # it imports this module
+
+    names = await _source_names(src.org, src.namespace) if _needs_names(sent) else frozenset()
+    if not _needs_detail(sent):
+        return CardContext(src, stored, names)
+    return CardContext(src, stored, names, await sync_detail(src))
 
 
 async def _stored_card(org: str, namespace: str, key: str, source_id: str) -> CardRow | None:
@@ -607,6 +760,11 @@ async def _stored_card(org: str, namespace: str, key: str, source_id: str) -> Ca
     card = (namespace, key, source_id)
     with sequential_reads():
         return (await catalog_store.read_cards(org, [card])).get(card)
+
+
+async def stored_card(src: KnowledgeSource) -> CardRow | None:
+    """The stored card of the source's id, the row its next write starts from."""
+    return await _stored_card(src.org, src.namespace, src.name, src.source_id)
 
 
 async def update_card(
@@ -619,8 +777,8 @@ async def update_card(
 
     require_card_alone(input)
     await _require_card_admin(input.org, input.namespace)
-    await require_cards_fleet()
     sent = card_fields_sent(input)
+    await require_cards_fleet(sent)
     advice = check_card(sent, origins=await origins_for(src, linked_hosts(sent)))
     async with sources_lease(input.org, input.namespace):
         with sequential_reads():
@@ -631,22 +789,41 @@ async def update_card(
                 code="SOURCE_NOT_FOUND",
             )
         stored = await _stored_card(live.org, live.namespace, live.name, live.source_id)
-        row = await write_changes(live, stored, _changes(await _context(live, stored, sent), sent))
+        ctx = await _context(live, stored, sent)
+        row = await write_changes(live, stored, await _changes(ctx, sent))
     if row is not None:
         _after(live, stored or CARD_DEFAULTS, row)
+    if modes := sent.get("modes"):
+        # The advice a mode change settles goes, whether or not the rung moved.
+        await mode_advice.clear(live, {n: c.rung() if c else None for n, c in modes.items()})
     shown = summary_for(_fields(row or stored), admin=True, items=True, advice=advice)
     shown.lifecycle = await lifecycle.card_lifecycle(
         live.namespace, row or stored, reach_of(live.org)
     )
     registration = await card_update_registration(live)
-    return KnowledgeSourceUpdateOutput(name=live.name, card=shown, **registration)
+    # The contract as it stands after the write, to a call that changed it.
+    contract = (
+        contract_view.view(
+            live, ctx.detail, contract_choice.card_contract(row or stored), admin=True
+        )
+        if any(f in sent for f in contract_admin.CONTRACT_FIELDS)
+        else None
+    )
+    return KnowledgeSourceUpdateOutput(
+        name=live.name, card=shown, contract=contract, **registration
+    )
 
 
 def _after(src: KnowledgeSource, before: Mapping[str, Any], row: Mapping[str, Any]) -> None:
-    """Each entry's `after` whose columns the write changed, once."""
-    for u in CARD_UPDATES:
-        if u.after is not None and any(before[f] != row[f] for f in u.fields):
-            u.after(src)
+    """Each `after` of an entry whose `after_on` columns the write changed, once, however
+    many such entries name it."""
+    hooks = [
+        u.after
+        for u in CARD_UPDATES
+        if u.after is not None and any(before[c] != row[c] for c in u.after_on or u.fields)
+    ]
+    for hook in dict.fromkeys(hooks):
+        hook(src)
 
 
 async def check_add_card(
@@ -659,7 +836,7 @@ async def check_add_card(
     names = await _source_names(org, namespace) if _needs_names(sent) else frozenset()
     archive = lifecycle_columns(namespace, name, sent, names)
     if not dry_run:
-        await require_cards_fleet()
+        await require_cards_fleet(sent)
     fields = card.merge_card(CardFields(), **{f: sent[f] for f in _TEXT_FIELDS if f in sent})
     summary = summary_for(fields, admin=True, items=True, advice=advice)
     summary.lifecycle = await lifecycle.card_lifecycle(namespace, archive, reach_of(org))
@@ -669,7 +846,7 @@ async def check_add_card(
 async def add_card_changes(src: KnowledgeSource, sent: Mapping[str, Any]) -> dict[str, Any]:
     """An add's card columns, checked again under the add's sources lease before it writes
     anything, so a refusal leaves no row."""
-    return _changes(await _context(src, None, sent), sent)
+    return await _changes(await _context(src, None, sent), sent)
 
 
 async def insert_add_card(src: KnowledgeSource, changes: Mapping[str, Any]) -> None:
@@ -749,6 +926,6 @@ async def blank_card(src: KnowledgeSource) -> None:
     """A removed source's card written back blank for its id, every registered column at
     its default: removing a source removes its admin data. The caller holds the sources
     lease."""
-    stored = await _stored_card(src.org, src.namespace, src.name, src.source_id)
+    stored = await stored_card(src)
     if stored is not None:
         await write_changes(src, stored, catalog_store.blank_changes())

@@ -324,15 +324,20 @@ def test_chunk_date_sql_switch() -> None:
     digest and coalesces it first; `parent` is the event anchor only."""
     from server.memory.app.retrieval.chunks import _chunk_date_sql
 
-    sel, join = _chunk_date_sql("session")
+    params: dict[str, Any] = {}
+    sel, join = _chunk_date_sql(_q(), params, "session")
     assert "ss.session_date" in sel and "loom.session_summaries" in join
     assert "pd.pd_memory_key = c.parent_memory_key" in join
-    sel_p, join_p = _chunk_date_sql("parent")
+    # The digest's table carries no label column: its namespace is the bound `ns`.
+    assert "{ns:String}" in join
+    params_p: dict[str, Any] = {}
+    sel_p, join_p = _chunk_date_sql(_q(), params_p, "parent")
     assert "ss.session_date" not in sel_p and "session_summaries" not in join_p
     assert "pd.temporal_anchor" in sel_p
-    # The clauses bind only parameters every chunk query already carries.
-    for clause in (join, join_p):
-        assert "{org:String}" in clause and "{ns:String}" in clause
+    # The parents' dates are read under the search's label condition, bound in `params`.
+    for clause, bound in ((join, params), (join_p, params_p)):
+        assert "{org:String}" in clause and "(namespace = {ls_t0:String})" in clause
+        assert bound == {"ls_t0": _q().namespace}
 
 
 @pytest.mark.asyncio
@@ -480,8 +485,26 @@ async def test_vector_search_trace_exposes_entity_boost_and_rank_score() -> None
 
 
 @pytest.mark.asyncio
-async def test_include_top_n_unmatched_fetches_recency_pool() -> None:
-    """include_top_n_unmatched adds a bounded fallback pool after primary miss."""
+@pytest.mark.parametrize(
+    ("asked", "order"),
+    [
+        (
+            {"search_mode": "rrf"},
+            "ORDER BY reinforcement_count DESC, confidence DESC, freshness DESC",
+        ),
+        ({"search_mode": "semantic"}, "ORDER BY confidence DESC, freshness DESC"),
+        (
+            {"search_mode": "rrf", "personalization": "none"},
+            "ORDER BY confidence DESC, freshness DESC",
+        ),
+    ],
+    ids=["by_use", "semantic_takes_no_priors", "personalization_none_takes_no_priors"],
+)
+async def test_include_top_n_unmatched_fetches_recency_pool(
+    asked: dict[str, str], order: str
+) -> None:
+    """include_top_n_unmatched adds a bounded fallback pool after primary miss, sorted by
+    use first unless the query ranks on relevance alone."""
     ch = StubCH()
     ch.query_all_returns.extend(
         [
@@ -504,14 +527,14 @@ async def test_include_top_n_unmatched_fetches_recency_pool() -> None:
     )
 
     out = await vector_search(
-        _q(query_text="", include_top_n_unmatched=1, search_mode="semantic"),
+        _q(query_text="", include_top_n_unmatched=1, **asked),
         ch=ch,
     )
 
     assert [h.memory_key for h in out] == ["older_but_useful"]
     assert out[0].score_components["unmatched_confidence"] > 0
     unmatched_sql, unmatched_params = ch.query_all_calls[-1]
-    assert "ORDER BY reinforcement_count DESC, confidence DESC, freshness DESC" in unmatched_sql
+    assert order in unmatched_sql
     assert unmatched_params["unmatched_limit"] == 1
 
 
@@ -1122,7 +1145,11 @@ async def test_in_a_large_namespace_bm25_hybrid_asks_its_neighbour_test_of_the_n
         "OR hasAnyTokens(e.content_excerpt_lemma, {query_lemma_tokens:Array(String)}) "
         "OR value_distance < 0.6)"
     )
-    assert tail.startswith("vector_search_index_fetch_multiplier = ")
+    assert tail.startswith(
+        "merge_tree_min_rows_for_concurrent_read = "
+        f"{settings.vector_scan_concurrent_read_min_rows}, "
+        "vector_search_index_fetch_multiplier = "
+    )
     assert in_where.count("{q:Array(Float32)}") == 1
 
     # past it: the statement is that one with the distance test replaced by a set, the
@@ -1136,7 +1163,7 @@ async def test_in_a_large_namespace_bm25_hybrid_asks_its_neighbour_test_of_the_n
         "e.memory_key AS memory_key, "
         "cosineDistance(e.embedding, query_vector) AS value_distance "
         "FROM loom.memory_embeddings AS e FINAL "
-        "PREWHERE e.org = {org:String} AND e.namespace = {ns:String} AND e.scope = {scope:String} "
+        "PREWHERE e.org = {org:String} AND e.namespace IN {lk_n:Array(String)} AND e.scope = {scope:String} "
         f"WHERE {scope} "
         "ORDER BY value_distance ASC LIMIT {internal_limit:UInt32} ) "
         "WHERE value_distance < 0.6)"
@@ -1180,7 +1207,11 @@ async def test_in_a_large_namespace_bm25_hybrid_asks_its_neighbour_test_of_the_n
     monkeypatch.setattr(settings, "vector_search_quantized_codes", False)
     exact = await statement(11)
     assert exact.split(cut)[0] == in_where.split(cut)[0]
-    assert exact.split(cut)[1].startswith("query_plan_direct_read_from_text_index = 0")
+    assert exact.split(cut)[1].startswith(
+        "merge_tree_min_rows_for_concurrent_read = "
+        f"{settings.vector_scan_concurrent_read_min_rows}, "
+        "query_plan_direct_read_from_text_index = 0"
+    )
 
 
 @pytest.mark.asyncio

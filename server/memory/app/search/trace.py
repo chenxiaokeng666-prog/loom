@@ -6,7 +6,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 from typing import Any
 
-from server.core import pg, tenant_slots
+from server.core import pg, request_work, tenant_slots
 from server.core.ch import get_client, sequential_reads
 from server.core.errors import (
     PastTimeUnsupportedError,
@@ -104,6 +104,8 @@ async def handle_memory_search_trace(input: MemorySearchTraceInput) -> Any:
     fresh = await _served(input, hits)
     # The check memory.search makes, so a trace serves no withheld definition either.
     served = await without_withheld_definitions(input.org, input.namespace, fresh)
+    for h in served:
+        request_work.note_served(str(getattr(h, "namespace", "") or input.namespace))
     results: list[_SearchTraceHit] = []
     for i, h in enumerate(served, start=1):
         results.append(
@@ -161,14 +163,14 @@ async def reader_actors(org: str, me: str) -> list[str]:
     if not me:
         return []
     from server.auth.aliases import subject_aliases
-    from server.auth.context import current_auth
+    from server.auth.context import current_auth, process_caller
     from server.memory.domain.trust import actor_for
 
     auth = current_auth()
     subject = str(getattr(auth, "subject", "") or "") if auth is not None else ""
     if not subject:
         return [me]
-    sa = bool(auth.is_service_account) if auth is not None else False
+    sa = process_caller(auth) if auth is not None else False
     spellings = await subject_aliases(org, subject)
     return list(dict.fromkeys([me, *(actor_for(s, is_service_account=sa) for s in spellings)]))
 
@@ -221,6 +223,9 @@ async def handle_memory_search_trace_log(input: SearchTraceLogInput) -> SearchTr
     if named(input.run_id):
         where.append("run_id = {rid:String}")
         params["rid"] = input.run_id
+    # `ts` counts whole seconds, and searches often share one, as the legs of one call do.
+    # Rows of one second are ordered by every column served, so a `cut.next` that replays
+    # the call serves them in the order the first page did.
     rows = await get_client().query_all(
         f"""
         SELECT ts, agent, query, returned_keys, returned_scores, top_k,
@@ -228,7 +233,9 @@ async def handle_memory_search_trace_log(input: SearchTraceLogInput) -> SearchTr
                latency_ms, run_id, operation
         FROM loom.search_trace_log
         WHERE {" AND ".join(where)}
-        ORDER BY ts DESC
+        ORDER BY ts DESC, agent, query, returned_keys, returned_scores, top_k,
+                 result_count, abstain, retrieval_risk, embedding_model,
+                 latency_ms, run_id, operation
         LIMIT {{lim:UInt32}}
         """,
         params=params,

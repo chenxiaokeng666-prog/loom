@@ -354,7 +354,11 @@ in any case and the rest starts with what the pattern holds before `{id}` and en
 what it holds after. The link's fragment is dropped, and so is its query when the
 pattern has no `?`. When `{id}` follows the host directly, the id is the link's path and
 query. `source_worker/tests/fixtures/link_pattern_cases.json` holds the cases every copy
-of these rules is held to.
+of these rules is held to, the worker's and the server's. The harness checks a declared
+pattern on the spec's recorded fixtures, and the server resolves a link through it only
+once that check passed under the assigned digest
+([the link pattern](source-contract.md#the-link-pattern)). A reader profile declares one
+in the same key.
 
 ## Dates and authors
 
@@ -963,7 +967,9 @@ harness reads every `{name, arguments, result}` file of an epoch and answers a c
 its tool name and canonical arguments; `tools.json` and `expected.json` are not
 exchanges. An HTTP reader's fixtures hold one `{"request": {"method", "path", "query",
 "body"}, "response": {"status", "headers", "body"}}` file an exchange instead, answered
-by method, path, sorted query and body.
+by method, path, sorted query and body. The recorder fetches one document an epoch: a
+manifest that sets `watermark` also needs a fetch of every document of `e0` and of each
+change in `e1`, which that cursor step's sync turns read.
 `loom-source-sync qualify --fixtures-digest <dir>` prints the digest the block pins.
 
 `source_worker/tests/test_mapping_proof.py` replays two recordings through `Replay`,

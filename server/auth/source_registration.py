@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pydantic import TypeAdapter, ValidationError
 
 from server.auth import aliases, authz, org_host, revocation, scim, tenancy
+from server.auth.bot_flags import NO_FLAGS
 from server.auth.context import current_auth
 from server.auth.jwt import (
     AuthInfo,
@@ -17,6 +18,7 @@ from server.auth.jwt import (
     SigningAuthority,
     _check_not_revoked,
     _check_org_scim,
+    _check_revoked_in_org,
 )
 from server.auth.reader_identity import resolve_reader
 from server.core import cell, grant_cache
@@ -29,7 +31,15 @@ from server.settings import settings
 PURPOSE = "knowledge_crawl.approval"
 _now = time.time
 _CLAIMS = TypeAdapter(AuthorizationClaims)
-_CLAIM_FIELDS = frozenset(field.name for field in dataclasses.fields(AuthorizationClaims))
+# The claims a sealed approval holds: every claim but a bot's flags and `ceiling_bound`
+# (a strict bot's call for a person), which no flagged caller seals (`capture`). The frame
+# is the one a build without flags seals and reads, so either build loads the other's
+# approvals.
+_CLAIM_FIELDS = frozenset(
+    field.name
+    for field in dataclasses.fields(AuthorizationClaims)
+    if field.name not in ("bot_flags", "ceiling_bound")
+)
 _SIGNING_FIELDS = frozenset(field.name for field in dataclasses.fields(SigningAuthority))
 
 
@@ -89,9 +99,13 @@ async def current_permit(scope: Scope, *, fresh: bool = True) -> AdminPermit:
 
 
 async def capture(auth: AuthInfo, scope: Scope) -> tuple[str, str]:
-    """Seal the current caller's exact authorization for this one source generation."""
+    """Seal the current caller's exact authorization for this one source generation. A
+    bot with flags, or a ceiling-bound call, seals none: the frame cannot hold them, and
+    an approval without them would serve the bot wider."""
     scope.check()
     if not isinstance(auth, AuthInfo) or current_auth() is not auth:
+        raise Refused()
+    if auth.bot_flags != NO_FLAGS or auth.ceiling_bound:
         raise Refused()
     if auth.signing_authority is None or not auth.signing_authority.current():
         raise Refused()
@@ -103,7 +117,7 @@ async def capture(auth: AuthInfo, scope: Scope) -> tuple[str, str]:
         "format": 1,
         "scope": dataclasses.asdict(scope),
         "registrant": registrant,
-        "claims": dataclasses.asdict(auth),
+        "claims": {k: v for k, v in dataclasses.asdict(auth).items() if k in _CLAIM_FIELDS},
     }
     encoded = seal(PURPOSE, json.dumps(frame, sort_keys=True, separators=(",", ":")))
     approval = load(encoded, scope, registrant=registrant)
@@ -183,6 +197,7 @@ class Approval:
         }
         _check_not_revoked(decoded)
         _check_org_scim(decoded, claims.org)
+        _check_revoked_in_org(decoded, claims.org)
         # The worker checks current storage, not only the request verifier's bounded snapshot.
         ids = [v for v in (claims.token_id, claims.session_id, *claims.parents) if v]
         oldest = (
@@ -202,8 +217,11 @@ class Approval:
             subjects += [(revocation.org_admin_key(claims.org, s), iat) for s, iat in own]
         if claims.impersonated_by:
             subjects.append((claims.impersonated_by, claims.issued_at))
-        # The org's own SCIM revocation of a subject counts as its own row, as at verify.
-        cutoffs = await revocation.cutoffs([*ids, *(s for s, _ in subjects)], org=claims.org)
+        # A subject's revocation in the org and the org's own SCIM revocation of it count as
+        # its own row, as at verify.
+        cutoffs = await revocation.cutoffs(
+            [*ids, *(s for s, _ in subjects)], org=revocation.token_scope(claims.org)
+        )
         if any(key in cutoffs for key in ids) or any(
             subject in cutoffs and (issued is None or revocation.kills(cutoffs[subject], issued))
             for subject, issued in subjects
@@ -248,7 +266,8 @@ class Approval:
             raise Refused()
         if await scim.any_deactivated(list(identity.emails), org=scope.org):
             raise Refused()
-        # Same metadata and role law as a real request, with fresh target grants and lineage.
+        # Same metadata and role law as a real request, with fresh target grants and lineage:
+        # the registrant's own, never the audience of the request that reads the source.
         if fresh:
             spellings = await aliases.verified_spellings(scope.org, claims.subject)
             grant_cache.invalidate(scope.org, [*spellings, claims.creator, *claims.parent_subjects])
@@ -256,4 +275,4 @@ class Approval:
             grant_cache.invalidate(scope.org, kind=grant_cache.COLLECTIONS)
         with own_write_reads():
             await authz.check_acted_for(claims, scope.org)
-            await authz._check_authorized_claims(claims, Role.ADMIN, scope.org, scope.namespace)
+            await authz._check_caller(claims, Role.ADMIN, scope.org, scope.namespace)

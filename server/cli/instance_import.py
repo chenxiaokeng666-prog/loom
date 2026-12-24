@@ -63,6 +63,7 @@ from server.cli.instance_plan import (
     takes_approval,
 )
 from server.core import governance_journal, pg, pg_grants, pg_namespace_types, pg_registry
+from server.core.ascii_case import ascii_lower
 from server.core.ch_stream import stream_rows
 from server.core.datetimes import (
     as_aware_utc,
@@ -77,7 +78,6 @@ from server.core.principals import USER
 from server.core.retention_stamps import FOREVER_DAYS
 from server.core.shielded import in_thread
 from server.identity.domain.instance_map import MapFile
-from server.memory.domain.fact_scope import ascii_lower
 from server.memory.domain.grounding import CITED
 from server.memory.domain.memory_types import is_namespace_definition
 from server.memory.domain.provenance import cli_actor
@@ -197,8 +197,8 @@ async def load_target(
         named[g["org"]].add(str(g["subject"]))
     # Who signs no one in on the target, as its sign-in reads it (`revocations`): a subject
     # revoked outright, in any case, and an address SCIM deactivated or whose account is
-    # revoked, in every org or by the org's own SCIM token. A map names none of them, as it
-    # names no deleted account.
+    # revoked, in every org, in the org alone or by the org's own SCIM token. A map names
+    # none of them, as it names no deleted account.
     asked = {(org, n.lower()) for org, ns in named.items() for n in ns} | landed
     barred = {(str(r["org"]), str(r["subject"])) for r in await revocations(ch, asked)}
     out: dict[str, TargetOrg] = {}
@@ -314,8 +314,8 @@ async def _name_problems(
 ) -> None:
     """`check`'s created names the target holds no row of: one in use there, as the apply
     tests it (`directory().in_use`), or an account handle that holds access there or that
-    the target revoked outright, in every org or by the target org's own SCIM token, is a
-    problem with another name proposed (`legacy_name`)."""
+    the target revoked outright, in every org, in the target org alone or by its own SCIM
+    token, is a problem with another name proposed (`legacy_name`)."""
     from fastapi import HTTPException
 
     from server.auth.directory import directory
@@ -334,7 +334,7 @@ async def _name_problems(
     live = {d for d in fresh if d.account and not revoked_subject(revoked, d.source_org, d.source)}
     asked = {(d.target_org, d.target.lower()) for d in live}
     gone = {str(r["subject"]) for r in await revoked_among(ch, sorted({n for _, n in asked}))}
-    gone_in_org = await org_revoked(asked)
+    gone_in_org = await org_revoked(ch, asked)
     for d in fresh:
         if await directory().in_use(d.target_org, d.target, ch=ch):
             why = (
@@ -347,8 +347,8 @@ async def _name_problems(
             why = "is revoked on the target, in every org: no token for it would sign in"
         elif d in live and (d.target_org, d.target.lower()) in gone_in_org:
             why = (
-                "is revoked in the target org by its own SCIM token: no token for it would "
-                "sign in there"
+                "is revoked in the target org, by an operator or its own SCIM token: no "
+                "token for it would sign in there"
             )
         else:
             try:
@@ -1054,6 +1054,7 @@ async def _grants(run: _Run) -> None:
     its row, so one made after the read does not: where it blanked the granter, this
     run's row, which names the import as granter, replaces it."""
     from server.auth.aliases import canonical_subject, spellings, verified_spellings
+    from server.core.principals import is_public
     from server.operations.base import grant_rank
 
     held = await _held_grants(run)
@@ -1090,6 +1091,11 @@ async def _grants(run: _Run) -> None:
                 {k for n in (stored, *every) for k in gate_keys(n)},
             )
         stored, admits, reaches = spelled[(d.target_org, subject)]
+        if is_public(stored):
+            # The reserved subject: a source grant to it, or to an email the target ties
+            # to an account whose login handle is `public`, from before it was reserved.
+            run.count(d, "grants_public_reserved")
+            continue
         if any(have.get((d.target_org, d.target, n)) == "" for n in reaches):
             run.count(d, "grants_revoked_on_target")
             continue
@@ -1377,11 +1383,12 @@ async def _batched(
 async def _write_memories(run: _Run, d: NsDecision, kept: list[Any]) -> None:
     from server.memory.app import snapshot_rows as snap
     from server.memory.app.entity_resolution import resolve_entities_for_write
-    from server.memory.domain import review_policy
+    from server.memory.domain import protection, review_policy
 
-    # The rows were served in the instance they came from: the target's review rule,
-    # which the command's own writes would meet as no person's, does not judge them.
-    with _for(d), review_policy.restoring():
+    # The rows were served in the instance they came from: the target's review rule and
+    # memory protection, which the command's own writes would meet as no person's, do not
+    # judge them.
+    with _for(d), review_policy.restoring(), protection.exempt("restore"):
         if d.action == "merge":
             await _merge_memories(run, d, kept)
             return
@@ -1706,20 +1713,24 @@ async def _write_refusals(run: _Run, rows: list[dict[str, Any]]) -> None:
 
 
 async def _documents(run: _Run) -> None:
-    """Each document through `knowledge.upsert`, with its original and the passages the
-    original hid (none in a bundle of a build before them): chunked and embedded by the
+    """Each document through `knowledge.upsert`, with its original, the passages the
+    original hid and who wrote it and how its writer knew it (`author_kind`,
+    `evidence_class`; none in a bundle of a build before them): chunked and embedded by the
     target's embedder, each hidden passage apart and left out of agent reads. A
     source_uri the target namespace serves or has served is left as it is, whether an
     earlier run wrote it or the target's owners did, before the run or during it: each
     is read just before its write. A document a required regression suite of the target
-    holds is left out and counted `documents_checks_required`, and the import goes on.
-    Each is screened under the policy of the target's source its tag names
-    (`screening.owner_policy`), which masks where it would refuse."""
+    holds is left out and counted `documents_checks_required`, and the import goes on. A
+    live source's schema card is left out and counted `documents_of_live_sources`: the
+    bundle carries no live source, and only the target's own cards writer writes at a
+    card's address. Each is screened under the policy of the target's source its tag
+    names (`screening.owner_policy`), which masks where it would refuse."""
     from server.core.errors import ChecksRequiredError
     from server.core.pg_lease import PublicationPending
     from server.knowledge.api.models_knowledge import KnowledgeUpsertInput
     from server.knowledge.app.writes import handle_knowledge_upsert
     from server.knowledge.domain import hidden_text
+    from server.live.domain.cards import CARD_ROOT as LIVE_CARD_ROOT
 
     written: dict[tuple[str, str], set[str]] = {}
     async for doc in run.bundle.arecords("documents"):
@@ -1727,6 +1738,9 @@ async def _documents(run: _Run) -> None:
         if d is None:
             continue
         t, uri = (d.target_org, d.target), str(doc["source_uri"])
+        if uri.startswith(LIVE_CARD_ROOT):
+            run.count(d, "documents_of_live_sources")
+            continue
         # Two source namespaces may merge into one: the first copy of an address stays.
         if uri in written.setdefault(t, set()) or await _held_uri(run.ch, *t, uri):
             run.count(d, "documents_present")
@@ -1751,6 +1765,7 @@ async def _documents(run: _Run) -> None:
             agent="" if doc.get("agent") in (None, "-") else doc["agent"],
             session_id="" if doc.get("session_id") in (None, "-") else doc["session_id"],
             source_class="imported",
+            evidence_class=doc.get("evidence_class") or "",
         )
         hidden = hidden_text.stored(
             doc["content"], doc.get("hidden_json") or "", doc.get("hidden_checked") or 0
@@ -1765,6 +1780,9 @@ async def _documents(run: _Run) -> None:
                     # The target's source of the same name screens it; text another
                     # instance stored is masked where a policy refuses, never left out.
                     rewrite=True,
+                    # Its writer's kind on the source instance, '' from a build before it:
+                    # the importer did not write the text.
+                    author_kind=doc.get("author_kind") or "",
                 )
         except ChecksRequiredError:
             # Held by a required regression suite of the target until it has passing

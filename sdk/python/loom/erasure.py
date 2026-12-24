@@ -27,11 +27,7 @@ if TYPE_CHECKING:
 
 _IDENTIFIER_KEYS = ("emails", "slack_user_ids", "speaker_names")
 CHAT_KIND = "slack"  # a matched id of this kind is a chat member id the erasure keys
-_NO_IDENTIFIER = (
-    "this preview names the person by upstream ids alone: an erasure needs an email, a "
-    "Slack member id or a name, and the change-history rows and mirror copies the preview "
-    "lists are for review only"
-)
+_NO_IDENTIFIER = "this preview names the person by no identifier an erasure takes"
 
 
 def _added(values: Sequence[str], more: Sequence[str]) -> list[str]:
@@ -52,6 +48,7 @@ def speaker_request_from_preview(
     retitle_later: bool = True,
     reference: str = "",
     report_id: str = "",
+    leave_mirrors: Collection[str] = (),
 ) -> dict[str, Any]:
     """The erasure.request body (without `org`) that erases what a speaker preview
     answered. `preview` is {"request": <the speaker_preview body>, "answer": <its answer>},
@@ -64,11 +61,14 @@ def speaker_request_from_preview(
     whose selected names are not all its matched names ([] leaves it out), so the body
     never grows with the person's documents. Each chat member id the preview matched
     joins `slack_user_ids`, as it keyed every block the request names; an id the preview
-    left out is matched in no block. The other matched ids, the change-history rows and
-    the mirror lines are answered for review and enter no request. `report_id` names the removal
+    left out is matched in no block. Each other matched id (a code-host login, or a
+    code-host, tracker or wiki user id) joins `upstream_ids` as `<kind>:<id>`: the erasure
+    strips the change-history rows a login wrote, erases the items a user id keys, and
+    keeps both out of later syncs. Each mirror line is included (`mirrors`), its copies
+    erased too, unless `leave_mirrors` names its code. `report_id` names the removal
     request the erasure answers: the erasure takes it and resolves it when it finishes.
-    ValueError, before anything is sent, for a token that names no title of the preview, and
-    for a preview by upstream ids alone, which names no identifier an erasure takes."""
+    ValueError, before anything is sent, for a token that names no title of the preview or
+    a code that names no mirror line of it, and for a preview that names no identifier."""
     request = preview.get("request") or {}
     answer = preview.get("answer") or {}
     given = request.get("identifiers") or {}
@@ -77,6 +77,8 @@ def speaker_request_from_preview(
     selection: dict[str, dict[str, list[str]]] = {}
     titles: dict[str, dict[str, str]] = {}
     listed: set[str] = set()
+    upstream: list[str] = []
+    mirrors: dict[str, str] = {}
     for block in answer.get("namespaces") or []:
         ns = str(block["namespace"])
         namespaces.append(ns)
@@ -84,8 +86,13 @@ def speaker_request_from_preview(
             identifiers["slack_user_ids"] = _added(
                 identifiers["slack_user_ids"], list(r.get("member_ids") or [])
             )
-        chat = [m["id"] for m in block.get("matched_ids") or [] if m.get("kind") == CHAT_KIND]
+        matched = block.get("matched_ids") or []
+        chat = [m["id"] for m in matched if m.get("kind") == CHAT_KIND]
         identifiers["slack_user_ids"] = _added(identifiers["slack_user_ids"], chat)
+        other = [f"{m['kind']}:{m['id']}" for m in matched if m.get("kind") != CHAT_KIND]
+        upstream = _added(upstream, other)
+        for line in block.get("mirrors") or []:
+            mirrors[str(line["code"])] = "leave" if line["code"] in leave_mirrors else "include"
         for d in block.get("documents") or []:
             names = list(d.get("selected_names") or [])
             if set(names) != set(d.get("matched_names") or []):
@@ -99,6 +106,11 @@ def speaker_request_from_preview(
     for token in keep_titles:
         if token not in listed:
             raise ValueError(f"keep_titles names no title of this preview: {token}")
+    for code in leave_mirrors:
+        if code not in mirrors:
+            raise ValueError(f"leave_mirrors names no mirror line of this preview: {code}")
+    if upstream:
+        identifiers["upstream_ids"] = upstream
     if not any(identifiers.values()):
         raise ValueError(_NO_IDENTIFIER)
     scope = {
@@ -107,6 +119,7 @@ def speaker_request_from_preview(
         "identifiers": identifiers,
         "selection": selection,
         "titles": titles,
+        **({"mirrors": dict(sorted(mirrors.items()))} if mirrors else {}),
         "include_naming_decisions": include_naming_decisions,
         "retitle_later": retitle_later,
     }
@@ -162,11 +175,14 @@ class ErasureClient:
         retitle_later: bool = True,
         reference: str = "",
         report_id: str = "",
+        leave_mirrors: Collection[str] = (),
     ) -> dict[str, Any]:
         """Erase the words a speaker preview answered: posts
         `speaker_request_from_preview(...)`. The answer is `in_progress`; follow it with
         `status`. PRECONDITION_FAILED `preview_stale` when the person's words in a
-        selected document changed since the preview: preview again."""
+        selected document changed since the preview: preview again. OVERLOADED
+        `rollout_incomplete` until every server runs a version that erases a person the
+        way this one does: try again in a minute."""
         body = speaker_request_from_preview(
             preview,
             requester=requester,
@@ -175,6 +191,7 @@ class ErasureClient:
             retitle_later=retitle_later,
             reference=reference,
             report_id=report_id,
+            leave_mirrors=leave_mirrors,
         )
         return await self._agent.transport.post(
             "/v1/erasure.request", {"org": self._agent.org, **body}
@@ -282,11 +299,13 @@ class ErasureClient:
         change-history rows by their login (`code_rows`), the mirrors of per-item sources,
         what could not be checked, names they may appear under, titles naming them,
         documents on legal hold, the decisions that quote or name them, and the forms a
-        text may name them by (`search_forms`). `upstream_ids` are KIND:ID accounts
-        (github:octo). `left_out_slack_user_ids` are member ids the preview found from an
-        email that are not this person's: no block matches by them, and the request
-        `speaker_request_from_preview` builds leaves them out. `["*"]` searches every
-        namespace with meetings, chats or their change history (org admin); past the
+        text may name them by (`search_forms`). `upstream_ids` are KIND:ID accounts: a
+        code-host login (github:octo), which finds change-history rows, or a user id
+        (github:id:<number>, linear:<user id>, notion:<user id>), which finds the issues,
+        comments and pages it wrote. `left_out_slack_user_ids` are member ids the preview
+        found from an email that are not this person's: no block matches by them, and the
+        request `speaker_request_from_preview` builds leaves them out. `["*"]` searches
+        every namespace with meetings, chats or their change history (org admin); past the
         setting `erasure_preview_org_max_namespaces` it is refused 422
         `preview_org_too_large`, so name the namespaces, 500 a call.
         Changes nothing in the sources: it writes an audit row with hashed identifiers and

@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Final
 
 from server.core import ch_params, governance_journal
-from server.core.ch import sequential_reads
+from server.core.ch import decision_reads, sequential_reads
 from server.core.repo_base import _CHClient, _default_client, query_all_sliced
 from server.erasure.store.mutations import delete_scoped
 from server.erasure.store.steps_held import held_params_of
@@ -61,6 +61,28 @@ async def stored_rows(
     return {str(r["source_uri"]): r for r in _texts(rows)}
 
 
+async def waiting_addresses(
+    org: str,
+    erasure_id: str,
+    addresses: Sequence[tuple[str, str]],
+    *,
+    ch: _CHClient | None = None,
+) -> set[tuple[str, str]]:
+    """Of `addresses` (namespace, source_uri), in any namespace, those the erasure waits
+    on: the ones whose row of it reads `waiting`. A decision read: its answer says
+    which heads a replay of the erasure keeps."""
+    with sequential_reads(), decision_reads():
+        rows = await query_all_sliced(
+            _ch(ch),
+            f"SELECT namespace, source_uri FROM {TABLE} FINAL WHERE org = {{org:String}} "
+            "AND erasure_id = {eid:UUID} AND state = 'waiting' "
+            "AND (namespace, source_uri) IN {pairs:Array(Tuple(String, String))}",
+            {"org": org, "eid": erasure_id, "pairs": list(addresses)},
+            "pairs",
+        )
+    return {(str(r["namespace"]), str(r["source_uri"])) for r in rows}
+
+
 async def write(rows: Sequence[Mapping[str, Any]], *, ch: _CHClient | None = None) -> None:
     """Whole version rows, a batch at a time."""
     for i in range(0, len(rows), INSERT_BATCH):
@@ -77,7 +99,7 @@ async def free_waiting_rows(
     org: str, namespace: str, limit: int, *, ch: _CHClient | None = None
 ) -> list[dict[str, Any]]:
     """The namespace's waiting rows no active hold covers, in key order: what a release
-    leg may finish. Read past every cache, as the holds are."""
+    leg may finish. Read at sequential consistency, as the holds are."""
     with sequential_reads():
         rows = await _ch(ch).query_all(
             f"SELECT {COLS} FROM {TABLE} FINAL WHERE org = {{org:String}} "

@@ -82,6 +82,7 @@ UNBOUNDED: dict[str, str] = {
     "server/auth/issuer_keys.py::_fetching": _IN_FLIGHT,
     "server/auth/keyring.py::_warned": _CODE_KEYED,
     "server/auth/machines.py::_discovered": "code-keyed: the issuers of the trusts an operator registered",
+    "server/auth/namespace_labels.py::_unread_at": "per-org: an org whose label removals were unread, dropped at its next good read",
     "server/auth/oauth.py::_exchanging": _IN_FLIGHT,
     "server/auth/oauth.py::_refused_logged_at": _CODE_KEYED,
     "server/auth/tenancy.py::_held": _PER_ORG,
@@ -98,6 +99,7 @@ UNBOUNDED: dict[str, str] = {
     "server/code/app/index/bootstrap.py::_MIRROR_JOBS": _PER_MIRROR,
     "server/code/app/index/compiler_tier.py::_unshared_logged": _PER_MIRROR,
     "server/code/app/index/compiler_tier.py::_last_runs": "code-keyed: a configured entry a compiler tier runs here, pruned to them at each pass",
+    "server/code/app/index/compiler_tier.py::_heap_caps_logged": "code-keyed: one per heap setting and the values the deployment sets",
     "server/code/app/index/maintainers.py::_UNSYNCED": "code-keyed: an operator entry whose sync waited for the registry's first read",
     "server/code/app/index/mirrors.py::_QUEUED": "in-flight: a mirror leaves when its clone starts",
     "server/code/app/index/mirrors.py::_MERGE_BELOW": "per-mirror: a ledger-merge cursor per mirror and entry on this host",
@@ -107,6 +109,7 @@ UNBOUNDED: dict[str, str] = {
     "server/code/app/index/pass_fetch.py::_UNPINNED": _PER_MIRROR,
     "server/code/app/index/shards.py::_unkept_since": "code-keyed: a configured entry's mirror, pruned to them at each sweep",
     "server/code/app/index/tier_health.py::_HELD": "per-mirror: a not-due tier of an entry this host indexes, dropped when the entry is forgotten",
+    "server/code/app/index/pr_overlay.py::_BINDING": _IN_FLIGHT,
     "server/code/app/index/pr_overlay.py::_RUNNING": _IN_FLIGHT,
     "server/code/app/index_status.py::_ledger_passes_inflight": _IN_FLIGHT,
     "server/code/app/index_status.py::_status_refreshing": _IN_FLIGHT,
@@ -129,6 +132,7 @@ UNBOUNDED: dict[str, str] = {
     "server/core/fail_open.py::_FAIL_OPEN_SINCE_LOG": _CODE_KEYED,
     "server/core/fail_open.py::_FAIL_OPEN_TOTAL": _CODE_KEYED,
     "server/core/governance_journal.py::_WARNED": _CODE_KEYED,
+    "server/core/governance_journal_store.py::_OPENED": "code-keyed: one store per kind and mode",
     "server/core/grant_cache.py::_generation": "per-org: a change count per (org, kind), never dropped",
     "server/core/grant_cache.py::_loading": _IN_FLIGHT,
     "server/core/grant_cache.py::_marks": "per-org: a watermark mark per (org, kind), never dropped",
@@ -137,6 +141,9 @@ UNBOUNDED: dict[str, str] = {
     "server/core/grant_cache.py::_running": _IN_FLIGHT,
     "server/core/grant_cache.py::_seen": "per-org: a change count per (org, kind), never dropped",
     "server/core/grant_cache.py::_warned": _CODE_KEYED,
+    "server/core/leg_work.py::_INSTRUMENTS": "code-keyed: one instrument per `loom.search.*` name a recorder of the module passes as a literal",
+    "server/core/limiter_errors.py::_gates": _CODE_KEYED,
+    "server/core/limiter_errors.py::_totals": "code-keyed: one entry per (op, outcome) the code names",
     "server/core/mode_steps.py::_passed": _CODE_KEYED,
     "server/core/namespace_write_marks.py::_pending": _OWED,
     "server/core/org_quota.py::_limits": "per-org: an org's own limits, rebuilt from each override snapshot",
@@ -155,6 +162,7 @@ UNBOUNDED: dict[str, str] = {
     "server/core/schema/status.py::_created_cache": _CODE_KEYED,
     "server/core/settings_overrides.py::_applied": _CODE_KEYED,
     "server/core/settings_overrides.py::_assigned": _CODE_KEYED,
+    "server/core/settings_overrides.py::_left_out": _CODE_KEYED,
     "server/core/settings_overrides.py::_started_with": _CODE_KEYED,
     "server/core/settings_overrides.py::_warned": _CODE_KEYED,
     "server/core/tenant_slots.py::_HELD": _IN_FLIGHT,
@@ -169,13 +177,20 @@ UNBOUNDED: dict[str, str] = {
     "server/core/vectors/index/state.py::_verified": _PER_ORG,
     "server/embedding/_cache.py::_INFLIGHT": _IN_FLIGHT,
     "server/embedding/embedder.py::_secondary": _CODE_KEYED,
+    "server/embedding/local.py::_INFERENCE_EXECUTORS": "code-keyed: one executor per lane of each pinned alias with a token budget or serial batches",
+    "server/embedding/local_models.py::_DOWNLOAD_FAILED_LOGGED": "code-keyed: one entry per pinned alias and download error type",
+    "server/embedding/local_models.py::_REGISTERED": "code-keyed: one entry per pinned embedder alias fastembed does not list",
+    "server/embedding/local_models.py::_VERIFIED": "code-keyed: one stat per pinned file, embedder's or reranker's, in the configured model directory",
     "server/embedding/local_rerank.py::_RERANKERS": "code-keyed: one entry per pinned reranker alias",
     "server/erasure/app/saga.py::_DETACHED": _IN_FLIGHT,
     "server/erasure/store/health.py::_OTEL_INDEX_CACHE": "code-keyed: one entry per telemetry database",
+    "server/erasure/store/key_tables.py::_refusal_warned": "code-keyed: one entry per key table",
+    "server/erasure/workers/patch_fold.py::_seen": "code-keyed: one per table of the schema with a patch part",
     "server/erasure/workers/retention_restamp.py::_refusals": _CODE_KEYED,
     "server/identity/app/history_policy.py::_count_tasks": _IN_FLIGHT,
     "server/identity/app/namespace_classification.py::_cache": _PER_ORG,
     "server/identity/app/namespace_classification.py::_closed": _PER_ORG,
+    "server/identity/app/namespace_classification.py::_code_join": _PER_ORG,
     "server/identity/app/namespace_kinds.py::_cache": _PER_ORG,
     "server/identity/app/restricted_access.py::_TASKS": _IN_FLIGHT,
     "server/identity/app/retention_stamp.py::_INFLIGHT": _IN_FLIGHT,
@@ -185,9 +200,15 @@ UNBOUNDED: dict[str, str] = {
     "server/insights/app/provider_barrier.py::_sweep_stale": "in-flight: a sweep pass's blockers, emptied when the pass ends",
     "server/insights/workers/usage_cost_rollup.py::_retry_at": "owed: an hour still to roll up, dropped once rolled up or past LOOKBACK",
     "server/knowledge/app/anchor_reconcile.py::_DECISIONS_QUEUED": _PER_ORG,
+    "server/knowledge/app/catalog_section.py::_AGAIN": "in-flight: a namespace leaves when its running refresh after a change takes it again",
+    "server/knowledge/app/catalog_section.py::_NOTED": _IN_FLIGHT,
     "server/knowledge/app/decision_link_pass.py::_FAILED_NOW": "in-flight: the targets counted failing this pass, emptied at each pass's start",
     "server/knowledge/app/decision_link_pass.py::_FAILS": "replaced: a failure count per target the probes list, pruned to them at each pass's end (an org whose probe failed keeps its last)",
     "server/knowledge/app/decision_link_pass.py::_THROUGH": "replaced: a bound per target the probes list, pruned to them at each pass's end (an org whose probe failed keeps its last)",
+    "server/knowledge/app/dependency_holds.py::_ANSWERED_UNDER_HOLD": "code-keyed: one URL per extractor service the deployment routes to",
+    "server/knowledge/app/dependency_holds.py::_LAST": "code-keyed: one hold per shared dependency of `failures.SHARED`",
+    "server/knowledge/app/dependency_holds.py::_RECOVERED_AT": "code-keyed: one time per dependency of `failures.Dependency`",
+    "server/knowledge/app/dependency_holds.py::_SERVICES": "code-keyed: one hold per extractor service the deployment routes to",
     "server/knowledge/app/extractors.py::_declared": _CODE_KEYED,
     "server/knowledge/app/extractors.py::_unreadable": _CODE_KEYED,
     "server/knowledge/app/grep.py::_ORG_SLOTS": _IN_FLIGHT,
@@ -196,7 +217,7 @@ UNBOUNDED: dict[str, str] = {
     "server/knowledge/app/ingest_jobs.py::_last_org": "code-keyed: one org per queue lane of `ingestions.Lane`",
     "server/knowledge/app/lexical_leg.py::_COUNTERS": _CODE_KEYED,
     "server/knowledge/app/read_item.py::READERS": "code-keyed: one fresh-read reader per source kind, registered at import",
-    "server/knowledge/app/revalidation.py::_REGISTRY": "code-keyed: at most one revalidator per source kind of KINDS, registered at import",
+    "server/knowledge/app/vector_ivf_maintenance.py::_COUNTERS": "code-keyed: one counter per name of `_COUNTED`, and a name it lacks stores none",
     "server/knowledge/workers/chunk_terms.py::_INSTRUMENTS": _CODE_KEYED,
     "server/live/app/query.py::_ROUTERS": "code-keyed: one router per reserved live source name (`RESERVED_NAMES`)",
     "server/llm/customer.py::_logged_at": _CODE_KEYED,
@@ -220,6 +241,8 @@ UNBOUNDED: dict[str, str] = {
     "server/memory/app/loom_search/sections.py::_SECTIONS": "code-keyed: one per registered section",
     "server/memory/app/pg_delivery.py::_partitions": "code-keyed: one entry per sent table",
     "server/memory/app/pipeline.py::_REGISTRY": _CODE_KEYED,
+    "server/memory/app/receipt_commit.py::_in_flight": "code-keyed: one row count per receipt table",
+    "server/memory/app/run_reads.py::_logged": "code-keyed: one time per cause the code names (a literal at a call of `refuse`, or a `RunReadsIncompleteReason`, alone or after `unmarked:`)",
     "server/memory/app/scope_ended.py::_reading": _IN_FLIGHT,
     "server/memory/app/search/user_contradicted.py::_LOADING": _IN_FLIGHT,
     "server/memory/app/worklist.py::_next": _IN_FLIGHT,
@@ -233,18 +256,26 @@ UNBOUNDED: dict[str, str] = {
     "server/memory/workers/structured_profile.py::_scans": _PRUNED,
     "server/memory/workers/webhook_deliver.py::_warned_missing_secret": _CODE_KEYED,
     "server/observability/audit.py::_dropped": _CODE_KEYED,
+    "server/observability/budget.py::_bot_loading": _IN_FLIGHT,
     "server/observability/budget.py::_loading": _IN_FLIGHT,
     "server/observability/budget.py::_waiting": "in-flight: stale keys the background read takes within a second",
+    "server/observability/credential_age.py::_counts": _REPLACED,
     "server/observability/events_stream.py::_dropped": _CODE_KEYED,
+    "server/observability/label_cap.py::_seen": "code-keyed: one per metric family that caps a label an admin names, each holding at most its cap of values",
     "server/observability/metrics.py::_read_batch_tables": "code-keyed: one per read batch table",
+    "server/observability/metrics.py::_receipt_tables": "code-keyed: one per receipt table",
+    "server/observability/metrics.py::_rerank_started": "code-keyed: one per endpoint name an admin set in the live LOOM_RERANK_ENDPOINTS_JSON since start, each builtin kind and other",
     "server/observability/instance.py::_cache": _CODE_KEYED,
     "server/observability/metrics_gauges.py::_worker_failure_streaks": _CODE_KEYED,
     "server/observability/metrics_gauges.py::_worker_partial_failures": _CODE_KEYED,
+    "server/observability/metrics_gauges.py::_worker_success": _CODE_KEYED,
     "server/observability/metrics_gauges.py::_repair_walk_started": _CODE_KEYED,
     "server/observability/metrics_gauges.py::_stt_queue_age": "code-keyed: one per transcribed format (audio, video)",
     "server/observability/metrics_gauges.py::_code_tier_sweeps": "code-keyed: one per compiler tier and scope",
     "server/observability/metrics_gauges.py::_code_mirror_bytes": "code-keyed: one per other workers pod, replaced whole each host round",
     "server/observability/metrics_gauges.py::_lineage_lags": "code-keyed: one per decision cascade gauge",
+    "server/observability/metrics_gauges.py::_erasure_sagas": "code-keyed: one per erasure scope type and state, replaced whole at each recovery pass",
+    "server/observability/pg_pipeline.py::_content_keys": _CODE_KEYED,
     "server/observability/pg_pipeline.py::_database": _CODE_KEYED,
     "server/observability/pg_pipeline.py::_journal": _CODE_KEYED,
     "server/observability/pg_pipeline.py::_lane_checks": _CODE_KEYED,
@@ -257,7 +288,7 @@ UNBOUNDED: dict[str, str] = {
     "server/observability/provider_health.py::_state": _CODE_KEYED,
     "server/observability/usage_meter.py::_totals": "per-org: a total per (org, day, meter), dropped after its day once flushed",
     "server/settings/_loaded.py::LOADING": _CODE_KEYED,
-    "server/storage/retention_state.py::_published_at": _CODE_KEYED,
+    "server/storage/retention_state.py::_current_until": _CODE_KEYED,
     "server/storage/retention_state.py::_readings": _CODE_KEYED,
     "server/tasks/app/inbox_notices.py::_serial": _PER_ORG,
     "server/tasks/app/wakeups.py::_waiters": _IN_FLIGHT,
@@ -265,6 +296,7 @@ UNBOUNDED: dict[str, str] = {
     "server/tasks/workers/webhook_deliver.py::_warned_missing_secret": _CODE_KEYED,
     "server/tracker/app/similar.py::_BACKGROUND": _IN_FLIGHT,
     "server/tracker/domain/sources.py::_warned": _CODE_KEYED,
+    "server/workers/governance_journal_health.py::_GENESIS": "code-keyed: one per store kind",
     "server/workers/pg_publish_jobs.py::_after": "code-keyed: one org per publish kind",
     "server/workers/pg_publish_jobs.py::_partitions": "code-keyed: one entry per projection",
     "source_worker/loom_source_worker/sync.py::_claim_failed_logged_at": _CODE_KEYED,
@@ -292,6 +324,10 @@ HAND_WRITTEN_LRU: dict[str, str] = {
     "server/knowledge/app/archive_parts.py::self._cache": (
         "one archive read's window of at most PARTS_CACHED upload parts"
     ),
+    "server/knowledge/app/source_sync_notion_workspace.py::t.objects": (
+        "one sync turn's window of at most _OBJECTS_KEPT objects read by id, gone when the"
+        " turn ends"
+    ),
     "server/memory/app/decision_cascade.py::_SEEN": (
         "the lineage worker's last backfill of each namespace, at most SEEN_MAX: a dropped"
         " one costs one extra backfill"
@@ -304,9 +340,14 @@ HAND_WRITTEN_LRU: dict[str, str] = {
         "the turn backfill's failure counts on a source's state row, at most FAILURES_KEPT:"
         " a dropped one starts its tries again"
     ),
-    "server/live/app/engines/clickhouse.py::self._held": (
-        "the live ClickHouse runner's clients, at most CLIENTS_MAX: an evicted one is retired"
-        " and closes once no read still holds it"
+    "server/core/governance_journal_store.py::cache": (
+        "a bucket store's parsed objects and their first record numbers, at most"
+        " _OBJECT_CACHE and _FIRST_CACHE: an object never changes, so a dropped one is read"
+        " again"
+    ),
+    "server/live/app/pinned_clients.py::self._held": (
+        "a live engine's clients, at most the engine's bound: an evicted one is retired and"
+        " closes once no call still holds it"
     ),
 }
 

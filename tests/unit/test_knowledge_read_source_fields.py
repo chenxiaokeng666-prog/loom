@@ -10,9 +10,11 @@ from typing import Any
 
 import pytest
 
+from server.core.seal import SEALED
 from server.knowledge.api.models_knowledge import KnowledgeListInput
 from server.knowledge.app import document_reads, source_listing
 from server.knowledge.domain import source_fields
+from server.knowledge.domain.sealed_documents import CONTENT_BYTES, seal_document
 from server.knowledge.store import documents as documents_repo
 from server.knowledge.store import source_documents
 from tests.unit.ch_fake import RecordingCH
@@ -52,6 +54,7 @@ def _list_row(link: str, date: str) -> documents_repo.DocumentListRow:
         "namespace": "docs",
         "source_uri": "plan",
         "title": "Plan",
+        "source_class": "",
         "description": "",
         "tags": [],
         "ingested_at": AT,
@@ -179,27 +182,42 @@ async def test_the_list_statement_reads_the_link_column_and_the_metadata_date() 
 async def test_a_mirrored_copy_lists_its_link_and_date_under_both_authorities(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when a mirrored copy's list row reads its link or date under one storage
-    authority and not the other, or the row the page serves drops them."""
+    """Fails when a mirrored copy's list row reads its link or date, or its source class,
+    under one storage authority and not the other, or the row the page serves drops them."""
     from unittest.mock import AsyncMock
 
     held = {"source_link": LINK, "source_modified_at": DATE}
     monkeypatch.setattr(source_documents.pg, "enabled", lambda: False)
-    ch = RecordingCH().on("FROM loom.documents FINAL", [{"title": "Plan", **held}])
+    ch = RecordingCH().on(
+        "FROM loom.documents FINAL", [{"title": "Plan", "source_class": "imported", **held}]
+    )
     ch.install(monkeypatch, "server.knowledge.store.source_documents")
     from_ch = await source_documents.list_projection("acme", "acl-1", "gdrive:file#1", 3, 1)
     assert from_ch is not None and {k: from_ch[k] for k in held} == held
     selected = ch.calls[-1].sql.split(" FROM ")[0]
     assert "source_link" in selected
     assert "JSONExtractString(metadata, 'source_modified_at') AS source_modified_at" in selected
+    assert "toString(source_class) AS source_class" in selected
 
     monkeypatch.setattr(source_documents.pg, "enabled", lambda: True)
-    saved = {"row": {"title": "Plan", "metadata": json.dumps({"team": "db", **held})}}
-    fetch = AsyncMock(return_value={**saved, "preview": ""})
+    stored = {
+        "title": "Plan",
+        "description": "",
+        "source_class": "imported",
+        "metadata": json.dumps({"team": "db", **held}),
+    }
+    key = bytes(32)
+    # The statement reads the plain fields and the preview sealed apart, not the text.
+    listed = {
+        k: v for k, v in seal_document(stored, key).items() if k not in (SEALED, CONTENT_BYTES)
+    }
+    fetch = AsyncMock(return_value={"row": listed, "content_key": key})
     monkeypatch.setattr(source_documents.pg, "fetchrow", fetch)
     from_pg = await source_documents.list_projection("acme", "acl-1", "gdrive:file#1", 3, 1)
     assert from_pg == {
         "title": "Plan",
+        "source_class": "imported",
+        "description": "",
         "content_preview": "",
         **held,
         "source_name": "",
@@ -207,6 +225,7 @@ async def test_a_mirrored_copy_lists_its_link_and_date_under_both_authorities(
         "ingested_format": "",
     }
     assert "'metadata', h.row -> 'metadata'" in fetch.await_args.args[0]
+    assert "'source_class', h.row -> 'source_class'" in fetch.await_args.args[0]
 
     class _Item:
         namespace = "docs"
@@ -219,6 +238,7 @@ async def test_a_mirrored_copy_lists_its_link_and_date_under_both_authorities(
         _Item(),  # type: ignore[arg-type]
     )
     assert (public["source_link"], public["source_modified_at"]) == (LINK, DATE)
+    assert public["source_class"] == "imported"
 
 
 def test_served_reads_text_only() -> None:

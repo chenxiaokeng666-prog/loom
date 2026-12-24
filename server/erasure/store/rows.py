@@ -34,8 +34,9 @@ class RequestRow(TypedDict):
     mirror_marked: bool
     attempts: int
     requested_at: datetime
-    # The request's ticket id ('' for none) and a speaker saga's timestamps and counts
-    # (JSON, '' otherwise): non-empty only once every replica runs migration 261.
+    # The request's ticket id ('' for none) and a speaker saga's timestamps and counts, or
+    # the person hashes a user saga pins (JSON, '' otherwise): non-empty only once every
+    # replica runs migration 261.
     reference: str
     detail: str
 
@@ -68,6 +69,7 @@ class ResumeRow(RequestRow):
     steps_completed: list[str]
     failure_reason: str
     residue: str
+    completed_at: datetime | None  # when the last run ended it; the stores reached carry it
 
 
 class LedgerRow(ResumeRow):

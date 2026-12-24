@@ -10,11 +10,17 @@ from typing import Any
 from server.auth import namespace_rows, sharing
 from server.auth.authz import check_authorized
 from server.auth.context import current_auth
+from server.auth.fail_closed import noting_failures
 from server.auth.grant_claims import account_change, collections_change
 from server.core import governance_journal, grant_cache, pg
 from server.core.ch import get_client, own_write_reads
 from server.core.datetimes import naive_utc_now_seconds
-from server.core.errors import AuthInsufficientError, CollectionNameTakenError, ValidationError
+from server.core.errors import (
+    AuthInsufficientError,
+    BackendUnavailableError,
+    CollectionNameTakenError,
+    ValidationError,
+)
 from server.core.listed_names import quoted_name, quoted_scope
 from server.core.naming import validate_namespace_name
 from server.core.principals import COLLECTION_PREFIX, PERSONAL_PREFIX
@@ -31,7 +37,12 @@ from server.identity.api.models_collections import (
     CollectionMoveOutput,
     _CollectionEntry,
 )
-from server.identity.app import attribution_settings, namespace_lifecycle, registration
+from server.identity.app import (
+    attribution_settings,
+    facet_grouping,
+    namespace_lifecycle,
+    registration,
+)
 from server.identity.app.namespace import (
     delete_namespace,
     insert_admin_grant,
@@ -414,10 +425,19 @@ async def _moved(
 
 
 async def handle_collection_list(input: CollectionListInput) -> CollectionListOutput:
-    """The collections the caller can read, by name, one page at a time."""
+    """The collections the caller can read, by name, one page at a time. A read they need
+    that failed without an outage leaves only the caller's own (`sharing.readable`):
+    answered 503, retryable, since a shorter list would read as every one it reads."""
     auth = current_auth()
     tree = await sharing.tree(input.org)
-    names = await sharing.readable(auth, input.org) if auth is not None else sorted(tree.parent)
+    if auth is None:
+        names = sorted(tree.parent)
+    else:
+        names, cut = await noting_failures(sharing.readable(auth, input.org))
+        if cut:
+            raise BackendUnavailableError(
+                "which collections you can read cannot be told yet", retryable=True
+            )
     names = [ns for ns in names if ns > (input.cursor or "")]
     page = names[: input.limit]
     if auth is None:
@@ -426,12 +446,12 @@ async def handle_collection_list(input: CollectionListInput) -> CollectionListOu
         roles = await sharing.roles(auth, input.org, page)
     authorized = [ns for ns in page if roles.get(ns) is not None]
     administered = [ns for ns in authorized if (r := roles.get(ns)) is not None and r >= Role.ADMIN]
-    labels, counts, in_sessions, rules, lifecycles, opt_outs = await asyncio.gather(
+    labels, counts, in_sessions, rules, page_settings, opt_outs = await asyncio.gather(
         _labels(input.org, authorized),
         document_counts(input.org, authorized) if input.include_document_counts else _none(),
         _in_sessions(input.org, authorized),
         _page_rules(input.org, authorized),
-        _page_lifecycles(input.org, authorized),
+        _page_settings(input.org, authorized),
         _page_opt_outs(input.org, administered),
     )
     entries = [
@@ -446,7 +466,7 @@ async def handle_collection_list(input: CollectionListInput) -> CollectionListOu
             in_sessions=in_sessions.get(ns),
             document_rules=rules.get(ns),
             attribution_opt_out=opt_outs.get(ns),
-            **lifecycles.get(ns, {}),
+            **page_settings.get(ns, {}),
         )
         for ns in page
         if (role := roles.get(ns)) is not None
@@ -497,15 +517,26 @@ async def _page_rules(org: str, namespaces: list[str]) -> dict[str, DocumentRule
         return {}
 
 
-async def _page_lifecycles(org: str, namespaces: list[str]) -> dict[str, dict[str, Any]]:
-    """The archive of each of the page's collections, as the caller is served it; none
-    when the read fails, noted: a list answers without them."""
+# The directory columns of a page's settings: the archive and the person grouping.
+_PAGE_SETTINGS = (*namespaces_repo.LIFECYCLE_COLUMNS, "facet_person_grouping")
+
+
+async def _page_settings(org: str, namespaces: list[str]) -> dict[str, dict[str, Any]]:
+    """The archive and the person grouping of each of the page's collections, as the
+    caller is served them, from one directory read; none when the read fails, noted: a
+    list answers without them."""
     try:
         with own_write_reads():  # settings set on another replica a moment ago
-            return await namespace_lifecycle.served_rows(org, namespaces)
-    except Exception as e:  # noqa: BLE001 — the list answers without the archive
+            rows = await namespaces_repo.directory_columns(org, namespaces, _PAGE_SETTINGS)
+            lifecycles = await namespace_lifecycle.served_rows(org, rows)
+    except Exception as e:  # noqa: BLE001 — the list answers without the settings
+        # One read holds both, so the archive's reason names the grouping's loss too.
         degradations.partial("collection.list", "lifecycle_unread", e)
         return {}
+    return {
+        ns: {**lifecycle, "facet_person_grouping": facet_grouping.policy_of(rows[ns])}
+        for ns, lifecycle in lifecycles.items()
+    }
 
 
 async def _page_opt_outs(org: str, namespaces: list[str]) -> dict[str, list[OptOutEntryOut]]:

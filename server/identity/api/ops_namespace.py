@@ -133,13 +133,16 @@ from server.identity.app.namespace_tune_apply import handle_namespace_tune_apply
 from server.identity.app.namespace_validate import handle_namespace_validate
 from server.identity.app.namespace_worklist import handle_namespace_worklist
 from server.operations.base import Operation, Role
+from server.operations.reply_shape import ReplyShape
 
 
 def _register_person_fields(input: NamespaceRegisterInput) -> tuple[str, ...]:
     """The fields of a register only a person sends, which MCP refuses: the attribution
-    opt-out lists, and a restriction, which a person who keeps access makes."""
-    restrict = ("classification",) if input.classification is not None else ()
-    return attribution_person_fields(input) + restrict
+    opt-out lists, a restriction, which a person who keeps access makes, and the memory
+    protection, which keeps agents from what people vouch for."""
+    person = ("classification", "memory_protection")
+    sent = tuple(name for name in person if getattr(input, name) is not None)
+    return attribution_person_fields(input) + sent
 
 
 namespace_register = Operation(
@@ -458,6 +461,17 @@ namespace_tune = Operation(
     idempotent=True,
     required_role=Role.VIEWER,
     audit=False,
+    # Cut where the reply is largest, with no continuation: with `draft_entity_types` a
+    # call drafts entity types with a model, which a replay would pay for and draft again.
+    reply_shape=ReplyShape(
+        kind="items",
+        narrow=(
+            "sample_limit",
+            "max_category_proposals",
+            "max_ontology_proposals",
+            "max_code_proposals",
+        ),
+    ),
 )
 
 

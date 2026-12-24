@@ -13,7 +13,6 @@ from __future__ import annotations
 import shlex
 from collections.abc import Sequence
 from datetime import datetime
-from hashlib import sha256
 from typing import Any, Final
 
 from server.code.app.index import erasing
@@ -44,10 +43,11 @@ from server.identity.store import ontology as ontology_store
 from server.identity.store import ontology_refs as refs_store
 from server.identity.store.ontology_refs import RefRow, ref_row
 
-# not settings: a follow slice holds a repository at most REPO_SLICE_S (20 s) and then
-# leaves it free for a few seconds, and a waiting writer polls at most every 2 s, so a
-# confirm rarely waits; one retry after a busy answer covers a whole slice
+# not a setting: sized to the follow's slice. A slice holds a repository for
+# REPO_SLICE_S (20 s) and its owed tail and then leaves it free for a few seconds, and a
+# waiting writer polls at most every 2 s, so a confirm rarely waits
 LEASE_WAIT_S: Final = 10.0
+# not a setting: with the wait above, one retry after a busy answer covers a whole slice
 BUSY_RETRY_S: Final = 10
 
 _TEXT: Final = {
@@ -245,14 +245,14 @@ def _answer(
 def confirm_audit_subject(
     input: NamespaceConfirmOntologyInput, response: dict[str, Any]
 ) -> dict[str, Any]:
-    """What a confirmation's audit row records, never the note: the entry, the commits sent
-    and covered, the refs cleared, and the note's hash and length."""
+    """What a confirmation's audit row records, never the note nor a hash of it, which
+    would confirm a guess of a short one: the entry, the commits sent and covered, the
+    refs cleared, and the note's length."""
     return {
         "kind": input.kind,
         "name": input.name,
         "seen_commits": list(input.seen_commits),
         "commits": list(response.get("commits") or []),
         "cleared": int(response.get("cleared") or 0),
-        "note_sha256": sha256(input.note.encode()).hexdigest(),
         "note_chars": len(input.note),
     }

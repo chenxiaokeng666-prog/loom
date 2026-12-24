@@ -579,6 +579,68 @@ async def test_unknown_restricted_namespaces_refuse_the_org_wide_view(world: Wor
         await _preview(world, caller=ORG_ADMIN, namespaces=["*"])
 
 
+async def test_a_view_a_failed_read_cut_refuses_the_preview_as_the_servers(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a view a failed sharing read cut is answered as whole: a named collection
+    it leaves out is refused with no mark, and `["*"]` searches fewer namespaces than the
+    caller reads and answers. Both refuse as for a view that cannot be told, marked the
+    server's; a named namespace the cut view reaches is still previewed, unmarked."""
+    from contextvars import ContextVar
+
+    from server.auth import fail_closed
+
+    collection = f"{COLLECTION_PREFIX}team"
+    marks: list[None] = []
+
+    async def cut(auth: Any, org: str) -> list[str]:
+        fail_closed.note_unreadable()  # `sharing.readable` failed: the own collection alone
+        return []
+
+    monkeypatch.setattr(fail_closed, "_unreadable", ContextVar("unreadable", default=False))
+    monkeypatch.setattr(sp, "note_answered_unverified", lambda: marks.append(None))
+    monkeypatch.setattr(sharing, "readable", cut)
+    world.admin_of = set()
+    world.docs = [_ana("eng")]
+    out = await _preview(world, caller=ORG_ADMIN, namespaces=["eng"])
+    assert [b.namespace for b in out.namespaces] == ["eng"] and marks == []
+    with pytest.raises(AuthInsufficientError, match=f"needs admin on '{collection}'"):
+        await _preview(world, caller=ORG_ADMIN, namespaces=["eng", collection])
+    assert len(marks) == 1
+    world.discussion = ["eng", collection]
+    with pytest.raises(AuthInsufficientError, match="your view of its namespaces cannot be read"):
+        await _preview(world, caller=ORG_ADMIN, namespaces=["*"])
+    assert len(marks) == 2
+
+
+async def test_an_org_scope_a_failed_read_cut_refuses_a_star_preview_as_the_servers(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when `["*"]` searches an org scope a failed read cut, though the view read
+    whole: the scope reads the restricted namespaces, the repositories and the shares again,
+    and would search fewer namespaces than the caller reads. It refuses as a cut view does,
+    marked the server's."""
+    from contextvars import ContextVar
+
+    from server.auth import fail_closed
+
+    marks: list[None] = []
+
+    async def cut_scope(org: str) -> auth_context.OrgScopeFilter:
+        fail_closed.note_unreadable()  # a read the scope needs failed
+        return auth_context.OrgScopeFilter(accessible=True, where="", params={}, hidden=())
+
+    monkeypatch.setattr(fail_closed, "_unreadable", ContextVar("unreadable", default=False))
+    monkeypatch.setattr(sp, "note_answered_unverified", lambda: marks.append(None))
+    monkeypatch.setattr(auth_context, "every_namespace_scope", cut_scope)
+    world.admin_of = set()
+    world.discussion = ["eng"]
+    world.docs = [_ana("eng")]
+    with pytest.raises(AuthInsufficientError, match="your view of its namespaces cannot be read"):
+        await _preview(world, caller=ORG_ADMIN, namespaces=["*"])
+    assert len(marks) == 1
+
+
 async def test_a_namespace_admin_reads_no_org_wide_view(world: World) -> None:
     await _preview(world)
     assert world.hidden_asked == 0
@@ -1096,6 +1158,31 @@ async def test_decisions_quoting_and_naming_are_listed_apart(world: World) -> No
     assert [d.memory_id for d in block.decisions_naming] == ["m2"]
 
 
+async def test_a_copied_decision_names_its_class_so_its_outcome_is_fenced(world: World) -> None:
+    """A decision copied from outside Loom names its class on the preview, quoting or
+    naming the person, so the MCP fence wraps its outcome; any other decision names none."""
+    from server.memory.domain.prompt_fence import fence_untrusted
+
+    world.docs = [_ana()]
+    world.decisions = [
+        replace(_decision("m1", "eng", quoting=True), source_class="external"),
+        replace(_decision("m2", "eng", quoting=False), source_class="imported"),
+        _decision("m3", "eng", quoting=True),
+    ]
+    block = (await _preview(world)).namespaces[0]
+    assert [(d.memory_id, d.source_class) for d in block.decisions_quoting] == [
+        ("m1", "external"),
+        ("m3", ""),
+    ]
+    assert [(d.memory_id, d.source_class) for d in block.decisions_naming] == [("m2", "imported")]
+    answer = block.model_dump(mode="json")
+    fenced, count = fence_untrusted(answer, "0123abcd")
+    copied, written = fenced["decisions_quoting"]
+    assert copied["outcome"].startswith("<<data outcome 0123abcd>>")
+    assert fenced["decisions_naming"][0]["outcome"].startswith("<<data outcome 0123abcd>>")
+    assert written == answer["decisions_quoting"][1] and count == 2
+
+
 async def test_a_decision_naming_on_one_page_and_quoting_on_a_later_one_is_quoting_only(
     world: World,
 ) -> None:
@@ -1317,10 +1404,17 @@ async def test_the_record_keeps_addresses_and_hashes_under_the_answers_id(world:
     assert (value["rev"], value["deleted"], value["held"]) == (1, False, False)
     assert value["matched"] == sorted(sm.label_hash(ORG, n) for n in doc.matched_names)
     assert [t["hash"] for t in value["turns"]] == doc.turn_sha256s
-    # The run hashes are a row of their own, which no confirmation reads.
+    # Each turn's identity is a short hash, never the link or time it is made from.
+    assert all(len(t["id"]) in (0, sm.IDENTITY_CHARS) for t in value["turns"])
+    # The run hashes are a row of their own, which a confirmation reads only for a passage
+    # gone from its document: every run of the person's words, each turn's by index.
     said = [w for s, _r, w in _ana().turns if s.startswith("Ana")]
     runs = _rows(world, speaker_items.PREVIEW_RUNS)[("eng", "zoom://1/a")]
-    assert runs == {"runs": sorted(sm.quote_run_hashes(ORG, sm.quote_runs(said)))}
+    assert runs["runs"] == sorted(sm.quote_run_hashes(ORG, sm.quote_runs(said)))
+    assert set(runs["by_turn"]) <= set(doc.turn_sha256s)
+    assert {runs["runs"][i] for picks in runs["by_turn"].values() for i in picks} == set(
+        runs["runs"]
+    )
     dumped = json.dumps(list(world.record.values()))
     assert "ana" not in dumped.lower() and "billing" not in dumped and "@" not in dumped
 

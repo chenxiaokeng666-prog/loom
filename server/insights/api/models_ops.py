@@ -7,8 +7,10 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, Field
 
 from server.core.content_tag import CONTENT
+from server.core.read_envelope import AudienceEcho, AudienceInput
 from server.insights.domain.objectives import BurnState, ObjectiveName
-from server.operations.reply_shape import ReplyChars
+from server.operations.arguments import PerItemInput
+from server.operations.reply_shape import ReplyChars, ReplyResume
 
 
 class OpsHealthInput(BaseModel):
@@ -40,7 +42,7 @@ class OpsHealthOutput(BaseModel):
     overall: Literal["ok", "warn", "fail"]
 
 
-class ProjectionFailureListInput(BaseModel):
+class ProjectionFailureListInput(PerItemInput, AudienceInput):
     org: str
     namespace: str | None = None
     # Only failures of this projection (the derived table, such as `memory_chunks` or
@@ -73,7 +75,7 @@ class ProjectionFailureRow(BaseModel):
     resolved_at: str | None = None
 
 
-class ProjectionFailureListOutput(BaseModel):
+class ProjectionFailureListOutput(AudienceEcho):
     # The recorded failures matching the filters, newest first.
     rows: list[ProjectionFailureRow]
     # Number of rows returned (not the count beyond `limit`).
@@ -210,13 +212,34 @@ class OpsCapabilitiesOutput(BaseModel):
     # Additive: the checked formats whose extractor does not detect hidden text: their
     # documents are not checked, and text hidden in them reaches agents.
     hidden_text_unchecked: list[str] = Field(default_factory=list)
-    # Additive: whether outbound hosts are checked: `off`, `report` (a call to an unlisted
-    # host is logged and sent), `pending` (enforce is set but a live process runs a release
-    # without the check) or `enforced` (such a call is refused, EGRESS_REFUSED).
+    # Additive: how outbound hosts are checked: `off`, `report` (an unlisted host is logged
+    # and called), `enforced` (it is refused, EGRESS_REFUSED) or `pending` (enforce is set,
+    # but a live process runs no check or still lists endpoint hosts). A process still
+    # lists them when `outbound_hosts_implicit` is false and its release does not read it.
     egress: Literal["off", "report", "pending", "enforced"] = "off"
     # Additive: `enforced` once every live process stores and checks a document's access
     # list (a worker's put on a mirrored source); `pending` before, or when that is unread.
     access_lists: Literal["pending", "enforced"] = "pending"
+    # Additive: whether every replica enforces bot flags; `pending` while one does not,
+    # and no input sets a flag before then.
+    bot_flags: Literal["pending", "enforced"] = "pending"
+    # Additive: `enforced` once every live process narrows a content read to its audience
+    # and reads `public` as the public principal; `pending` before, or when that is unread.
+    # An audience-bound token and a grant to `public` wait for `enforced`.
+    audience: Literal["pending", "enforced"] = "pending"
+    # Whether the assistant answers under an audience; until enforced, assistant.ask and
+    # the chat route answer 403 assistant_audience_unsupported for an audience that
+    # narrows, an audience-bound token and a require_audience bot. The chat route refuses
+    # any X-Loom-Audience header the same way, and assistant.ask answers such a bot that
+    # names no audience 400 audience_required first.
+    assistant_audience: Literal["unsupported", "enforced"] = "unsupported"
+    # Additive: `enforced` once every live process labels a write with the namespaces its
+    # caller read and serves labelled rows only to readers of them; `pending` before.
+    write_labels: Literal["pending", "enforced"] = "pending"
+    # Additive: which reads commit their read receipts before the reply and are refused
+    # when they cannot: `off`, `bots` (a read a bot makes or is behind) or `all`. None
+    # (absent: an older build): unknown, which a client must not read as `off`.
+    audit_reads_required: Literal["off", "bots", "all"] | None = None
 
 
 # ============================================================
@@ -224,7 +247,7 @@ class OpsCapabilitiesOutput(BaseModel):
 # ============================================================
 
 
-class OpsIncidentsInput(ReplyChars):
+class OpsIncidentsInput(ReplyResume):
     """Whether Loom is degraded now, from its checks, providers, workers and calls.
 
     It lists failing readiness checks, providers and workers, the share of the org's
@@ -248,21 +271,29 @@ class OpsIncident(BaseModel):
     # (the org holds 80% or more of a limit that holds on this deployment) or
     # `source_contract` (a document source that breaks its contract: `deletion_lag`, one
     # shown to every reader of its namespace with no complete listing within twice its
-    # deletion bound, or `card_probe_failing`, one whose card's examples last found
-    # nothing or rely on a field its last complete listing lacked; listed to a caller that
-    # reads the org whole).
-    kind: Literal["readiness", "provider", "worker", "requests", "quota", "source_contract"]
+    # deletion bound, `card_probe_failing`, one whose card's examples last found
+    # nothing or rely on a field its last complete listing lacked, or `requalify_failed`,
+    # a worker source whose qualification run no longer proves a word an earlier run
+    # proved; listed to a caller that reads the org whole), or `admission` (this server's
+    # rate limiter failed, so calls were refused, or admitted unmetered under
+    # `ratelimit_on_error`).
+    kind: Literal[
+        "readiness", "provider", "worker", "requests", "quota", "source_contract", "admission"
+    ]
     # Which one: the readiness check, the provider, the worker, the SLO class (`code`,
     # `search`, `read`, `write`, `admin`), the limit's unit (`memories`, `documents`,
-    # `code_repos`) or `<namespace>/<source>`.
+    # `code_repos`), `<namespace>/<source>`, or the limiter's gate (`early`, `namespace`,
+    # `route`, `route_org`, `session_end`, `initialize`, `hint`).
     subject: str
-    # `error` when calls fail or answer without the part that failed, or the org is at its
-    # limit; `warn` when answers are thinner or staler than normal, or the org nears it.
+    # `error` when calls fail or answer without the part that failed, the org is at its
+    # limit, or calls were admitted unmetered; `warn` when answers are thinner or staler
+    # than normal, the org nears its limit, or the limiter's errors refused calls.
     severity: Literal["warn", "error"]
     # What is failing, in one line: the readiness check's reason, the provider's error
     # kind, the worker's streak and its last error's kind, the class's failed and total
-    # calls, the share of the limit the org holds, or the source's reason and its bound;
-    # never a provider's or a worker's error text, nor the org's count.
+    # calls, the share of the limit the org holds, the source's reason and its bound, or
+    # the limiter's admitted and refused calls with its error's kind; never a provider's
+    # or a worker's error text, nor the org's count.
     detail: str
     # Seconds since the failure was last seen; null when its source keeps no time.
     age_s: float | None = None
@@ -279,6 +310,9 @@ class OpsFailingSource(BaseModel):
     # How its last sync turn ended: `failed`, `rate_limited`, `credential_invalid` or
     # `credential_revoked` (a Slack token refused as revoked for a day).
     status: str
+    # The items its turns could not read, as the source names them (a github source's
+    # `owner/name` repositories that are `no_access`); [] for none or another kind.
+    no_access: list[str] = []
 
 
 class OpsNoticeWaiting(BaseModel):

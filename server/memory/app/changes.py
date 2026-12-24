@@ -3,7 +3,8 @@
 One statement over the version history (`server.memory.store.past_time.changed_keys`)
 names the keys whose newest counted version differs between the two times, with the
 kind of each change (`server.memory.domain.past_time.change_kind`, as SQL); a second
-reads who wrote the change for the keys of the page alone, and a third counts the keys
+reads the writer each after version stores for the keys of the page alone (a delete
+stores the writer of the version it removed), and a third counts the keys
 by kind. The first reads up to the key that ends the page, which a narrow pass finds,
 so a page's time follows the page; the counts read the whole window, once a read, or
 once a page under a retention window. No
@@ -59,7 +60,7 @@ from server.core.past_time import (
     resolve_instants,
 )
 from server.core.read_envelope import Coverage
-from server.core.secrets_at_rest import open_sealed, seal
+from server.core.secrets_at_rest import open_sealed, seal_handle
 from server.identity.app.request_scope import request_scope
 from server.memory.api.models_temporal import (
     MemoryChange,
@@ -124,7 +125,7 @@ def _cursor_scope(input: MemoryChangesInput) -> list[str]:
 def _sealed(position: _Position) -> str:
     """The position as a cursor carries it: sealed, so a cursor names no key and holds
     only counts this deployment issued."""
-    return seal(
+    return seal_handle(
         _POSITION,
         json.dumps([list(position.after), position.counts, position.listed, position.started_s]),
     )

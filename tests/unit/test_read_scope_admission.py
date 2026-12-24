@@ -206,6 +206,8 @@ def test_a_pinned_token_reaches_only_ops_that_honour_its_scope(op: Any) -> None:
         "code.agent_use",  # an agent-use row carries its principal: no read filters by user
         "code.agent_sessions",
         "code.session_timeline",
+        "session.receipt",  # as those three: a session's rows go by principal
+        "session.list",
         "code.hook_events",  # writes the hook events those three show
         "code.why",  # its linked runs carry no user filter
         "code.catch_up",  # as code.why
@@ -335,6 +337,8 @@ _ACTS_AS_A_USER = [
     # A set-aside changes the caller's own rows: unresolved, it would act as user '-'.
     "memory.set_aside",
     "memory.set_from_messages",
+    # A request counts the session that asks: unresolved, it would count as one of nobody.
+    "memory.suggest_change",
     # A decision sets a kind on the caller's own rows: unresolved, it would act as user '-'.
     "memory.suggestion_decide",
     "memory.touch",
@@ -589,8 +593,8 @@ async def test_the_out_of_date_reads_carry_the_scope() -> None:
 async def test_the_served_heads_read_carries_the_scope() -> None:
     """The served heads of the identities a hit's links name: the read binds the user
     under `own_user`, the session too under `own_session`, and over the whole namespace
-    its statement ends with the status predicate and takes the org and the identities
-    alone."""
+    its statement ends with the status predicate and takes the org, the identities and
+    their namespace's label condition alone."""
     from server.memory.store import code_links
 
     ident = ("n", "a", "u1", "s1", "k")
@@ -612,7 +616,8 @@ async def test_the_served_heads_read_carries_the_scope() -> None:
     assert (params["scope_uid"], params["scope_sid"]) == ("u1", "s1")
     sql, params = await read(WHOLE_NAMESPACE)
     assert sql.endswith(served) and "scope_" not in sql
-    assert params == {"org": "o", "idents": [ident]}
+    # The identities' namespace is bound as the request's label condition.
+    assert params == {"org": "o", "idents": [ident], "ls_t0": "n"}
 
 
 async def test_policy_decisions_carry_the_scope() -> None:
@@ -802,17 +807,18 @@ def _peer(mid: str, uid: str, *, pinned: bool = False) -> Any:
 
 def _set_write(**body: Any) -> Any:
     from server.memory.api.models_crud import MemorySetInput
+    from server.memory.app.set_commit import _SetWrite
 
     inp = MemorySetInput(org="o", namespace="n", agent="a", user_id="u1", value="v", **body)
     # a first write of the key: no live row (`existing`) to revise
-    return SimpleNamespace(
+    return _SetWrite(
         input=inp,
-        existing=None,
-        retyped_from="",
         version=1,
+        retyped_from="",
+        existing=None,
+        expires_at=None,
         new_sha="new",
         memory_id="mine",
-        memory_row={},
     )
 
 

@@ -14,6 +14,7 @@ import asyncio
 import copy
 import json
 import os
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -249,33 +250,33 @@ def _payload(kind: str) -> dict[str, Any]:
     if kind == "tracker":
         return {"tracker": copy.deepcopy(_TRACKER), **base}
     if kind == "stale_code":
-        from server.memory.app.ask.reader_render import render_reader_block
+        from server.memory.app.ask.reader_render import reader_block
 
         hits = _code_hits()
         base["memory"] = {
             "results": [h.model_dump() for h in hits],
-            "reader_block": render_reader_block(hits, "q"),
+            "reader_block": reader_block(hits, "q")[0],
         }
         return base
     if kind in ("moved_code", "moved_code_no_block"):
-        from server.memory.app.ask.reader_render import render_reader_block
+        from server.memory.app.ask.reader_render import reader_block
 
         hits = _moved_hits()
         base["memory"] = {"results": [h.model_dump() for h in hits]}
         if kind == "moved_code":
-            base["memory"]["reader_block"] = render_reader_block(hits, "q")
+            base["memory"]["reader_block"] = reader_block(hits, "q")[0]
         return base
     if kind in ("summaries", "summaries_no_block", "summaries_by_claude_code"):
-        from server.memory.app.ask.reader_render import READER_EXCERPT_CHARS, render_reader_block
+        from server.memory.app.ask.reader_render import READER_EXCERPT_CHARS, reader_block
         from server.memory.domain.cut_mark import marked
 
         hits = _summary_hits("claude-code" if kind == "summaries_by_claude_code" else "pr-bot")
         base["memory"] = {"results": [h.model_dump() for h in hits]}
         if kind != "summaries_no_block":
             # as `search_sections` renders it
-            base["memory"]["reader_block"] = render_reader_block(
+            base["memory"]["reader_block"] = reader_block(
                 [marked(h, READER_EXCERPT_CHARS) for h in hits], "q"
-            )
+            )[0]
         return base
     if kind == "no_block":
         base["memory"].pop("reader_block")
@@ -685,6 +686,47 @@ def test_bodies_none_keeps_a_knowledge_hit_to_its_source() -> None:
     assert _knowledge_text("none").splitlines()[-1] == "  - [docs/retention.md]"
 
 
+def test_the_text_carries_the_facet_counts_the_structured_result_holds() -> None:
+    """Fails when a client that reads the text alone gets no facet counts, or a value the
+    text does not list is left out of its `other`."""
+    from server.transport.mcp_tools import search_answer
+
+    many = [{"value": f"part-{i}", "count": 20 - i} for i in range(12)]
+    counted = {
+        "component": {"values": many, "other_count": 5, "distinct_values": 14, "missing": 2},
+        "severity": {
+            "values": [{"value": "high", "count": 3}],
+            "other_count": 0,
+            "distinct_values": 1,
+            "missing": 0,
+        },
+        "owner": {"values": [], "other_count": 0, "distinct_values": 0, "missing": 0},
+    }
+    payload = {
+        **{name: {"results": []} for name in ("memory", "knowledge", "profile", "conversations")},
+        "facet_counts": counted,
+    }
+    out = search_answer(payload, {"query": "q"}, "team")
+    text = str(out["content"][0]["text"]).splitlines()
+    at = text.index("Facet counts (every readable item that passes the filters):")
+    shown = ", ".join(f"part-{i} {20 - i}" for i in range(10))
+    # Each field's values are fenced as data on its line (`test_untrusted_fence.py`); the
+    # two values past the first ten (10 and 9) join the answer's own other_count.
+    unfenced = [
+        re.sub(r"<<data content [0-9a-f]{8}>> (.*) <</data [0-9a-f]{8}>>", r"\1", line)
+        for line in text[at + 1 : at + 4]
+    ]
+    assert unfenced == [
+        f"  - component: {shown}; other 24; no value 2",
+        "  - severity: high 3",
+        "  - owner: none",
+    ]
+    assert out["structuredContent"]["facet_counts"]["component"] == counted["component"]
+    # An answer without counts prints no block.
+    plain = search_answer({**payload, "facet_counts": None}, {"query": "q"}, "team")
+    assert "Facet counts" not in plain["content"][0]["text"]
+
+
 @pytest.mark.parametrize("writer", ["pr-bot", "claude-code"])
 @pytest.mark.parametrize(
     "toolset", ["core", "coding", "atomic", "all", "readonly", "coding+tracker", "assistant"]
@@ -771,13 +813,14 @@ _DISPUTE_READ = " (every claim: memory.definitions.disputes)"
 
 
 def _disputed_payload(
-    *, block: bool, both_hits: bool = False, incomplete: bool = False
+    *, block: bool, both_hits: bool = False, incomplete: bool = False, claim_class: str = ""
 ) -> dict[str, Any]:
     """A `search.query` payload whose first memory hit is a definition another live
     definition disputes, with `definition/b` a hit of its own under `both_hits`.
-    `incomplete` is what each dispute object reads."""
+    `incomplete` is what each dispute object reads, `claim_class` the `source_class` of
+    each other claim."""
     from server.memory.api.models_search import MemorySearchOutput, _MemorySearchHit
-    from server.memory.app.ask.reader_render import render_reader_block
+    from server.memory.app.ask.reader_render import reader_block
     from server.memory.domain.use_guidance import (
         DefinitionDisputeDetail,
         OtherClaim,
@@ -803,6 +846,7 @@ def _disputed_payload(
             term="Active User",
             applies_to={},
             body=body,
+            source_class=claim_class,
         )
         detail = DefinitionDisputeDetail(
             state="suspected",
@@ -824,7 +868,7 @@ def _disputed_payload(
         hits.append(hit("definition/b", "ninety days", "definition/a", "thirty days"))
     memory = MemorySearchOutput(results=hits, embedding_model="test").model_dump()
     if block:
-        memory["reader_block"] = render_reader_block(hits, "q", namespace="team")
+        memory["reader_block"] = reader_block(hits, "q", namespace="team")[0]
     return {"memory": memory, "knowledge": {}, "profile": {}, "conversations": {}}
 
 
@@ -1046,18 +1090,27 @@ def test_the_text_of_a_reviewed_only_search_reads_the_validated_flag() -> None:
 _NOT_RUN_SECTIONS = ("knowledge", "profile", "conversations")
 
 
-def test_an_answer_at_another_time_counts_its_memory_hits_alone() -> None:
-    """Fails when the text of a search at another time, which reads memory alone, prints
-    a zero count for a corpus it did not read."""
+def test_an_answer_at_another_time_counts_the_sections_its_legs_searched() -> None:
+    """Fails when the text of a search at another time prints a zero count for a corpus
+    its coverage names skipped (`not_at_record_time`), or leaves out the documents it
+    searched at the record time."""
     from server.transport.mcp_tools import search_answer
 
+    skipped = {"state": "skipped", "reason": "not_at_record_time"}
+    legs = [
+        {"leg": "memory", "state": "searched"},
+        {"leg": "knowledge", "state": "searched"},
+        {"leg": "profile", **skipped},
+        {"leg": "conversations", **skipped},
+    ]
     payload = {
         **_reviewed_payload(1),
         **{name: {"results": []} for name in _NOT_RUN_SECTIONS},
-        "coverage": {"complete": True, "summary": "", "clock": "record"},
+        "coverage": {"complete": True, "summary": "", "clock": "record", "legs": legs},
     }
     out = search_answer(payload, {"query": "freeze"}, "team")
-    assert str(out["content"][0]["text"]).splitlines()[0] == "loom_search 'freeze': 1 memory hit."
+    first = str(out["content"][0]["text"]).splitlines()[0]
+    assert first == "loom_search 'freeze': 1 memory, 0 knowledge hit."
 
 
 @pytest.mark.parametrize("explain", [False, True])
@@ -1120,6 +1173,7 @@ def _rendered(
         request_id=request_id,
         listing=lambda: mcp_listing(None, None),
         reads_by_address=lambda: True,
+        fenced_structured=False,
     )
     result = SimpleNamespace(model_dump=lambda: copy.deepcopy(payload))
     return asyncio.run(_search_answer(call, result))  # type: ignore[arg-type]
@@ -1321,6 +1375,88 @@ def test_teammate_marked_hit_names_writer_and_clause(monkeypatch: pytest.MonkeyP
     # a reply holding only the caller's own marked hit has no clause
     shown, _ = lines(_marked_hits(teammate=False))
     assert shown[0] == f"{served_label.OUT_OF_DATE_PART}."
+
+
+def _listing_page(uris: list[str], cut: bool = True) -> dict[str, Any]:
+    """A `search.query` answer whose knowledge section holds a document hit for each of
+    `uris`, and names the page of the next documents when `cut`."""
+    from server.knowledge.api.models_knowledge import _SearchHit
+
+    hits = [
+        _SearchHit(
+            source_uri=uri, chunk_idx=0, content=uri, tags=[], distance=1.0, similarity=0.0
+        ).model_dump()
+        for uri in uris
+    ]
+    knowledge: dict[str, Any] = {"results": hits}
+    if cut:
+        call = {"op": "search.query", "arguments": {"page": "page/x@0"}}
+        knowledge["cut"] = {"reason": "limit", "next": call}
+    return {
+        "memory": {"results": []},
+        "knowledge": knowledge,
+        "profile": {"results": []},
+        "conversations": {"results": []},
+    }
+
+
+def test_a_listing_with_more_documents_says_which_call_lists_them() -> None:
+    """Fails when the text of a listing whose knowledge section names the page of its next
+    documents does not say so, also when the page holds no hit the agent-rule filter
+    kept, so a reader of the text alone stops early, or a section with no such page says
+    it."""
+    from server.transport.mcp_tools import KNOWLEDGE_CUT_LINE, search_answer
+
+    for uris in (["docs/a.md"], []):
+        text = search_answer(_listing_page(uris), {"query": ""}, "team")["content"][0]["text"]
+        assert text.splitlines()[-1] == KNOWLEDGE_CUT_LINE, uris
+    text = search_answer(_listing_page(["docs/a.md"], cut=False), {"query": ""}, "team")
+    assert KNOWLEDGE_CUT_LINE not in text["content"][0]["text"]
+
+
+def test_a_cut_listing_text_names_its_next_documents_while_the_cut_names_no_next() -> None:
+    """The text of a cut listing is rendered with the knowledge section's page of its next
+    documents and the reply's notes when the reply kept that page (its cut names no
+    `next`), and without the page when the cut's `next` reads past it."""
+    from server.operations.registry import OPERATIONS_BY_NAME
+    from server.transport.mcp_outcome import _kept_hits
+
+    shape = OPERATIONS_BY_NAME["search.query"].reply_shape
+    full = _listing_page(["docs/a.md", "docs/b.md"])
+    note = "search.query: cut_next_dropped (RuntimeError)"
+    knowledge = {**full["knowledge"], "results": full["knowledge"]["results"][:1]}
+    unstored = {
+        **full,
+        "knowledge": knowledge,
+        "cut": {"reason": "reply_budget", "dropped": 1},
+        "degraded": [note],
+    }
+    shown, _ = _kept_hits(full, unstored, shape)
+    assert shown["knowledge"]["cut"] == full["knowledge"]["cut"]
+    assert shown["degraded"] == [note]
+    next_call = {"op": "search.query", "arguments": {"page": "page/c@0"}}
+    parked = {
+        **full,
+        "knowledge": {"results": knowledge["results"]},
+        "cut": {"reason": "reply_budget", "dropped": 1, "next": next_call},
+    }
+    shown, _ = _kept_hits(full, parked, shape)
+    assert "cut" not in shown["knowledge"] and "degraded" not in shown
+    assert len(shown["knowledge"]["results"]) == 1
+
+
+def test_a_page_shows_every_document_it_served() -> None:
+    """A page of a listing first called with `top_k` 20 serves 20 documents, and its call
+    sends no `top_k`. Fails when its text shows fewer than the page served, so a reader of
+    the text alone skips the documents the next page continues past."""
+    from server.transport.mcp_tools import search_answer
+
+    uris = [f"docs/{n:02d}.md" for n in range(20)]
+    page = {"query": "", "page": "page/x@0", "top_k": 5}
+    text = search_answer(_listing_page(uris), page, "team")["content"][0]["text"]
+    assert all(uri in text for uri in uris)
+    first = search_answer(_listing_page(uris), {"query": "", "top_k": 5}, "team")
+    assert sum(uri in first["content"][0]["text"] for uri in uris) == 5
 
 
 def test_a_meeting_hit_names_its_turns_under_one_legend() -> None:

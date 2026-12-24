@@ -16,7 +16,7 @@ re-searched per turn), compose `profile.system_prompt()` +
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from loom.errors import LoomError
 from loom.ops import ContextDiscussion
@@ -225,6 +225,7 @@ class ContextClient:
         namespace_scope: str | None = None,
         reviewed_only: bool = False,
         include_vocabulary: bool | None = None,
+        include_per_item: bool | Literal["own"] | None = None,
         user_id: str | None = None,
         session_id: str | None = None,
         run_id: str | None = None,
@@ -263,6 +264,9 @@ class ContextClient:
             three namespaces the caller took up, each line naming its namespace
             and writer, at most 300 tokens on top of token_budget. Sent only
             when set; unset, the pack reads the deployment's default scope.
+          The pack of a person who keeps private notes about the namespace has a
+            private_notes section after memories, for them alone, on top of
+            token_budget; `only_sections=["memories"]` brings it too.
           reviewed_only: keep only memory rows that a person other than their
             writer attested at their current content. The memories, decisions
             and taken_up_memories sections are filtered; every other section is
@@ -272,9 +276,14 @@ class ContextClient:
             unfiltered.
           include_vocabulary: the "Team vocabulary" section, the terms this
             namespace's admins defined that the query names (at startup, an
-            index of every term). None follows the mode and `only_sections`;
-            True adds it and always answers `section_meta["vocabulary"]`;
-            False leaves it out. Sent only when set.
+            index of every term). None serves it in every mode unless
+            `only_sections` leaves it out; True adds it and always answers
+            `section_meta["vocabulary"]`; False leaves it out. Sent only when
+            set.
+          include_per_item: per-item content, the documents read through their own
+            access lists and the rows derived from them. Unset or False, the pack
+            serves none; "own" serves the rows you wrote; True serves all your access
+            admits. Sent only when set.
 
         Sections are assembled best-effort server-side — a failing section
         degrades to empty rather than failing the pack.
@@ -307,6 +316,8 @@ class ContextClient:
             payload["reviewed_only"] = True
         if include_vocabulary is not None:
             payload["include_vocabulary"] = include_vocabulary
+        if include_per_item is not None:
+            payload["include_per_item"] = include_per_item
         result = await self._agent.transport.post("/v1/context.pack", payload)
         if reviewed_only and "reviewed_only" in (result.get("ignored_args") or ()):
             raise LoomError(

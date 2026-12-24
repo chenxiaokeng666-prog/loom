@@ -12,12 +12,14 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from server.core.content_tag import CONTENT
+from server.core.read_envelope import AudienceEcho, AudienceInput
+from server.operations.arguments import PerItemInput
 
 
-class OrgSetModelCallsInput(BaseModel):
+class OrgSetModelCallsInput(PerItemInput, AudienceInput):
     org: str
     # False switches the org's model calls off; true switches them back on.
     enabled: bool
@@ -28,11 +30,11 @@ class OrgSetModelCallsInput(BaseModel):
     locked: bool | None = None
 
 
-class OrgModelCallsInput(BaseModel):
+class OrgModelCallsInput(PerItemInput, AudienceInput):
     org: str
 
 
-class OrgModelCallsOutput(BaseModel):
+class OrgModelCallsOutput(AudienceEcho):
     org: str
     # Whether the org's data may go to a model; true when it was never set.
     enabled: bool

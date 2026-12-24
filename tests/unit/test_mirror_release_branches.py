@@ -84,7 +84,7 @@ def test_fetch_branches_sends_refspecs_on_stdin_without_prune(monkeypatch) -> No
         )
     )
     assert n == 2
-    assert _subcommand(seen["argv"]) == ("fetch", "--stdin", "https://github.com/o/r.git")
+    assert _subcommand(seen["argv"]) == ("fetch", "--stdin", "--", "https://github.com/o/r.git")
     assert "--prune" not in seen["argv"]
     assert seen["stdin"] == b"+refs/heads/25.8:refs/heads/25.8\n+refs/heads/26.3:refs/heads/26.3\n"
     assert "tok" not in " ".join(seen["argv"]) and "GIT_CONFIG_KEY_0" in seen["env"]
@@ -154,6 +154,7 @@ def _cfg(**kw: Any) -> Any:
         "namespace": "code-x",
         "label": "o/code-x",
         "repo": "O/R",
+        "source": "config",
         "git_remote": "r",
         "git_branch": "master",
         "github_token": "",
@@ -167,14 +168,14 @@ def _cfg(**kw: Any) -> Any:
 def test_extra_fetch_runs_once_per_mirror_per_pass_and_never_fails_the_pass(monkeypatch) -> None:
     calls: list[str] = []
 
-    async def _remote(git_dir, remote, *, token="", proxy_identity=""):
+    async def _remote(git_dir, remote, *, token="", proxy_identity="", by_path=False):
         calls.append("ls-remote")
         return gitrepo.parse_ls_remote_heads(LS_REMOTE)
 
     async def _local(git_dir):
         return {"master": SHA_A, "25.8": SHA_B}
 
-    async def _fetch(git_dir, remote, branches, *, token="", proxy_identity=""):
+    async def _fetch(git_dir, remote, branches, *, token="", proxy_identity="", by_path=False):
         calls.append(f"fetch:{','.join(branches)}")
         return len(branches)
 
@@ -199,7 +200,7 @@ def test_extra_fetch_runs_once_per_mirror_per_pass_and_never_fails_the_pass(monk
     )
     assert calls == ["ls-remote", "fetch:25.8-broken-test,26.3"] and res.errors == []
 
-    async def _boom(git_dir, remote, *, token="", proxy_identity=""):
+    async def _boom(git_dir, remote, *, token="", proxy_identity="", by_path=False):
         raise gitrepo.GitError("remote down")
 
     monkeypatch.setattr(gitrepo, "remote_branches", _boom)
@@ -226,7 +227,7 @@ def test_missing_merge_sweep_walks_the_ledger_and_wraps(monkeypatch) -> None:
     async def _missing(git_dir, shas):
         return [s for s in shas if s == SHA_B]
 
-    async def _fetch(git_dir, remote, shas, *, token="", proxy_identity=""):
+    async def _fetch(git_dir, remote, shas, *, token="", proxy_identity="", by_path=False):
         fetched.append(list(shas))
         return len(shas)
 

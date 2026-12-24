@@ -59,7 +59,7 @@ def row_output(
     superseded_by: str,
     **extra: Any,
 ) -> MemoryGetOutput:
-    """`extra` carries what only memory.get computes (code links, `resolved_from`, recall
+    """`extra` carries what only memory.get computes (events, `resolved_from`, recall
     breakdown, conflict verdict)."""
     verification = _trust.verification_state(row.verified_by, row.verified_sha256, sha)
     attested = verification == "human"
@@ -99,11 +99,13 @@ def row_output(
         content_sha256=sha,
         tags=tags,
         entities=public_entities(row.entities),
+        files=list(row.files),
         recall_count=row.recall_count,
         last_recalled_at=row.last_recalled_at,
         verified_by=row.verified_by,
         actor=row.actor,
         source_class=row.source_class,
+        evidence_class=row.evidence_class,
         source_trace=trace_body(row.source_trace),
         source_resource_id=row.source_resource_id,
         **_lock.lock_state(row),

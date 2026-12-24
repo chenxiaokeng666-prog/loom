@@ -13,9 +13,18 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from server.core.content_tag import CONTENT
 from server.core.hashing import valid_unicode
 from server.core.input_bounds import ClosedModel
+from server.core.read_envelope import AudienceEcho, AudienceInput
 from server.erasure.domain.person_hash import name_tokens, strong_tokens
 from server.erasure.domain.scopes import MAX_PREVIEW_DOCUMENTS, MAX_SPEAKER_NAMESPACES
-from server.erasure.domain.speaker_match import UPSTREAM_KINDS, DocRole, Step
+from server.erasure.domain.speaker_match import (
+    ITEM_ID_FORMS,
+    UPSTREAM_KINDS,
+    DocRole,
+    Step,
+    item_id,
+    keys_items,
+)
+from server.operations.arguments import PerItemInput
 from server.operations.reply_shape import ReplyChars
 
 # How a document names the person, strongest first (`speaker_match.STRONG_BASES`, then a
@@ -84,7 +93,9 @@ class SpeakerIdentifiersInput(ClosedModel):
             default_factory=list,
             max_length=MAX_IDENTIFIERS,
             description="The person's accounts in sources that name authors by an account, each "
-            "KIND:ID as the source writes it (github:octo), at most 20. Default [].",
+            "KIND:ID as the source writes it, at most 20: a code-host login (github:octo) "
+            f"finds their change-history rows, and a user id ({', '.join(ITEM_ID_FORMS)}) "
+            "their issues, comments and pages. Default [].",
         )
     )
     left_out_slack_user_ids: list[_SlackId] = Field(
@@ -95,6 +106,11 @@ class SpeakerIdentifiersInput(ClosedModel):
         "document, though one that stores the email beside them still matches by the email, "
         "and an erasure built from the answer leaves them out. Default [].",
     )
+
+    @field_validator("upstream_ids")
+    @classmethod
+    def _upstream_ids_stored(cls, values: list[str]) -> list[str]:
+        return _stored_upstream_ids(values)
 
     @model_validator(mode="after")
     def _checked(self) -> SpeakerIdentifiersInput:
@@ -112,7 +128,6 @@ class SpeakerIdentifiersInput(ClosedModel):
                     "identifiers.speaker_names: each name has at least 3 letters, as "
                     "transcripts show it"
                 )
-        _check_upstream_ids(self.upstream_ids)
         if set(self.slack_user_ids) & set(self.left_out_slack_user_ids):
             raise ValueError(
                 "identifiers: a Slack member id is given in slack_user_ids or left out in "
@@ -121,18 +136,33 @@ class SpeakerIdentifiersInput(ClosedModel):
         return self
 
 
-def _check_upstream_ids(values: list[str]) -> None:
-    """Each value is `<kind>:<id>` of a kind a preview searches."""
+def _stored_upstream_ids(values: list[str]) -> list[str]:
+    """The values, each `<kind>:<id>` of a kind a preview searches, a user id written as its
+    kind's maps store it (`speaker_match.item_id`): the preview keys the person by that
+    form and answers it in `matched_ids`. A user id no map can store would match no one,
+    and is refused."""
+    out: list[str] = []
     for value in values:
         kind, sep, ident = value.partition(":")
-        if not sep or kind not in UPSTREAM_KINDS or not ident.strip() or not valid_unicode(value):
+        ident = ident.strip()
+        if not sep or kind not in UPSTREAM_KINDS or not ident or not valid_unicode(value):
             raise ValueError(
                 "identifiers.upstream_ids: each is KIND:ID, KIND one of "
                 f"{', '.join(UPSTREAM_KINDS)}; give a chat member id as slack_user_ids"
             )
+        if not keys_items(kind, ident):
+            out.append(value)
+        elif stored := item_id(kind, ident):
+            out.append(f"{kind}:{stored}")
+        else:
+            raise ValueError(
+                f"identifiers.upstream_ids: a user id is one of {', '.join(ITEM_ID_FORMS)}, "
+                "the id as the source's API answers it"
+            )
+    return out
 
 
-class ErasureSpeakerPreviewInput(ReplyChars):
+class ErasureSpeakerPreviewInput(ReplyChars, PerItemInput, AudienceInput):
     """Preview one person's words and items across the sources of one or more namespaces:
     the meeting, chat and issue documents and turns that match, each upstream id
     matched with the step that found it, a repository's change-history rows by the
@@ -220,7 +250,10 @@ class SpeakerUnchecked(BaseModel):
 
 
 class SpeakerMatchedId(BaseModel):
-    """One of the person's upstream ids, answered to the requester only and never stored."""
+    """One of the person's upstream ids, answered to the requester only.
+
+    The clear id is never stored: the preview record and the saga's ledger detail keep its
+    kind, hash and step."""
 
     kind: str
     id: str  # as the stored items write it
@@ -247,10 +280,10 @@ class SpeakerCodeRow(BaseModel):
 class SpeakerMirrorLine(BaseModel):
     """A mirror that keeps copies of a namespace's per-item sources.
 
-    Answered whether or not the person has items there. A person erasure leaves the
-    copies; removing the source or erasing the namespace removes them. The copies of a
-    source no longer at `mirrored` access are being retired by the switch and need no
-    action."""
+    Answered whether or not the person has items there. A person erasure erases the
+    person's words in those copies when its request includes the line (`mirrors`), and
+    leaves them otherwise. The copies of a source no longer at `mirrored` access are being
+    retired by the switch and need no action."""
 
     code: str  # the mirror's namespace
     sources: list[str]  # the namespace's sources whose copies it holds
@@ -303,12 +336,17 @@ class SpeakerQuotingDecision(BaseModel):
     frozen: bool
     frozen_by: str = ""  # pinned | attested | edited | outcome | restored
     source_uri: str = ""
+    # `imported` or `external` for a decision copied from outside Loom, whose outcome MCP
+    # fences as data; '' otherwise.
+    source_class: str = ""
 
 
 class SpeakerNamingDecision(BaseModel):
     memory_id: str
     namespace: str
     outcome: Annotated[str, CONTENT]
+    # As `SpeakerQuotingDecision.source_class`.
+    source_class: str = ""
 
 
 class SpeakerPreviewNamespace(BaseModel):
@@ -336,7 +374,7 @@ class SpeakerPreviewNamespace(BaseModel):
     mirrors: list[SpeakerMirrorLine] = Field(default_factory=list)
 
 
-class ErasureSpeakerPreviewOutput(BaseModel):
+class ErasureSpeakerPreviewOutput(AudienceEcho):
     namespaces: list[SpeakerPreviewNamespace]
     # The preview record's id: the erasure request names it, with only the edits of the
     # selection; a request for a record more than 89 days old answers preview_stale.

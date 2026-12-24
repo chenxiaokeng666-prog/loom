@@ -32,7 +32,7 @@ PG_SITES: dict[tuple[str, str], str] = {
     ("memory/store/pg_memory.py", "redact"): (
         "liveness-neutral: a redaction scrubs a head's text and keeps its tombstoned_at"
     ),
-    ("memory/store/pg_content_keys.py", "_write_sealed"): (
+    ("core/content_keys.py", "_update"): (
         "liveness-neutral: the boot seal rewrites a head's row in place, sealed"
     ),
     ("cli/authority_mover.py", "copy_scope"): (
@@ -50,7 +50,7 @@ PG_SITES: dict[tuple[str, str], str] = {
         "covered by the recount: the pre-copy Postgres serves no write"
     ),
     ("core/authority_copy.py", "forget_summaries"): "the journal floor, no head table",
-    ("erasure/store/steps_pg.py", "scrub_pg_document_people"): (
+    ("erasure/store/steps_pg.py", "_document_heads_page"): (
         "liveness-neutral: a user's erasure rewrites the names in a head's people columns"
         " and keeps its deleted flag"
     ),
@@ -114,7 +114,7 @@ def test_every_postgres_head_write_applies_its_usage_change() -> None:
         ("memory/store/pg_memory.py", "_write"),
         ("memory/store/pg_memory.py", "delete_pg_memory_keys"),
         ("knowledge/store/pg_documents.py", "commit"),
-        ("knowledge/store/pg_documents.py", "drop_unbacked"),
+        ("knowledge/store/pg_documents.py", "drop_purged"),
         ("knowledge/store/pg_documents.py", "drop_version"),
         ("erasure/store/steps_pg.py", "_erase_page"),
         ("erasure/store/steps_pg.py", "_erase_knowledge_once"),

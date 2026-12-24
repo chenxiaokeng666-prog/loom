@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from server.code.app.index.compiler_tier import (
+    capped_heap_mb,
     checkout_fetch_args,
     compiler_target,
     fetch_timeout_s,
@@ -53,7 +54,7 @@ from server.code.app.index.compiler_tier import (
     run_harness,
     run_tier,
 )
-from server.code.app.index.gitrepo import auth_env, communicate_or_kill, git_config_env
+from server.code.app.index.gitrepo import auth_env, communicate_or_kill, git_args, git_config_env
 from server.code.app.index.sandbox import tool_mounts
 from server.code.app.index.typescript_dependencies import (
     LOCKFILES,
@@ -221,7 +222,9 @@ def _harness_env(
         "DELTA_OUT": str(delta_path),
         "SCIP_TYPESCRIPT": str(binary),
         "SCIP_TS_PATHS": "1" if paths else "0",
-        "NODE_HEAP_MB": str(settings.code_scip_ts_node_heap_mb),
+        "NODE_HEAP_MB": str(
+            capped_heap_mb(settings.code_scip_ts_node_heap_mb, "LOOM_CODE_SCIP_TS_NODE_HEAP_MB")
+        ),
         "HOME": str(Path.home()),
     }
     if projects:
@@ -237,7 +240,7 @@ async def _lockfile_changed(checkout: Path, base: str, head: str) -> bool:
         "git",
         "-C",
         str(checkout),
-        "diff",
+        *git_args("diff"),
         "--name-only",
         "--no-renames",
         base,

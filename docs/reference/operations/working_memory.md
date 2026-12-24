@@ -24,7 +24,7 @@ Append text to a working-memory block, creating it when missing.
 | `run_id` | `str` | `'-'` | The agent run (task scope) the call belongs to; `'-'` for none. |
 | `block_key` | `str` | `'scratchpad'` | The block to append to; a missing block is created with the default size cap. |
 | `addition` | `str` | required | Text added at the end of the block. |
-| `separator` | `str` | `'\n'` | Put between the existing text and `addition`; unused when the block is new. |
+| `separator` | `str` | `'\n'` | Put between the existing text and `addition`; unused when either is empty. |
 
 | Output field | Type | Meaning |
 | --- | --- | --- |
@@ -63,7 +63,11 @@ Fetch one working-memory block by key.
 
 | Input field | Type | Default | Meaning |
 | --- | --- | --- | --- |
+| `audience` | `str \| None` | `None` | Who will read the answer: group:&lt;id>, everyone, public or user:&lt;person>; serves only what both you and they may read |
 | `reply_chars` | `int \| None` | `None` | At most this many characters in the reply. |
+| `reply_offset` | `int \| None` | `None` | Sent by a `cut.next`, never set by a caller: the positions of the answer earlier pages served, the characters of its lead or text field, then its items. |
+| `reply_item_offset` | `int \| None` | `None` | Sent by a `cut.next`, never set by a caller: the characters of a cut item earlier pages served. |
+| `reply_set` | `str \| None` | `None` | Sent by a `cut.next`, never set by a caller: the digest of what the first page read, 32 hex characters, so a later page that reads something else says so in `set_changed`. |
 | `org` | `str` | required | The tenant (first element of the identity tuple). |
 | `namespace` | `str` | required | The namespace the op reads or writes. |
 | `agent` | `str` | required | The writing or reading agent; `'-'` or `'*'` means any agent where the op allows it. |
@@ -71,9 +75,11 @@ Fetch one working-memory block by key.
 | `session_id` | `str` | `'-'` | The session or conversation the row belongs to; `'-'` for none. |
 | `run_id` | `str` | `'-'` | The agent run (task scope) the call belongs to; `'-'` for none. |
 | `block_key` | `str` | `'scratchpad'` | The block to read, within the caller's (agent, user, session, run) scope. |
+| `include_per_item` | `bool \| Literal['own'] \| None` | `None` | Per-item content (a mirrored document, a row derived from one): false serves none, "own" the rows you wrote, true all your access admits; unset, your own rows on a bulk read, none on a recall read, all your access admits on any other. |
 
 | Output field | Type | Meaning |
 | --- | --- | --- |
+| `audience` | `str \| None` | The audience the answer was served for, as sent (lower-cased); left out when none was sent, so an answer for the caller alone, or a model nested in another answer, carries no such key. |
 | `found` | `bool` | False when the scope holds no live block under this key; the rest is then defaults. |
 | `block_key` | `str` | Echo of the block's key. |
 | `content` | `str` | The block's text; empty when not found. |
@@ -90,7 +96,11 @@ Render working-memory blocks as XML or markdown. context.pack already includes t
 
 | Input field | Type | Default | Meaning |
 | --- | --- | --- | --- |
+| `audience` | `str \| None` | `None` | Who will read the answer: group:&lt;id>, everyone, public or user:&lt;person>; serves only what both you and they may read |
 | `reply_chars` | `int \| None` | `None` | At most this many characters in the reply. |
+| `reply_offset` | `int \| None` | `None` | Sent by a `cut.next`, never set by a caller: the positions of the answer earlier pages served, the characters of its lead or text field, then its items. |
+| `reply_item_offset` | `int \| None` | `None` | Sent by a `cut.next`, never set by a caller: the characters of a cut item earlier pages served. |
+| `reply_set` | `str \| None` | `None` | Sent by a `cut.next`, never set by a caller: the digest of what the first page read, 32 hex characters, so a later page that reads something else says so in `set_changed`. |
 | `org` | `str` | required | The tenant (first element of the identity tuple). |
 | `namespace` | `str` | required | The namespace the op reads or writes. |
 | `agent` | `str` | required | The writing or reading agent; `'-'` or `'*'` means any agent where the op allows it. |
@@ -100,9 +110,11 @@ Render working-memory blocks as XML or markdown. context.pack already includes t
 | `block_keys` | `list[str]` | *(computed)* | Only these blocks (at most 20); empty = every live block in the scope. |
 | `format` | `Literal['xml', 'markdown']` | `'xml'` | `xml` wraps each block in a `<working-memory block=...>` tag; `markdown` puts it under a `## <block_key>` heading. |
 | `limit` | `int` | `20` | At most this many blocks, in `block_key` order (1-100). |
+| `include_per_item` | `bool \| Literal['own'] \| None` | `None` | Per-item content (a mirrored document, a row derived from one): false serves none, "own" the rows you wrote, true all your access admits; unset, your own rows on a bulk read, none on a recall read, all your access admits on any other. |
 
 | Output field | Type | Meaning |
 | --- | --- | --- |
+| `audience` | `str \| None` | The audience the answer was served for, as sent (lower-cased); left out when none was sent, so an answer for the caller alone, or a model nested in another answer, carries no such key. |
 | `rendered` | `str` | The blocks as one text in the chosen `format`; empty when the scope has none. |
 | `blocks` | `list[WorkingMemoryBlock]` | The rendered blocks with their size caps and versions, in `block_key` order. |
 | `block_count` | `int` | How many blocks were rendered. |

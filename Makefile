@@ -1,4 +1,4 @@
-.PHONY: bootstrap dev dev-cloud down down-all migrate migrate-status migrate-dry schema-dump schema-check bench-matrix server frontend-build frontend-dev init onboard test test-unit test-integration test-integration-lite test-sdk-adapters test-mixed-version write-shapes write-parity test-unit-cov ingest bench bench-quick bench-algorithm-gate bench-capture-precision bench-quality-gate bench-revision bench-revision-dry bench-raw-vs-extracted bench-code-intel-dry bench-code-portability-dry bench-code-intel bench-code-legs bench-clickgap-replay bench-living-docs lint format format-check typecheck mypy-gate install clean bench-clickgap-golden check-alerts
+.PHONY: bootstrap dev dev-cloud down down-all migrate migrate-status migrate-dry schema-dump schema-check bench-matrix server frontend-build frontend-dev init onboard test test-unit test-integration test-integration-lite test-sdk-adapters test-mixed-version write-shapes write-parity previous-release test-unit-cov ingest bench bench-quick bench-algorithm-gate bench-capture-precision bench-quality-gate bench-revision bench-revision-dry bench-raw-vs-extracted bench-code-intel-dry bench-code-portability-dry bench-code-intel bench-code-legs bench-clickgap-replay bench-living-docs lint format format-check typecheck mypy-gate install clean bench-clickgap-golden check-alerts
 
 # Interpreter for the python-invoking targets: the local .venv, which CI also
 # builds from uv.lock (`uv sync --locked`).
@@ -14,9 +14,10 @@ BENCH_PYTHON = PYTHONPATH=$(CURDIR)$(if $(PYTHONPATH),:$(PYTHONPATH)) $(PYTHON)
 # Create the two gitignored files a fresh clone lacks but the dev stack needs:
 # .env (compose env_file) and the ClickHouse named-collections config (a bind
 # mount), and give an .env without one an extractor token. Idempotent — only
-# fills what's missing, so it's safe as a dev prereq.
+# fills what's missing, so it's safe as a dev prereq. An auth-on .env without a
+# sealing root gets how to set one on stderr, and no failure: `make down` needs this.
 bootstrap:
-	@PYTHONPATH="$(CURDIR)" python3 -c 'from pathlib import Path; from server.cli.up import bootstrap; [print("✓ " + line) for line in bootstrap(Path.cwd(), ".env")]'
+	@PYTHONPATH="$(CURDIR)" python3 -c 'import sys; from pathlib import Path; from server.cli.up import bootstrap; created, refusal = bootstrap(Path.cwd(), ".env"); [print("✓ " + line) for line in created]; refusal and print("! " + refusal, file=sys.stderr)'
 
 # Local evaluation stack — Loom and its document extractor built from this
 # checkout + the bundled ClickHouse (compose.yaml with the
@@ -153,6 +154,7 @@ test-integration:
 LITE_IT_ARGS = tests/integration -q -n auto \
 	--ignore=tests/integration/test_mirror_checked_search_http.py \
 	--ignore=tests/integration/test_mirror_checked_list_http.py \
+	--ignore=tests/integration/test_per_item_reads.py \
 	--ignore=tests/integration/test_cross_principal_leakage.py \
 	--ignore=tests/integration/test_read_scope_isolation.py
 test-integration-lite:
@@ -207,6 +209,12 @@ test-mixed-version:
 # memory.search reads a hit's code links only where one is configured.
 write-shapes:
 	LOOM_UPDATE_WRITE_SHAPES=1 $(PYTHON) -m pytest tests/integration/test_write_statement_shapes.py -q
+
+# Rewrites tests/fixtures/previous_release.json from the release tags' trees: the highest
+# version each first-party client was released at, which fixes its per-item entry
+# (server/core/client_build.py). By hand only, never in CI, so the entries stay fixed.
+previous-release:
+	$(PYTHON) scripts/release/previous_release.py
 
 # Write latency of the working tree against BASE (default the merge base with
 # origin/main), per op and mode, under each storage authority or the one AUTHORITY
@@ -561,7 +569,7 @@ check-alerts:
 	$(PYTHON) -m scripts.gates.alerts_promtool
 
 install:
-	pip install -e ".[dev]"
+	pip install -e ".[dev,local-embedder]"
 
 clean: down-all
 	find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true

@@ -27,7 +27,7 @@ from server.core.invisible_chars import strip_invisible
 from server.core.listed_names import quoted_name
 from server.knowledge.api.models_legal_holds import HoldTargetInput
 from server.memory.api.models_apply import ApplyTarget
-from server.observability.audit import is_credential
+from server.observability.audit import is_credential, marks_credential
 from server.operations.arguments import IDENTITY_KEYS
 from server.operations.base import EXAMPLE_HIDDEN
 from server.operations.registry import OPERATIONS_BY_NAME
@@ -703,9 +703,9 @@ def test_a_call_too_long_to_show_is_not_read_to_its_end(monkeypatch: pytest.Monk
 
     def _named(name: str) -> bool:
         read.append(name)
-        return is_credential(name)
+        return marks_credential(name)
 
-    monkeypatch.setattr("server.transport.arg_feedback.is_credential", _named)
+    monkeypatch.setattr("server.transport.arg_feedback.marks_credential", _named)
     op = probe("probe.rotate", _RotateInput, _RotateOutput, _never_run)
     config = {f"k{n}": n for n in range(5_000)}
     arguments = {**IDENT, "password": _SECRET, "config": config}
@@ -722,9 +722,9 @@ def test_a_name_longer_than_an_example_is_not_read(monkeypatch: pytest.MonkeyPat
 
     def _named(name: str) -> bool:
         read.append(name)
-        return is_credential(name)
+        return marks_credential(name)
 
-    monkeypatch.setattr("server.transport.arg_feedback.is_credential", _named)
+    monkeypatch.setattr("server.transport.arg_feedback.marks_credential", _named)
     op = probe("probe.rotate", _RotateInput, _RotateOutput, _never_run)
     arguments = {**IDENT, "password": _SECRET, "config": {"aB" * 161: _SECRET}}
     with pytest.raises(ValidationError) as refused:
@@ -754,8 +754,7 @@ def test_the_example_keeps_a_value_that_is_no_credential() -> None:
     assert masked(model, kept) == kept
 
 
-# A key as long as an error's path holds one, of the characters whose escaped forms are
-# the longest, with a line break.
+# A key of the characters whose escaped forms are the longest, with a line break.
 _WIDE_KEY = "\U0001f600" * 63 + "\n"
 
 
@@ -780,7 +779,7 @@ _WIDE_KEY = "\U0001f600" * 63 + "\n"
         "a-printable-key",
         "a-line-break-in-a-key",
         "a-line-break-in-the-message",
-        "a-key-at-its-length-bound",
+        "a-key-of-wide-characters",
         "a-message-that-cannot-be-listed",
         "a-key-that-renders-as-nothing",
         "a-message-that-renders-as-nothing",

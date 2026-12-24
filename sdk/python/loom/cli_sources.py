@@ -1,6 +1,7 @@
 """`loom sources`: one source's retention and exclusion rules, read, previewed, confirmed
 and cancelled, its held values listed, released or purged, a Zoom source's recording links
-turned on or off, and a Slack source's opt-out reaction set or cleared.
+turned on or off, a Slack source's opt-out reaction set or cleared, and the catalogue's
+cards printed with their lint findings.
 
   loom sources show --namespace legal --name board-calls
   loom sources retention --namespace legal --name board-calls --retention-days 30 --dry-run
@@ -13,15 +14,16 @@ turned on or off, and a Slack source's opt-out reaction set or cleared.
   loom sources links --namespace legal --name board-calls --on
   loom sources optout-reaction --namespace eng --name eng-chat --reaction no_entry_sign \\
       --confirm eng-chat
+  loom sources catalog --namespace eng --lint
 
 Signs in with the `loom login` session (pip install clickhouse-loom). `show` prints what the
-caller may read of the source; every other command needs a namespace admin. A change that
-deletes stored documents is previewed first and confirmed with the source's name and the
-preview's hash; turning recording links on and setting an opt-out reaction are confirmed
-with the source's name. Adding a
-source, its items or channels, and letting an excluded document back in are the server
-CLI's `loom knowledge source` (in the server package and image; it reaches a remote server
-with --server-url and a minted token).
+caller may read of the source, and `catalog` the cards of the sources the caller reads;
+every other command needs a namespace admin. A change that deletes stored documents is
+previewed first and confirmed with the source's name and the preview's hash; turning
+recording links on and setting an opt-out reaction are confirmed with the source's name.
+Adding a source, its items or channels, and letting an excluded document back in are the
+server CLI's `loom knowledge source` (in the server package and image; it reaches a remote
+server with --server-url and a minted token).
 """
 
 from __future__ import annotations
@@ -36,7 +38,7 @@ from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any, Final, TextIO
 
-from loom import cli_output, cli_source_held, cli_source_rules
+from loom import cli_catalog, cli_output, cli_source_held, cli_source_rules
 from loom.cli_curator import _line, _session_options
 from loom.cli_docs import CLI_TEXT, docs_session, on_terminal
 from loom.cli_holds import cause_words
@@ -54,6 +56,7 @@ KIND_NOUNS: Final[Mapping[str, str]] = MappingProxyType(
         "gdrive": "Google Drive",
         "notion": "Notion",
         "linear": "Linear",
+        "github": "GitHub issues",
     }
 )
 # Item types as a count names them: (one, many).
@@ -62,6 +65,7 @@ TYPE_NOUNS: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
         "meeting_transcript": ("meeting transcript", "meeting transcripts"),
         "slack_thread": ("Slack thread", "Slack threads"),
         "slack_channel_day": ("Slack channel day", "Slack channel days"),
+        "issue_thread": ("issue", "issues"),
         "other_document": ("document", "documents"),
     }
 )
@@ -75,6 +79,7 @@ KEPT_WHILE: Final[Mapping[str, str]] = MappingProxyType(
         "slack": "while Slack has them",
         "notion": "while Notion has them",
         "linear": "while Linear has them",
+        "github": "while GitHub has them",
     }
 )
 # What a recording source that follows the store keeps, after "kept".
@@ -164,7 +169,7 @@ def add_parser(sub: Any) -> None:
     p = sub.add_parser(
         "sources",
         help="one source's retention, exclusion rules and held values, previewed and "
-        "confirmed, and a Zoom source's links",
+        "confirmed, a Zoom source's links, and the catalogue's cards",
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -247,6 +252,7 @@ def add_parser(sub: Any) -> None:
     _add_optout_reaction(cmds)
     cli_source_rules.add_parser(cmds, _common)
     cli_source_held.add_parser(cmds, _common)
+    cli_catalog.add_parser(cmds)
 
 
 def _add_optout_reaction(cmds: Any) -> None:
@@ -310,8 +316,8 @@ def _change_counts(change: Mapping[str, Any], kind: str) -> str:
 
 def retention_clause(days: object, scope: object, kind: str) -> str:
     """`30 days after the meeting`, or `none`: counted from the kind's item time, a
-    meeting's start on a recording source and a file's or page's last change elsewhere
-    (a Meet transcript in Drive included)."""
+    meeting's start on a recording source, an issue's last change on a GitHub one and a
+    file's or page's last change elsewhere (a Meet transcript in Drive included)."""
     if not isinstance(days, int) or days <= 0:
         return "none"
     span = _plural(days, "day")
@@ -319,6 +325,8 @@ def retention_clause(days: object, scope: object, kind: str) -> str:
         return f"{span} after the meeting"
     if kind == "slack":
         return f"{span} after the conversation"
+    if kind == "github":
+        return f"{span} after the issue's last change"
     if scope == "discussions":
         return f"{span} after each document's last change, for meeting transcripts"
     return f"{span} after each document's last change"
@@ -1053,6 +1061,8 @@ async def _optout_confirmed(
 
 def run(args: argparse.Namespace, base_url: str | None) -> int:
     """Run `loom sources`."""
+    if args.sources_cmd == "catalog":
+        return cli_catalog.run(args, base_url)
     if args.sources_cmd == "rules":
         return cli_source_rules.run(args, base_url)
     if args.sources_cmd == "held":

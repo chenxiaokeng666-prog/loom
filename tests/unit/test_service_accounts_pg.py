@@ -27,6 +27,7 @@ import pytest
 from fastapi import HTTPException
 
 from server.auth import (
+    bot_flags,
     machines,
     pg_machines,
     pg_revocation,
@@ -139,6 +140,7 @@ def _bot(**row: Any) -> machines.Machine:
         "max_agents": 1000,
         "max_access_token_s": 3600,
         "platform_admin": False,
+        **bot_flags.to_row(bot_flags.NO_FLAGS),
         **row,
     }
     return bot  # type: ignore[return-value]
@@ -740,7 +742,7 @@ async def test_a_write_stores_the_creator_lowered_and_a_persons_tokens_are_read_
         return [{"sa_subject": "sa:ci-1"}]
 
     monkeypatch.setattr(mode_steps, "_passed", {pg_service_accounts.STEP})
-    monkeypatch.setattr(pg, "execute", execute)
+    monkeypatch.setattr(pg, "execute_in_transaction", execute)
     monkeypatch.setattr(pg, "fetch", fetch)
     await pg_service_accounts.upsert(_account(created_by="JOSÉ@x.io"))
     assert await pg_service_accounts.inheriting_tokens("acme", "José@X.io", 5) == ["sa:ci-1"]
@@ -1126,7 +1128,19 @@ def test_a_bot_command_refuses_in_one_line_until_the_step_passed(
         max_agents=1000,
         max_access_token_ttl=3600,
         platform_admin=False,
+        read_only=False,
+        grants_only=None,
+        acting_for="attribution",
+        require_audience=False,
+        delegation="",
+        redirect_uri=[],
+        reads_as=[],
+        dry_run=False,
+        audience_groups=[],
+        companion_writer="",
+        declares_derivation=False,
         replace=False,
+        clear_flags=False,
     )
     assert dispatch._dispatch(args) == 2
     err = capsys.readouterr().err.strip().splitlines()

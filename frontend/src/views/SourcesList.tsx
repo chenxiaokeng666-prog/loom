@@ -25,7 +25,7 @@
  * use. The counts are information only; the one thing a row waits for a person to confirm
  * is the loss a held retirement keeps back.
  */
-import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useId, useReducer, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Badge, type BadgeState } from "@clickhouse/click-ui/Badge";
 import { Button } from "@clickhouse/click-ui/Button";
@@ -61,6 +61,7 @@ import {
   canReadAgain,
   channelName,
   channelStatusWords,
+  miningPending,
   slackChannelsOf,
   slackErrorShown,
   slackFollowLine,
@@ -70,14 +71,18 @@ import {
   PRIVACY_AND_RETENTION,
   PROFILE_CHANGED,
   rateLimitLine,
+  readsPeople,
   retentionLine,
   retentionSummary,
   takesControls,
   typedCounts,
+  revocationLine,
+  revokedSourceLines,
   silentLine,
   sourceActions,
   SYNC_OFF,
   syncBadge,
+  TIP_LINE_STATUSES,
   waitingNote,
   syncCounts,
   syncRequestWords,
@@ -87,6 +92,8 @@ import {
   unconvertedDetail,
   withheldSourcesWords,
   workerKind,
+  extractorListing,
+  type ExtractorDefault,
   type KnowledgeSource,
   type PendingChange,
   type PlaceNoun,
@@ -122,7 +129,8 @@ import { Tip } from "../components/ui/Tooltip";
 import { ListState } from "../components/ui/ListState";
 import { RowMenu, type RowMenuItem } from "../components/ui/RowMenu";
 import type { SourceDestinations } from "./SourceDestination";
-import { SourcesTabs } from "./SourcesTabs";
+import type { WhoAdds } from "./Catalogue";
+import { SourcesTabs, sourcesTabOf } from "./SourcesTabs";
 import { sourceColumns } from "../lib/sourceColumns";
 import { docsUrl } from "../lib/docsLinks";
 
@@ -206,17 +214,23 @@ type State =
   | {
       kind: "ready";
       sources: KnowledgeSource[];
+      /** The reference extractors the server ships; absent from an older server. */
+      extractorDefaults?: ExtractorDefault[] | null;
       enabled: boolean;
       accepts: boolean;
       selfService: boolean;
       /** A slack source may read private channels of a restricted place here. */
       slackPrivateChannels: boolean;
+      /** A tracker source may keep its private teams for each team's members here. */
+      linearPrivateTeamMembers: boolean;
       /** How many sources are silent or lost their copies this week, in words; "" for none. */
       copyCounts: string;
       /** How many sources have withheld copies, in words; "" for none. */
       withheld: string;
       /** How many sources hold a retirement, in words; "" for none. */
       held: string;
+      /** The purges of sources no longer listed, a line each. */
+      revoked: string[];
     }
   | { kind: "absent" }
   | { kind: "refused" }
@@ -309,6 +323,7 @@ function SourceRow({
   // Its copies are still served: the line says for how long nobody verified them. The
   // withheld line says the same and more.
   const silent = assigned && !withheld ? silentLine(s.sync, s.created_at) : "";
+  const revocation = revocationLine(s.sync);
   // Its own rhythm is slower than a copy bound: every copy goes between two turns.
   const outside = assigned ? outsideBound(s.sync) : "";
   const privateSync = detailsHidden(s) || worker;
@@ -322,14 +337,20 @@ function SourceRow({
   // than 26 hours late. The follow times themselves are in its details.
   const limit = privateSync ? "" : rateLimitLine(s.sync);
   const slack = s.kind === "slack" && !privateSync;
-  const stoppedChannels = slack ? slackChannelsOf(s).filter((c) => c.status !== "ok") : [];
+  const stoppedChannels = slack ? slackChannelsOf(s).filter((c) => c.status !== "ok" && !miningPending(c)) : [];
   const channelLine = stoppedChannels.length
     ? `${channelStatusWords(stoppedChannels[0].status, channelName(stoppedChannels[0]))}${stoppedChannels.length > 1 ? ` +${stoppedChannels.length - 1} more` : ""}`
     : "";
   const follow = slack ? slackFollowLine(s.sync) : null;
   const waiting = waitingNote(s);
+  // A native row whose status names its remedy shows the badge's tip, never the raw error,
+  // which is a code or the upstream's words.
+  const tipLine = !assigned && !privateSync && TIP_LINE_STATUSES.has(s.sync.status) ? badge.tip : "";
   const errorShown =
-    !!s.sync.error && s.sync.status !== "ok" && (s.kind !== "slack" || slackErrorShown(s.sync, stoppedChannels));
+    !tipLine &&
+    !!s.sync.error &&
+    s.sync.status !== "ok" &&
+    (s.kind !== "slack" || slackErrorShown(s.sync, stoppedChannels));
   // Its retention, each confirmed change that deletes documents once its hour has passed
   // (an admin stops one from here), and the documents in scope that have no date.
   // With none and no deletion pending, what keeps its documents, on a source whose copies
@@ -344,7 +365,12 @@ function SourceRow({
   // Answered to a namespace admin alone: the deletions of its documents that wait on holds,
   // and a recording source's Zoom check, with what to do next.
   const deferred = waitingDeletions(s.deferred_deletions, s.kind);
-  const storeLine = admin && s.kind === "recording" ? storeCheckRowLine(s.store_check, s.follow_store === true) : null;
+  // A source that reads people's meetings takes no check: one left from its meeting ids
+  // offers nothing.
+  const storeLine =
+    admin && s.kind === "recording" && !readsPeople(s.config)
+      ? storeCheckRowLine(s.store_check, s.follow_store === true)
+      : null;
   // Answered to a namespace admin alone, for an assigned source: copies withheld for a
   // stale access list, documents not stored without one, and those the worker kept back.
   const access = assigned ? accessCountsLine(s) : "";
@@ -360,7 +386,7 @@ function SourceRow({
           {/* Channels the follow item found that wait for their notice, apart from the
               sync badge, which keeps its status. */}
           {waiting && <Badge text={waiting} state="warning" size="sm" />}
-          {/* Every reader of the place is answered whether a worker source is paused. */}
+          {/* Every reader of the place is answered whether a source is paused. */}
           {s.paused === true && <Badge text="Paused" state="neutral" size="sm" />}
           {/* Some copies may hold what the earlier field profile let leave until a full pass. */}
           {assigned && s.sync.profile_changed === true && <Badge text={PROFILE_CHANGED} state="info" size="sm" />}
@@ -562,11 +588,13 @@ function SourceRow({
           </div>
         )}
         {waits && <div className="text-xs text-text-muted break-words">{waits}</div>}
+        {tipLine && <div className="text-xs text-text-muted break-words">{tipLine}</div>}
         {held && <div className="text-xs text-text-muted break-words">{held}</div>}
         {expired && <div className="text-xs text-text-muted break-words">{expired}</div>}
         {withheld && <div className="text-xs text-text-muted break-words">{withheld}</div>}
         {outside && <div className="text-xs text-text-muted break-words">{outside}</div>}
         {silent && <div className="text-xs text-text-muted break-words">{silent}</div>}
+        {revocation && <div className="text-xs text-text-muted break-words">{revocation}</div>}
         {channelLine && <div className="text-xs text-text-muted break-words">{channelLine}</div>}
         {limit && <div className="text-xs text-text-muted break-words">{limit}</div>}
         {follow?.behind && <div className="text-xs text-warn break-words">{follow.text}</div>}
@@ -661,6 +689,9 @@ function ScopedSourcesList({
   // every render; a repository card's list has no section and ignores the key.
   const sourcesParam = useUrlParam("sources");
   const open = !!section && sourcesParam === "open";
+  // The panel's open tab: its Sources tab shows this list, and a switch draws it again.
+  const onSourcesTab = sourcesTabOf(useUrlParam("sources_tab")) === "sources";
+  const [, tabMoved] = useReducer((n: number) => n + 1, 0);
   const phone = useMedia(PHONE_QUERY);
   const listFocus = useRef<HTMLElement>(null);
   const [nonce, setNonce] = useState(0);
@@ -693,10 +724,11 @@ function ScopedSourcesList({
   useEffect(() => {
     if (connection) requestAnimationFrame(() => connectionNote.current?.querySelector("a")?.focus());
   }, [connection]);
-  // Details is a read: any reader may open it. `channels`: opened from "Read a channel
-  // again…", with the focus on the Channels heading.
+  // Details is a read: any reader may open it. Where its focus goes: `channels`, opened
+  // from "Read a channel again…", on the Channels heading; `waiting`, opened from the
+  // mining switch's answer, on the channels waiting for the mining notice.
   const [details, setDetails] = useState<string | null>(null);
-  const [detailsChannels, setDetailsChannels] = useState(false);
+  const [detailsFocus, setDetailsFocus] = useState<"" | "channels" | "waiting">("");
   // The person's own worker accounts, in the Library's section: the entry shows once the
   // server answered `ok` to a one-row read, whatever the caller may add here, since the
   // server decides who may hold an account. A refusal, a deployment with no source worker,
@@ -714,6 +746,13 @@ function ScopedSourcesList({
     setConnection(null);
     setReading(true);
     setNonce((n) => n + 1);
+  };
+  // Edit items closed: the list is read again, as its save may have changed the items.
+  const closeEdit = () => {
+    setActing(null);
+    setReloadingItems(true);
+    setItemsStale(true);
+    reload();
   };
 
   // Signing in again after an ended session reads the list again, so a read the session's
@@ -734,13 +773,16 @@ function ScopedSourcesList({
         setState({
           kind: "ready",
           sources: r.sources,
+          extractorDefaults: r.extractor_defaults,
           enabled: r.enabled,
           accepts: r.accepts_sources !== false,
           selfService: r.self_service !== false,
           slackPrivateChannels: r.slack_private_channels === true,
+          linearPrivateTeamMembers: r.linear_private_team_members === true,
           copyCounts: copyCountsLine(r.copy_counts),
           withheld: withheldSourcesWords(r.copy_counts),
           held: absentHeldSourcesWords(r.sources),
+          revoked: revokedSourceLines(r.revoked_sources),
         });
       } catch (e) {
         if (!live()) return;
@@ -910,7 +952,7 @@ function ScopedSourcesList({
         label: "Read a channel again…",
         icon: "refresh",
         onSelect: () => {
-          setDetailsChannels(true);
+          setDetailsFocus("channels");
           setDetails(s.name);
         },
       });
@@ -1010,12 +1052,13 @@ function ScopedSourcesList({
   const nothingToShow = (closedAndEmpty || nothingForReader) && !accountsEntry && !returned;
   const toggleHidden = nothingToShow || loading || failedForReader;
   const hidden = !!section && !open && toggleHidden;
-  // Asked once, when the Library's section is open and its list is read: a Library load
-  // with the section closed reads nothing more, a repository card's list (no section) never
-  // asks, and a link that opens the section (`?sources=open`) reads the accounts of an
-  // empty place too. An ended session asks nothing; signing in again asks, so a section
-  // opened in between is not left without its entry.
-  const drawn = state.kind === "ready" && !!section && open;
+  // Asked once, when the Library's section is open on its Sources tab and its list is read:
+  // a Library load with the section closed or on another tab reads nothing more, a
+  // repository card's list (no section) never asks, and a link that opens the section
+  // (`?sources=open`) reads the accounts of an empty place too. An ended session asks
+  // nothing; signing in again asks, so a section opened in between is not left without its
+  // entry.
+  const drawn = state.kind === "ready" && !!section && open && onSourcesTab;
   const probed = useRef(false);
   useAbortableEffect(
     async (signal, live) => {
@@ -1068,6 +1111,12 @@ function ScopedSourcesList({
         </p>
       )}
       {state.kind === "ready" && state.copyCounts && <p className="text-xs text-text-muted">{state.copyCounts}</p>}
+      {state.kind === "ready" &&
+        state.revoked.map((line) => (
+          <p key={line} className="text-xs text-text-muted break-words">
+            {line}
+          </p>
+        ))}
       {state.kind === "ready" && state.sources.length > 0 && (
         <ul
           ref={rows}
@@ -1085,7 +1134,7 @@ function ScopedSourcesList({
               admin={manageable}
               idle={!blocked}
               onOpen={() => {
-                setDetailsChannels(false);
+                setDetailsFocus("");
                 setDetails(s.name);
               }}
               onMenu={askPlacement}
@@ -1139,15 +1188,21 @@ function ScopedSourcesList({
             noun={place.noun}
             caller={caller}
             holdFacts={holdFacts}
-            // The row is read again for its count, and the page that lists the place's
-            // documents is told: an exclusion retired a copy it may show.
+            // The row is read again for its count and its extractors, and the page that
+            // lists the place's documents is told: an exclusion retired a copy it may show.
             onChanged={() => {
               reload();
               onExclusionsChanged?.();
             }}
             onShowDocuments={onShowDocuments}
-            focusChannels={detailsChannels}
+            focusChannels={detailsFocus === "channels"}
+            focusWaiting={detailsFocus === "waiting"}
             siblings={state.kind === "ready" ? state.sources.map((s) => s.name) : []}
+            listed={
+              state.kind === "ready"
+                ? extractorListing({ sources: state.sources, extractor_defaults: state.extractorDefaults }, details)
+                : undefined
+            }
             onClose={() => setDetails(null)}
           />
         </Suspense>
@@ -1156,7 +1211,12 @@ function ScopedSourcesList({
         <Suspense fallback={null}>
           <AddSourceToDestination
             org={org}
-            opened={{ namespace, label: place.label, noun: place.noun }}
+            opened={{
+              namespace,
+              label: place.label,
+              noun: place.noun,
+              teamMembers: state.kind === "ready" && state.linearPrivateTeamMembers,
+            }}
             admin={manageable}
             destinations={destinations}
             onOpenChange={(v) => {
@@ -1188,6 +1248,7 @@ function ScopedSourcesList({
             noun={place.noun}
             allowShared={manageable}
             slackPrivateChannels={state.kind === "ready" && state.slackPrivateChannels}
+            linearPrivateTeamMembers={state.kind === "ready" && state.linearPrivateTeamMembers}
             onOpenChange={(v) => {
               if (!v) setAdding(false);
             }}
@@ -1222,14 +1283,14 @@ function ScopedSourcesList({
                 event.preventDefault();
                 listFocus.current?.focus();
               }}
-              onClose={() => {
-                setActing(null);
-                setReloadingItems(true);
-                setItemsStale(true);
-                reload();
-              }}
+              onClose={closeEdit}
               onUpdated={() => {
                 toast(`Updated ${acting.source.name}`, "ok");
+              }}
+              onShowWaiting={() => {
+                closeEdit();
+                setDetailsFocus("waiting");
+                setDetails(acting.source.name);
               }}
             />
           )}
@@ -1422,6 +1483,11 @@ function ScopedSourcesList({
   // The list this toggle was shown for already says whether a source's copies are
   // withheld and whether one holds a retirement: the mark costs no request.
   const marks = state.kind === "ready" ? [state.withheld, state.held].filter(Boolean).join(", ") : "";
+  // The empty Catalogue words adding a source as this list does: Add a source where it is
+  // offered here, the writers and admins otherwise, and nothing while adding is turned off,
+  // the place takes no new sources, or the list has not been read.
+  const whoAdds: WhoAdds =
+    state.kind !== "ready" || !state.accepts || !state.selfService ? null : canAdd ? "you" : "others";
   const label = marks ? `${name}: ${marks}` : name;
   return (
     <>
@@ -1450,7 +1516,16 @@ function ScopedSourcesList({
             <h2 id={headingId} className="mb-2 text-sm font-semibold text-text">
               {section}
             </h2>
-            <SourcesTabs list={list} />
+            <SourcesTabs
+              list={list}
+              org={org}
+              namespace={namespace}
+              admin={manageable}
+              noun={place.noun}
+              whoAdds={whoAdds}
+              onTabChange={tabMoved}
+              onChanged={reload}
+            />
           </section>,
           panel,
         )}

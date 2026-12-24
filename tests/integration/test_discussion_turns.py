@@ -61,6 +61,7 @@ def _listed(meeting: str) -> dict[str, Any]:
         "id": f"rec-{meeting}",
         "name": f"Meeting {meeting} 2026-11-03",
         "modifiedTime": "2026-11-03T14:00:00Z",
+        "start": "2026-11-03T14:00:00Z",
         "uri": f"https://api.zoom.us/v2/meetings/{meeting}/recordings",
         "meeting_id": meeting,
     }
@@ -255,7 +256,9 @@ async def test_erasure_deletes_a_namespaces_maps_and_a_users_whole_keys(ch_clien
 
     async def residue(scope_type: str, scope: str) -> int:
         spellings = [scope] if scope_type == "user" else None
-        found = await erasure_census.table_residue(org, scope_type, scope, spellings=spellings)
+        found = await erasure_census.table_residue(
+            org, scope_type, scope, contact_keys=[], spellings=spellings
+        )
         return found[discussion_turns.TABLE]
 
     async def by_user() -> tuple[int, int]:

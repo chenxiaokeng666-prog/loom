@@ -16,6 +16,7 @@ Run approved live operations and get current rows from a namespace's live source
 
 | Input field | Type | Default | Meaning |
 | --- | --- | --- | --- |
+| `audience` | `str \| None` | `None` | Who will read the answer: group:&lt;id>, everyone, public or user:&lt;person>; serves only what both you and they may read |
 | `reply_chars` | `int \| None` | `None` | At most this many characters in the reply. |
 | `org` | `str` | required | The tenant (first element of the identity tuple). |
 | `calls` | `list[LiveCallIn] \| None` | `None` | The calls, run in parallel; at most live_query_max_calls. |
@@ -23,51 +24,59 @@ Run approved live operations and get current rows from a namespace's live source
 | `offset` | `int` | `0` | The page's first row in the stored result, 0 when unset; with handle only. |
 | `limit` | `int` | `1000` | The page's rows at most, 1000 when unset; with handle only. |
 | `format` | `Literal['objects', 'table', 'csv']` | `'objects'` | How the page's rows are written, as a call's format; with handle only. |
+| `reduce` | `ReducePlan \| None` | `None` | Answer groups over every row of handle, reduced in Loom's store, instead of a page; with handle only, and not with offset or limit. |
 | `handle_ttl_s` | `int \| None` | `None` | Seconds a result this request stores stays readable, with calls only; live_handle_ttl_s when unset, and never longer. |
 | `deadline_ms` | `int \| None` | `None` | Most milliseconds the request waits for its calls, with calls only; live_query_deadline_s when unset, and at most live_query_deadline_max_s. |
 | `max_age_s` | `float \| None` | `None` | The oldest cached result, in seconds, a call may be answered from, with calls only; 0 reads the upstream. |
+| `include_per_item` | `bool \| Literal['own'] \| None` | `None` | Per-item content (a mirrored document, a row derived from one): false serves none, "own" the rows you wrote, true all your access admits; unset, your own rows on a bulk read, none on a recall read, all your access admits on any other. |
 
 | Output field | Type | Meaning |
 | --- | --- | --- |
+| `audience` | `str \| None` | The audience the answer was served for, as sent (lower-cased); left out when none was sent, so an answer for the caller alone, or a model nested in another answer, carries no such key. |
 | `coverage` | `Coverage \| None` |  |
 | `applied` | `list[Applied]` | Request options served differently from how they were asked. |
 | `truncated` | `bool` |  |
 | `cut` | `Cut \| None` |  |
 | `ignored_args` | `list[str] \| None` | Request fields this server does not read. |
-| `namespaces_unread_count` | `int \| None` | How many namespaces the caller may read that the read did not. |
+| `namespaces_unread_count` | `int \| None` | How many namespaces the request named that the read left out because the caller cannot read them or they do not exist, counted alike and never named. |
 | `set_changed` | `bool \| None` | True when the set a continuation reads changed since its first page. |
 | `request_id` | `str` | The request's id, which every statement's query id and log comment carry. |
 | `calls` | `list[LiveCallResult]` | Each call's answer, in the request's order. |
 
 ## `live.source.add`
 
-Register a ClickHouse database for live reads, or re-add one to change it.
+Register a ClickHouse or Postgres database, or a Prometheus-compatible API, for live reads, or re-add one to change it.
 
 `POST /v1/live.source.add` · not served over MCP · role `admin` · write · audited · experimental
 
 | Input field | Type | Default | Meaning |
 | --- | --- | --- | --- |
+| `audience` | `str \| None` | `None` | Who will read the answer: group:&lt;id>, everyone, public or user:&lt;person>; serves only what both you and they may read |
 | `org` | `str` | required | The tenant (first element of the identity tuple). |
 | `namespace` | `str` | required | The namespace the op reads or writes. |
 | `name` | `str` | required | The source's name in the namespace. |
-| `engine` | `Literal['clickhouse']` | `'clickhouse'` | The database engine. |
+| `engine` | `Literal['clickhouse', 'postgres', 'promql']` | `'clickhouse'` | The engine: clickhouse or postgres for a database, or promql for a Prometheus-compatible query API; default clickhouse. |
 | `credential_mode` | `Literal['service', 'connected', 'obo', 'none']` | `'service'` | Whose credential the source reads with; default service. |
 | `host` | `str \| None` | `None` | The database's host name or IP literal. |
-| `port` | `int \| None` | `None` | The HTTP interface port; default 8443. |
+| `port` | `int \| None` | `None` | The port: ClickHouse's HTTP interface, default 8443, Postgres's, default 5432, or a PromQL API's, default 443. |
 | `secure` | `bool` | `True` | Whether the connection uses TLS; default true. |
-| `database` | `str \| None` | `None` | The default database; default `default`. |
+| `database` | `str \| None` | `None` | The database: ClickHouse's default one, default `default`; required for Postgres. |
 | `login` | `str \| None` | `None` | The database user Loom logs in as. |
 | `credential` | `str \| None` | `None` | Sealed at rest and never returned; required on a first add, kept when a re-add leaves it out. |
-| `objects` | `list[str]` | *(computed)* | The `<db>.<table>` tables and views the source may read. |
+| `objects` | `list[str]` | *(computed)* | The `<db>.<table>` (ClickHouse) or `<schema>.<table>` (Postgres) tables and views the source may read. |
 | `replica_hosts` | `list[str]` | *(computed)* | Other hosts of the same database a cancel may reach, vetted like `host`. |
 | `cluster_reads` | `bool` | `False` | Whether an operation may read across the cluster; default false. |
 | `limits` | `LiveLimits` | *(computed)* |  |
 | `attested_objects` | `list[str] \| None` | `None` | Tables an admin attests no row policy restricts, so their counts and sampled values may be shown to every reader. |
 | `value_columns` | `list[str] \| None` | `None` | `<db>.<table>.<column>` columns whose values the table's card lists; the table must be one of `objects`. |
 | `required_filters` | `dict[str, str] \| None` | `None` | `{table: column}` every statement over the table must filter on; the table must be one of `objects`. |
+| `ad_hoc_sql` | `bool \| None` | `None` | Let readers run read-only SQL, or PromQL on a promql source, on the source; left out keeps the stored value, null turns it off. |
+| `promql` | `PromqlOptions \| None` | `None` | A promql source's options; required on its first add, kept when a re-add leaves it out. |
+| `include_per_item` | `bool \| Literal['own'] \| None` | `None` | Per-item content (a mirrored document, a row derived from one): false serves none, "own" the rows you wrote, true all your access admits; unset, your own rows on a bulk read, none on a recall read, all your access admits on any other. |
 
 | Output field | Type | Meaning |
 | --- | --- | --- |
+| `audience` | `str \| None` | The audience the answer was served for, as sent (lower-cased); left out when none was sent, so an answer for the caller alone, or a model nested in another answer, carries no such key. |
 | `name` | `str` |  |
 | `source_id` | `str` |  |
 | `engine` | `str` |  |
@@ -83,6 +92,7 @@ Register a ClickHouse database for live reads, or re-add one to change it.
 | `active_spec` | `str` | The approved spec's digest, and one waiting for approval; "" with none. |
 | `pending_spec` | `str` |  |
 | `operations` | `list[LiveOperationCard]` | The approved spec's operations: in a list, those the caller may call; in the answer to an add, rotate, check or approval, every one. |
+| `ad_hoc_sql` | `bool` | Whether a reader may send the source ad hoc SQL now: the deployment's switch and the source's are both on. |
 | `checks` | `list[LiveCheckItem] \| None` | The rest is shown to namespace admins only, and null for every other reader. |
 | `host` | `str \| None` |  |
 | `login` | `str \| None` |  |
@@ -94,6 +104,17 @@ Register a ClickHouse database for live reads, or re-add one to change it.
 | `attested_objects` | `list[str] \| None` |  |
 | `value_columns` | `list[str] \| None` |  |
 | `required_filters` | `dict[str, str] \| None` |  |
+| `hop_grant_public_key` | `str \| None` | On an `obo` source, the Ed25519 public key (PEM) its upstream pins to verify the grant each call sends; null on any other source and for readers who are not namespace admins. |
+| `hop_grant_issuer` | `str \| None` | On an `obo` source, the issuer (`iss`) of the grant each call sends; null on any other source and for readers who are not namespace admins. |
+| `promql` | `PromqlOptions \| None` | A promql source's options as stored. |
+| `ad_hoc_sql_stored` | `bool \| None` | Whether the source's own ad hoc SQL switch is on at the role this deployment asks, whatever live_sql_enabled says. |
+| `ad_hoc_sql_off` | `Literal['deployment', 'role'] \| None` | Why the caller cannot turn the switch on: deployment (live_sql_enabled is off) or role (it needs an org admin); null when the caller can. |
+| `pending` | `LivePendingSpec \| None` | The spec waiting for approval and what approving it changes, filled only in `live.source.list` for a namespace admin; null elsewhere and with none. |
+| `breaker` | `Literal['closed', 'open', 'half_open'] \| None` | The source's live legs across the deployment, filled only in `live.source.list` for a namespace admin: open when any live process's breaker is open, half_open when any is probing; null elsewhere and when unread. |
+| `opened_at` | `datetime \| None` | When the earliest open breaker opened, filled only in `live.source.list` for a namespace admin; null elsewhere and unless one is open. |
+| `outcomes_24h` | `dict[str, int] \| None` | Legs over the last 24 hours by outcome, "&lt;state>" or "&lt;state>:&lt;reason>", filled only in `live.source.list` for a namespace admin; null elsewhere and when unread. |
+| `org_cap` | `int \| None` | Live legs the org may run at once across the deployment (live_legs_in_flight_per_org), filled only in `live.source.list` for a namespace admin; null elsewhere. |
+| `rate` | `KnowledgeSourceRate \| None` | The upstream budget the source's legs draw on, filled only in `live.source.list` for a namespace admin; null elsewhere and when the budget store did not answer. |
 
 ## `live.source.approve`
 
@@ -103,13 +124,16 @@ Approve a live source's pending spec by its digest.
 
 | Input field | Type | Default | Meaning |
 | --- | --- | --- | --- |
+| `audience` | `str \| None` | `None` | Who will read the answer: group:&lt;id>, everyone, public or user:&lt;person>; serves only what both you and they may read |
 | `org` | `str` | required | The tenant (first element of the identity tuple). |
 | `namespace` | `str` | required | The namespace the op reads or writes. |
 | `name` | `str` | required | The source's name in the namespace. |
 | `digest` | `str` | required | The pending spec's digest, as live.source.set_spec answered it. |
+| `include_per_item` | `bool \| Literal['own'] \| None` | `None` | Per-item content (a mirrored document, a row derived from one): false serves none, "own" the rows you wrote, true all your access admits; unset, your own rows on a bulk read, none on a recall read, all your access admits on any other. |
 
 | Output field | Type | Meaning |
 | --- | --- | --- |
+| `audience` | `str \| None` | The audience the answer was served for, as sent (lower-cased); left out when none was sent, so an answer for the caller alone, or a model nested in another answer, carries no such key. |
 | `name` | `str` |  |
 | `source_id` | `str` |  |
 | `engine` | `str` |  |
@@ -125,6 +149,7 @@ Approve a live source's pending spec by its digest.
 | `active_spec` | `str` | The approved spec's digest, and one waiting for approval; "" with none. |
 | `pending_spec` | `str` |  |
 | `operations` | `list[LiveOperationCard]` | The approved spec's operations: in a list, those the caller may call; in the answer to an add, rotate, check or approval, every one. |
+| `ad_hoc_sql` | `bool` | Whether a reader may send the source ad hoc SQL now: the deployment's switch and the source's are both on. |
 | `checks` | `list[LiveCheckItem] \| None` | The rest is shown to namespace admins only, and null for every other reader. |
 | `host` | `str \| None` |  |
 | `login` | `str \| None` |  |
@@ -136,6 +161,17 @@ Approve a live source's pending spec by its digest.
 | `attested_objects` | `list[str] \| None` |  |
 | `value_columns` | `list[str] \| None` |  |
 | `required_filters` | `dict[str, str] \| None` |  |
+| `hop_grant_public_key` | `str \| None` | On an `obo` source, the Ed25519 public key (PEM) its upstream pins to verify the grant each call sends; null on any other source and for readers who are not namespace admins. |
+| `hop_grant_issuer` | `str \| None` | On an `obo` source, the issuer (`iss`) of the grant each call sends; null on any other source and for readers who are not namespace admins. |
+| `promql` | `PromqlOptions \| None` | A promql source's options as stored. |
+| `ad_hoc_sql_stored` | `bool \| None` | Whether the source's own ad hoc SQL switch is on at the role this deployment asks, whatever live_sql_enabled says. |
+| `ad_hoc_sql_off` | `Literal['deployment', 'role'] \| None` | Why the caller cannot turn the switch on: deployment (live_sql_enabled is off) or role (it needs an org admin); null when the caller can. |
+| `pending` | `LivePendingSpec \| None` | The spec waiting for approval and what approving it changes, filled only in `live.source.list` for a namespace admin; null elsewhere and with none. |
+| `breaker` | `Literal['closed', 'open', 'half_open'] \| None` | The source's live legs across the deployment, filled only in `live.source.list` for a namespace admin: open when any live process's breaker is open, half_open when any is probing; null elsewhere and when unread. |
+| `opened_at` | `datetime \| None` | When the earliest open breaker opened, filled only in `live.source.list` for a namespace admin; null elsewhere and unless one is open. |
+| `outcomes_24h` | `dict[str, int] \| None` | Legs over the last 24 hours by outcome, "&lt;state>" or "&lt;state>:&lt;reason>", filled only in `live.source.list` for a namespace admin; null elsewhere and when unread. |
+| `org_cap` | `int \| None` | Live legs the org may run at once across the deployment (live_legs_in_flight_per_org), filled only in `live.source.list` for a namespace admin; null elsewhere. |
+| `rate` | `KnowledgeSourceRate \| None` | The upstream budget the source's legs draw on, filled only in `live.source.list` for a namespace admin; null elsewhere and when the budget store did not answer. |
 
 ## `live.source.check`
 
@@ -145,12 +181,15 @@ Run a live source's checklist again with its stored credential, and store what i
 
 | Input field | Type | Default | Meaning |
 | --- | --- | --- | --- |
+| `audience` | `str \| None` | `None` | Who will read the answer: group:&lt;id>, everyone, public or user:&lt;person>; serves only what both you and they may read |
 | `org` | `str` | required | The tenant (first element of the identity tuple). |
 | `namespace` | `str` | required | The namespace the op reads or writes. |
 | `name` | `str` | required | The source's name in the namespace. |
+| `include_per_item` | `bool \| Literal['own'] \| None` | `None` | Per-item content (a mirrored document, a row derived from one): false serves none, "own" the rows you wrote, true all your access admits; unset, your own rows on a bulk read, none on a recall read, all your access admits on any other. |
 
 | Output field | Type | Meaning |
 | --- | --- | --- |
+| `audience` | `str \| None` | The audience the answer was served for, as sent (lower-cased); left out when none was sent, so an answer for the caller alone, or a model nested in another answer, carries no such key. |
 | `name` | `str` |  |
 | `source_id` | `str` |  |
 | `engine` | `str` |  |
@@ -166,6 +205,7 @@ Run a live source's checklist again with its stored credential, and store what i
 | `active_spec` | `str` | The approved spec's digest, and one waiting for approval; "" with none. |
 | `pending_spec` | `str` |  |
 | `operations` | `list[LiveOperationCard]` | The approved spec's operations: in a list, those the caller may call; in the answer to an add, rotate, check or approval, every one. |
+| `ad_hoc_sql` | `bool` | Whether a reader may send the source ad hoc SQL now: the deployment's switch and the source's are both on. |
 | `checks` | `list[LiveCheckItem] \| None` | The rest is shown to namespace admins only, and null for every other reader. |
 | `host` | `str \| None` |  |
 | `login` | `str \| None` |  |
@@ -177,6 +217,17 @@ Run a live source's checklist again with its stored credential, and store what i
 | `attested_objects` | `list[str] \| None` |  |
 | `value_columns` | `list[str] \| None` |  |
 | `required_filters` | `dict[str, str] \| None` |  |
+| `hop_grant_public_key` | `str \| None` | On an `obo` source, the Ed25519 public key (PEM) its upstream pins to verify the grant each call sends; null on any other source and for readers who are not namespace admins. |
+| `hop_grant_issuer` | `str \| None` | On an `obo` source, the issuer (`iss`) of the grant each call sends; null on any other source and for readers who are not namespace admins. |
+| `promql` | `PromqlOptions \| None` | A promql source's options as stored. |
+| `ad_hoc_sql_stored` | `bool \| None` | Whether the source's own ad hoc SQL switch is on at the role this deployment asks, whatever live_sql_enabled says. |
+| `ad_hoc_sql_off` | `Literal['deployment', 'role'] \| None` | Why the caller cannot turn the switch on: deployment (live_sql_enabled is off) or role (it needs an org admin); null when the caller can. |
+| `pending` | `LivePendingSpec \| None` | The spec waiting for approval and what approving it changes, filled only in `live.source.list` for a namespace admin; null elsewhere and with none. |
+| `breaker` | `Literal['closed', 'open', 'half_open'] \| None` | The source's live legs across the deployment, filled only in `live.source.list` for a namespace admin: open when any live process's breaker is open, half_open when any is probing; null elsewhere and when unread. |
+| `opened_at` | `datetime \| None` | When the earliest open breaker opened, filled only in `live.source.list` for a namespace admin; null elsewhere and unless one is open. |
+| `outcomes_24h` | `dict[str, int] \| None` | Legs over the last 24 hours by outcome, "&lt;state>" or "&lt;state>:&lt;reason>", filled only in `live.source.list` for a namespace admin; null elsewhere and when unread. |
+| `org_cap` | `int \| None` | Live legs the org may run at once across the deployment (live_legs_in_flight_per_org), filled only in `live.source.list` for a namespace admin; null elsewhere. |
+| `rate` | `KnowledgeSourceRate \| None` | The upstream budget the source's legs draw on, filled only in `live.source.list` for a namespace admin; null elsewhere and when the budget store did not answer. |
 
 ## `live.source.list`
 
@@ -186,19 +237,25 @@ List the namespace's live sources.
 
 | Input field | Type | Default | Meaning |
 | --- | --- | --- | --- |
+| `audience` | `str \| None` | `None` | Who will read the answer: group:&lt;id>, everyone, public or user:&lt;person>; serves only what both you and they may read |
 | `reply_chars` | `int \| None` | `None` | At most this many characters in the reply. |
+| `reply_offset` | `int \| None` | `None` | Sent by a `cut.next`, never set by a caller: the positions of the answer earlier pages served, the characters of its lead or text field, then its items. |
+| `reply_item_offset` | `int \| None` | `None` | Sent by a `cut.next`, never set by a caller: the characters of a cut item earlier pages served. |
+| `reply_set` | `str \| None` | `None` | Sent by a `cut.next`, never set by a caller: the digest of what the first page read, 32 hex characters, so a later page that reads something else says so in `set_changed`. |
 | `fields` | `list[str] \| None` | `None` |  |
 | `org` | `str` | required | The tenant (first element of the identity tuple). |
 | `namespace` | `str` | required | The namespace the op reads or writes. |
 | `limit` | `int` | `50` | Sources to return, at most; default 50. |
+| `include_per_item` | `bool \| Literal['own'] \| None` | `None` | Per-item content (a mirrored document, a row derived from one): false serves none, "own" the rows you wrote, true all your access admits; unset, your own rows on a bulk read, none on a recall read, all your access admits on any other. |
 
 | Output field | Type | Meaning |
 | --- | --- | --- |
+| `audience` | `str \| None` | The audience the answer was served for, as sent (lower-cased); left out when none was sent, so an answer for the caller alone, or a model nested in another answer, carries no such key. |
 | `sources` | `list[LiveSourceRow]` |  |
 
 ## `live.source.remove`
 
-Remove a live source and its stored credential; without `apply`, say what would be removed.
+Remove a live source, its stored credential and its schema cards: every document under `live-card:<name>:`, whoever wrote it and whether or not a source holds the name, except one a legal hold keeps.
 
 `POST /v1/live.source.remove` · not served over MCP · role `admin` · write · audited · experimental
 
@@ -207,7 +264,7 @@ Remove a live source and its stored credential; without `apply`, say what would 
 | `org` | `str` | required | The tenant (first element of the identity tuple). |
 | `namespace` | `str` | required | The namespace the op reads or writes. |
 | `name` | `str` | required | The source's name in the namespace. |
-| `apply` | `bool` | `False` | Remove it; default false, which only says what would be removed. |
+| `apply` | `bool` | `False` | Remove it and delete every document under `live-card:<name>:` but one a legal hold keeps; default false, which only says what would be removed. |
 
 | Output field | Type | Meaning |
 | --- | --- | --- |
@@ -215,7 +272,9 @@ Remove a live source and its stored credential; without `apply`, say what would 
 | `dry_run` | `bool` |  |
 | `name` | `str` |  |
 | `operations` | `int` | The approved spec's operations the source held. |
-| `summary` | `str` | One sentence saying what was, or would be, removed. |
+| `cards_retired` | `int` | Schema cards an applied remove retired from search, or a dry run says it would retire, for a name no source holds too. |
+| `cards_kept` | `int` | Schema cards an applied remove kept in search, or a dry run says it would keep: under a legal hold, or while the legal holds could not be read, as the summary names them. |
+| `summary` | `str` | What was, or would be, removed, then what becomes of the source's schema cards. |
 
 ## `live.source.rotate`
 
@@ -225,14 +284,17 @@ Replace a live source's credential.
 
 | Input field | Type | Default | Meaning |
 | --- | --- | --- | --- |
+| `audience` | `str \| None` | `None` | Who will read the answer: group:&lt;id>, everyone, public or user:&lt;person>; serves only what both you and they may read |
 | `org` | `str` | required | The tenant (first element of the identity tuple). |
 | `namespace` | `str` | required | The namespace the op reads or writes. |
 | `name` | `str` | required | The source's name in the namespace. |
 | `credential` | `str` | required |  |
 | `login` | `str \| None` | `None` | Another database user to log in as; default the stored one. |
+| `include_per_item` | `bool \| Literal['own'] \| None` | `None` | Per-item content (a mirrored document, a row derived from one): false serves none, "own" the rows you wrote, true all your access admits; unset, your own rows on a bulk read, none on a recall read, all your access admits on any other. |
 
 | Output field | Type | Meaning |
 | --- | --- | --- |
+| `audience` | `str \| None` | The audience the answer was served for, as sent (lower-cased); left out when none was sent, so an answer for the caller alone, or a model nested in another answer, carries no such key. |
 | `name` | `str` |  |
 | `source_id` | `str` |  |
 | `engine` | `str` |  |
@@ -248,6 +310,7 @@ Replace a live source's credential.
 | `active_spec` | `str` | The approved spec's digest, and one waiting for approval; "" with none. |
 | `pending_spec` | `str` |  |
 | `operations` | `list[LiveOperationCard]` | The approved spec's operations: in a list, those the caller may call; in the answer to an add, rotate, check or approval, every one. |
+| `ad_hoc_sql` | `bool` | Whether a reader may send the source ad hoc SQL now: the deployment's switch and the source's are both on. |
 | `checks` | `list[LiveCheckItem] \| None` | The rest is shown to namespace admins only, and null for every other reader. |
 | `host` | `str \| None` |  |
 | `login` | `str \| None` |  |
@@ -259,6 +322,17 @@ Replace a live source's credential.
 | `attested_objects` | `list[str] \| None` |  |
 | `value_columns` | `list[str] \| None` |  |
 | `required_filters` | `dict[str, str] \| None` |  |
+| `hop_grant_public_key` | `str \| None` | On an `obo` source, the Ed25519 public key (PEM) its upstream pins to verify the grant each call sends; null on any other source and for readers who are not namespace admins. |
+| `hop_grant_issuer` | `str \| None` | On an `obo` source, the issuer (`iss`) of the grant each call sends; null on any other source and for readers who are not namespace admins. |
+| `promql` | `PromqlOptions \| None` | A promql source's options as stored. |
+| `ad_hoc_sql_stored` | `bool \| None` | Whether the source's own ad hoc SQL switch is on at the role this deployment asks, whatever live_sql_enabled says. |
+| `ad_hoc_sql_off` | `Literal['deployment', 'role'] \| None` | Why the caller cannot turn the switch on: deployment (live_sql_enabled is off) or role (it needs an org admin); null when the caller can. |
+| `pending` | `LivePendingSpec \| None` | The spec waiting for approval and what approving it changes, filled only in `live.source.list` for a namespace admin; null elsewhere and with none. |
+| `breaker` | `Literal['closed', 'open', 'half_open'] \| None` | The source's live legs across the deployment, filled only in `live.source.list` for a namespace admin: open when any live process's breaker is open, half_open when any is probing; null elsewhere and when unread. |
+| `opened_at` | `datetime \| None` | When the earliest open breaker opened, filled only in `live.source.list` for a namespace admin; null elsewhere and unless one is open. |
+| `outcomes_24h` | `dict[str, int] \| None` | Legs over the last 24 hours by outcome, "&lt;state>" or "&lt;state>:&lt;reason>", filled only in `live.source.list` for a namespace admin; null elsewhere and when unread. |
+| `org_cap` | `int \| None` | Live legs the org may run at once across the deployment (live_legs_in_flight_per_org), filled only in `live.source.list` for a namespace admin; null elsewhere. |
+| `rate` | `KnowledgeSourceRate \| None` | The upstream budget the source's legs draw on, filled only in `live.source.list` for a namespace admin; null elsewhere and when the budget store did not answer. |
 
 ## `live.source.set_spec`
 
@@ -283,6 +357,6 @@ Set a live source's spec, its named operations, for approval.
 | `removed` | `list[str]` |  |
 | `changes` | `list[LiveOpChange]` | What approving the digest would change, field by field. |
 | `header` | `LiveHeaderChange \| None` |  |
-| `hosts_added` | `list[str]` | The source's hosts that approving the digest lets the org's live calls reach and the outbound host allowlist does not list, sorted (none under `enforce`, where an approval adds no host): read for each answer, never stored. |
+| `hosts_added` | `list[str]` | The source's hosts that approving the digest adds to those listed for the org's live calls, sorted (none under `enforce` or while `outbound_hosts_implicit` is false, when an approval lists none): read for each answer, never stored. |
 
 <!-- prettier-ignore-end -->

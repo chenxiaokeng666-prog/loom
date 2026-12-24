@@ -278,7 +278,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> _World:
         *,
         codes: Any,
         sample_limit: int,
-        hides: Any,
+        named: Any,
         mark_namespaces: Any,
         full: bool,
     ) -> Any:
@@ -288,7 +288,8 @@ def world(monkeypatch: pytest.MonkeyPatch) -> _World:
         assert mark_namespaces.org == ORG
         # A withheld copy is left out as for every reader, read once for the pass.
         before = len(w.withheld_reads)
-        assert await hides(WITHHELD_COPY) and not await hides("docs/a.md")
+        assert await named([WITHHELD_COPY, "docs/a.md"]) == ["docs/a.md"]
+        assert await named([WITHHELD_COPY]) == []
         assert w.withheld_reads[before:] == [[namespace]]
         return answer
 
@@ -1929,7 +1930,7 @@ async def test_a_request_shaped_id_is_refused_to_a_caller(
     async def fetch_run(ch: Any, org: str, ns: str, run_id: str, **_: Any) -> Any:
         return dict(held) if run_id == request_id else None
 
-    async def open_run(ch: Any, input: Any, run_id: str, existing: Any) -> Any:
+    async def open_run(ch: Any, input: Any, run_id: str, existing: Any, **_: Any) -> Any:
         opened.append(run_id)
         return run_id
 

@@ -174,10 +174,11 @@ _EXPECTED_MUTATIONS = Counter(
         # replica, at most one per table per pass and none while one is unfinished.
         ("server/memory/store/entity_repair.py", "entity_edge_rows", "DELETE"): 1,
         ("server/memory/store/entity_repair.py", "entity_triple_rows", "DELETE"): 1,
-        # The decision purge (server/memory/app/decision_purge.py) deletes a group's rows of
-        # the tables that carry a projection: each sent once per group of 500 keys, only
-        # when the table holds a row of the group and runs no mutation, never waited on;
-        # the history's only once no entity row of the keys' ids is left.
+        # The decision purge (server/memory/app/decision_purge.py) deletes its rows of the
+        # tables that carry a projection: each sent once per group of 500 keys, or once per
+        # call for the rows a derived purge's groups of every writer left, only for what the
+        # table holds of them and while it runs no mutation, never waited on; the history's
+        # only for rows none of whose ids an entity table holds.
         ("server/memory/store/decision_purge.py", "memory_versions", "DELETE"): 1,
         ("server/memory/store/decision_purge.py", "entity_edge_rows", "DELETE"): 1,
         ("server/memory/store/decision_purge.py", "entity_triple_rows", "DELETE"): 1,
@@ -192,6 +193,9 @@ _EXPECTED_MUTATIONS = Counter(
         # Not a mutation: under the Postgres authority the upgrade's copy drops the refresh
         # grants' partition once Postgres holds them, metadata only.
         ("server/auth/oauth_store.py", "oauth_state", "DROP PARTITION"): 1,
+        # Not a mutation: the governance journal drainer drops a day of the outbox once the
+        # journal holds each of its rows, metadata only.
+        ("server/core/store/governance_outbox.py", "governance_outbox", "DROP PARTITION"): 1,
     }
 )
 
@@ -333,3 +337,71 @@ def test_the_scan_reads_a_table_named_through_a_module_constant() -> None:
     assert _lightweight_delete_tables(module) == {"entity_edge_rows", "skills"}
     # A table the module does not name is read as no table.
     assert _lightweight_delete_tables('f"DELETE FROM {table} WHERE {where}"') == {""}
+
+
+# The modules that erase, remove, retain or redact what a writer stored: a change there
+# deletes a row or writes a new version, never rewrites a row in place.
+GOVERNANCE_PATHS = (
+    "server/erasure/",
+    "server/knowledge/app/source_governance.py",
+    "server/knowledge/app/document_removals.py",
+    "server/knowledge/store/document_removals.py",
+    "server/storage/retention_overrides.py",
+    "server/memory/store/redaction.py",
+)
+
+
+def test_governance_adds_no_in_place_path() -> None:
+    """Fails on a lightweight UPDATE or an ALTER mutation added on a governance path: the
+    retention restamp's stamp rewrite, the redaction's scrubs and the index partitions an
+    erasure drops are the only ones."""
+    paths = sorted(
+        path
+        for path in Path("server").rglob("*.py")
+        if path.as_posix().startswith(GOVERNANCE_PATHS)
+    )
+    assert {p.as_posix() for p in paths} >= set(GOVERNANCE_PATHS[1:])
+    updates: Counter[tuple[str, str]] = Counter()
+    mutations: Counter[tuple[str, str, str]] = Counter()
+    for path in paths:
+        text = path.read_text()
+        updates += lightweight_updates(path, text)
+        for match in _MUTATION_RE.finditer(text):
+            mutations[(path.as_posix(), match["table"], match["operation"])] += 1
+    assert updates == Counter(
+        {("server/erasure/store/retention_restamp.py", "lightweight_update"): 1}
+    )
+    assert mutations == Counter(
+        {
+            **dict.fromkeys(
+                (
+                    ("server/memory/store/redaction.py", table, "UPDATE")
+                    for table in (
+                        "memory",
+                        "memory_versions",
+                        "memory_code_links",
+                        "shared",
+                        "shared_versions",
+                    )
+                ),
+                1,
+            ),
+            ("server/erasure/store/steps_index_vectors.py", "chunk_vectors", "DROP PARTITION"): 1,
+            ("server/erasure/store/steps_index_vectors.py", "memory_vectors", "DROP PARTITION"): 1,
+        }
+    )
+
+
+_FOLD_RE = re.compile(r"ALTER\s+TABLE\s+\S+\s+APPLY\s+PATCHES\b")
+
+
+def test_only_the_patch_parts_module_folds_patches() -> None:
+    """A fold of patch parts is a mutation of every part a patch changes: one statement,
+    `patch_parts.fold`, which the fold worker and `loom backup` share."""
+    folds = Counter(
+        path.as_posix()
+        for path in Path("server").rglob("*.py")
+        for literal in literals(ast.parse(path.read_text()))
+        if _FOLD_RE.search(literal.text)
+    )
+    assert folds == Counter({"server/core/patch_parts.py": 1})
