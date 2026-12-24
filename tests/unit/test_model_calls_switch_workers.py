@@ -13,7 +13,7 @@ import pytest
 
 from server.llm import customer
 from server.settings import settings
-from tests.unit.code_fixtures import repo_config
+from tests.unit.code_fixtures import free_leases, repo_config
 from tests.unit.switch_state import switch_off, switch_stale
 
 
@@ -77,7 +77,7 @@ def test_observe_extract_selects_no_session_of_a_switched_off_org() -> None:
     )
     switch_off("acme")
     sessions = asyncio.run(
-        w.find_ready_sessions(w.ObserveExtractConfig(max_sessions_per_pass=1), ch=ch)
+        w.find_ready_sessions(w.ObserveExtractConfig(max_sessions_per_pass=1), ch=ch, refused=())
     )
     assert _excludes(ch, "acme") and [s["org"] for s in sessions] == ["beta"]
 
@@ -139,8 +139,8 @@ def test_reflection_distillation_judges_and_contrasts_no_switched_off_org() -> N
     cfg = so.DistillConfig()
     result = so.DistillResult()
     switch_off("acme")
-    asyncio.run(so.label_sessions(ch, object(), cfg, result))
-    asyncio.run(so.distil_contrasts(ch, object(), cfg, result))
+    asyncio.run(so.label_sessions(ch, object(), cfg, result, refused=()))
+    asyncio.run(so.distil_contrasts(ch, object(), cfg, result, refused=()))
     assert len(ch.sent) == 2 and _excludes(ch, "acme")
 
 
@@ -213,7 +213,7 @@ def test_an_org_switched_off_mid_code_recovery_pass_keeps_its_stubs_and_attempts
     ]
     result = w.CodeEmbedRecoveryResult()
     switch_off("acme")
-    embedded = asyncio.run(
+    embedded, _ = asyncio.run(
         w._embed_rows(
             repo,
             "code_chunks",
@@ -222,6 +222,8 @@ def test_an_org_switched_off_mid_code_recovery_pass_keeps_its_stubs_and_attempts
             text_of=lambda r: r["text"],
             max_attempts=5,
             result=result,
+            calls=w.OrgCalls(),
+            refused=[],
         )
     )
     assert embedded == 1 and result.failed == 0 and result.poisoned == 0
@@ -257,7 +259,10 @@ def test_tracker_embedding_leaves_a_switched_off_orgs_cursor_where_it_is(monkeyp
         reached.append(org)
         raise RuntimeError("stop here: the source is all this test needs")
 
-    namespaces = {"t-a": SimpleNamespace(org="acme"), "t-b": SimpleNamespace(org="beta")}
+    namespaces = [
+        SimpleNamespace(org="acme", namespace="t-a"),
+        SimpleNamespace(org="beta", namespace="t-b"),
+    ]
     monkeypatch.setattr(
         "server.tracker.domain.namespaces.configured_namespaces", lambda: namespaces
     )
@@ -378,7 +383,7 @@ def test_an_org_switched_off_mid_observe_extract_leaves_its_observations_to_dist
     monkeypatch.setattr(memory_repo, "build_memory_version_row", lambda o, **_k: o)
     monkeypatch.setattr(memory_repo, "insert_memory_versions", insert)
     session = {"org": "acme", "namespace": "n", "agent": "a", "user_id": "-", "session_id": "s"}
-    obs = SimpleNamespace(
+    obs = memory_repo.MemoryRow.model_construct(
         value={"narrative": "ran the tests"}, sensitivity="", tags=[], valid_at=None
     )
     switch_off()
@@ -507,6 +512,8 @@ def test_a_switch_gone_stale_mid_code_recovery_pass_writes_nothing() -> None:
                 text_of=lambda r: r["text"],
                 max_attempts=5,
                 result=result,
+                calls=w.OrgCalls(),
+                refused=[],
             )
         )
     assert repo.rows == [] and result.failed == 0 and result.poisoned == 0
@@ -572,7 +579,8 @@ def test_the_code_backfill_index_run_sends_nothing_for_a_switched_off_org(monkey
     sent: list[str] = []
 
     class _Embedder:
-        model_name, dim = "m", 2
+        # a name a provider serves, as every embedder `get_embedder` builds has
+        model_name, dim = "text-embedding-3-small", 2
 
         async def embed_many(self, texts: list[str]) -> list[list[float]]:
             await customer.require()  # as every sender does
@@ -661,6 +669,7 @@ def test_the_code_backfill_index_run_sends_nothing_for_a_switched_off_org(monkey
     monkeypatch.setattr(settings, "code_ingest_round_files", 0)
     monkeypatch.setattr(code_backfill, "_record_manual_pass", record)
     monkeypatch.setattr(code_backfill, "_compact_after_bulk", compact)
+    free_leases(monkeypatch)
     assert settings.inference_customer_header == ""
     switch_off("acme")
     args = argparse.Namespace(
@@ -691,6 +700,7 @@ def test_a_switch_gone_stale_mid_reembed_stops_the_page_before_its_write() -> No
         model_name, dim = "m", 2
 
         async def embed_many(self, texts: list[str]) -> list[list[float]]:
+            await customer.require()  # as every sender does first
             raise AssertionError("no model call on a stale switch")
 
     class _CH:
@@ -720,7 +730,7 @@ def test_the_period_digest_selects_no_identity_of_a_switched_off_org() -> None:
     switch_off("acme")
     rows = asyncio.run(pd._fetch_namespaces(ch, pd.PeriodDigestConfig()))
     assert [r["org"] for r in rows] == ["beta"] and _excludes(ch, "acme")
-    assert "NOT has({off:Array(String)}, s.org)" in ch.sent[0][0]
+    assert "s.org NOT IN {off:Array(String)}" in ch.sent[0][0]
 
 
 def test_code_ingest_runs_no_repository_of_a_switched_off_org(monkeypatch) -> None:
@@ -777,10 +787,10 @@ def test_tracker_links_scores_no_namespace_of_a_switched_off_org(monkeypatch) ->
     async def refit(*a: Any, **k: Any) -> None:
         return None
 
-    namespaces = {
-        "t-a": SimpleNamespace(org="acme", restricted=False),
-        "t-b": SimpleNamespace(org="beta", restricted=False),
-    }
+    namespaces = [
+        SimpleNamespace(org="acme", namespace="t-a", restricted=False),
+        SimpleNamespace(org="beta", namespace="t-b", restricted=False),
+    ]
     monkeypatch.setattr(
         "server.tracker.domain.namespaces.configured_namespaces", lambda: namespaces
     )
@@ -809,7 +819,14 @@ def test_the_retrieval_judge_drops_a_switched_off_orgs_sample(monkeypatch) -> No
     monkeypatch.setattr(
         "server.observability.langfuse_scores.post_score", lambda **k: scored.append(k["name"])
     )
-    item = {"org": "acme", "namespace": "n", "query": "q", "excerpts": ["x"], "trace_id": "t"}
+    item = {
+        "org": "acme",
+        "namespace": "n",
+        "query": "q",
+        "excerpts": ["x"],
+        "carried": [],
+        "trace_id": "t",
+    }
     switch_off("acme")
     asyncio.run(rj._judge_one(item))  # the refusal drops the sample; nothing raises
     assert sent == [] and scored == []

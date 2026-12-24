@@ -18,7 +18,7 @@ vi.mock("../components/Toast", () => ({ toast: vi.fn(), toastError: vi.fn(), Toa
 const WAIT = { timeout: 5000 };
 const OFF = "Off";
 const FINDINGS = "Findings only, no model";
-const ASSIST = "Findings and model opinions, uses a model";
+const ASSIST = "Findings, opinions and drafts, uses a model";
 const PERSONAL = "A person's own namespace is never read by the curator, so it stays off.";
 
 const base: NamespaceInfo = {
@@ -32,6 +32,23 @@ const base: NamespaceInfo = {
   daily_cost_cap_usd: 5,
   visibility: "public",
   requires_approval: false,
+  // The rest of what a current server returns, so a test that leaves out the mode reads a
+  // server that serves every field but that one.
+  captured_conflict_policy: "manual_review",
+  daily_user_cost_cap_usd: 0,
+  budget_alert_inbox: "",
+  join_policy: "inherit",
+  capture_generation_io: null,
+  proposal_policy: { mode: "manual", min_passes: 2, max_fails: 0, reject_after_fails: 0 },
+  coverage_sweep: null,
+  user_corrections: null,
+  review_policy: "off",
+  memory_protection: "off",
+  clean_up_auto: "",
+  archived_on: null,
+  preferred_namespaces: [],
+  facet_person_grouping: "allow",
+  attribution_opt_out: [],
   created_at: "",
   updated_at: "",
 };
@@ -48,6 +65,11 @@ const fetchMock = vi.fn(async (path: string, init: { body: string }) => {
   if (path === "/v1/namespace.get") return answer({ found: true, ...stored });
   if (path === "/v1/curator.status")
     return needs ? answer(needs) : new Response(JSON.stringify({ detail: "no answer" }), { status: 503 });
+  // The dialog's SQL read access line, from a server without the operation: no line.
+  if (path === "/v1/insights.sql_access")
+    return new Response(JSON.stringify({ detail: { code: "NOT_FOUND", message: "unknown operation" } }), {
+      status: 404,
+    });
   if (path !== "/v1/namespace.register") throw new Error(`unexpected call: ${path}`);
   if (body.curator_mode !== undefined) stored = { ...stored, curator_mode: body.curator_mode };
   if (body.requires_approval !== undefined) stored = { ...stored, requires_approval: body.requires_approval };
@@ -124,7 +146,6 @@ afterEach(() => vi.unstubAllGlobals());
 
 describe("NamespaceSettingsDialog curator mode", () => {
   it.each([
-    [{}, OFF],
     [{ curator_mode: null }, OFF],
     [{ curator_mode: "off" }, OFF],
     [{ curator_mode: "findings" }, FINDINGS],
@@ -135,6 +156,15 @@ describe("NamespaceSettingsDialog curator mode", () => {
     expect(control).toBeEnabled();
     expect(control).toHaveAccessibleDescription(/It calls no model and changes no fact\./);
     expect(control).toHaveAccessibleDescription(/only where the operator of this deployment has turned the curator on/);
+  });
+
+  // Fails when a server that does not serve the mode gets a control that sends it.
+  it("shows Off, read-only, from a server that does not return the mode", async () => {
+    await open({});
+    const control = screen.getByLabelText("Curator");
+    expect(control).toHaveTextContent(OFF);
+    expect(control).toBeDisabled();
+    expect(screen.getByText("This server does not serve this setting yet.")).toBeInTheDocument();
   });
 
   it("saves the mode with the other fields intact", async () => {
@@ -189,9 +219,13 @@ describe("NamespaceSettingsDialog curator mode", () => {
         .map((item) => item.textContent),
     ).toEqual([
       "the namespace's guide;",
-      "the text of each pending proposal of its shared scope that is not marked high, cut to 2,000 characters.",
-      "Title of provider. An operator of this deployment can change this.",
-      "Title of guide. A namespace admin can change this.",
+      "the text of each pending proposal of its shared scope that is not marked high, cut to 2,000 characters;",
+      "the questions people keep asking that no search answered;",
+      "the text of open missing-knowledge reports, cut to 600 characters;",
+      "the passages of its shared documents that answer them;",
+      "each reported fact of its shared scope that is not marked high, with the words of the report about it and the passages of its shared documents on the subject.",
+      "Title of provider. Needed for model opinions. An operator of this deployment can change this.",
+      "Title of guide. Needed for model opinions. A namespace admin can change this.",
     ]);
     expect(note()).toHaveTextContent(
       "The curator's model calls may spend up to $1.25 in 24 hours, its share of this namespace's $5.00 daily cost cap.",
@@ -207,6 +241,54 @@ describe("NamespaceSettingsDialog curator mode", () => {
     // The stored mode keeps the note, with nothing left to save.
     expect(note()).toHaveTextContent("Title of guide.");
     expect(within(note()).queryByRole("button", { name: "Save" })).toBeNull();
+  });
+
+  // Fails when the disclosure lacks the questions or the documents' passages: an admin
+  // who saves the mode would consent to less than the pass sends.
+  it("names documents and questions among what assist sends", async () => {
+    await open({ curator_mode: "off" });
+    await pick("Curator", ASSIST);
+    expect(registered()).toEqual([]);
+    const sends = within(note())
+      .getAllByRole("listitem")
+      .map((item) => item.textContent ?? "");
+    expect(sends.some((item) => item.includes("questions people keep asking"))).toBe(true);
+    expect(sends.some((item) => item.includes("passages of its shared documents"))).toBe(true);
+    expect(note()).toHaveTextContent("waits in the Review queue until an admin accepts it");
+  });
+
+  // Fails when the disclosure lacks the reports' text, or its cut: an admin who saves the
+  // mode would not know that what a writer filed as a report reaches the model provider.
+  // Fails too when the sentence of what the mode does names a repeated question alone.
+  it("says assist sends the text of open missing-knowledge reports", async () => {
+    await open({ curator_mode: "off" });
+    expect(screen.getByText(/^With findings, a scheduled pass reports/)).toHaveTextContent(
+      "to draft an answer to a question people keep asking, or to an open missing-knowledge report, from a shared document that answers it;",
+    );
+    await pick("Curator", ASSIST);
+    expect(registered()).toEqual([]);
+    const sends = within(note())
+      .getAllByRole("listitem")
+      .map((item) => item.textContent ?? "");
+    expect(sends).toContain("the text of open missing-knowledge reports, cut to 600 characters;");
+  });
+
+  // Fails when the disclosure lacks the reported fact, the report's words or the passages
+  // on its subject: an admin who saves the mode would not know that a fact someone
+  // reported, and what they wrote about it, reach the model provider.
+  it("lists a reported fact among what assist sends", async () => {
+    await open({ curator_mode: "off" });
+    await pick("Curator", ASSIST);
+    expect(registered()).toEqual([]);
+    const sends = within(note())
+      .getAllByRole("listitem")
+      .map((item) => item.textContent ?? "");
+    expect(sends).toContain(
+      "each reported fact of its shared scope that is not marked high, with the words of the report about it and the passages of its shared documents on the subject.",
+    );
+    expect(note()).toHaveTextContent(
+      "A correction it prepares for a reported fact changes nothing until a person accepts it.",
+    );
   });
 
   it("Cancel leaves the stored mode and sends nothing", async () => {
@@ -231,7 +313,8 @@ describe("NamespaceSettingsDialog curator mode", () => {
       "This namespace has no daily cost cap, so the curator's model calls are not capped.",
     );
     expect(within(note()).queryByText("Not met yet:")).toBeNull();
-    expect(within(note()).getAllByRole("listitem")).toHaveLength(2);
+    // The six things the mode sends, and no entry.
+    expect(within(note()).getAllByRole("listitem")).toHaveLength(6);
   });
 
   it("still says what is sent and saves when what the curator needs cannot be read", async () => {

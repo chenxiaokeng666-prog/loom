@@ -11,6 +11,7 @@ the entries on their own clone.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -33,6 +34,8 @@ from server.transport import namespace_resolve as nr
 from tests.unit.code_fixtures import repo_config
 
 ORG = "acme"
+# The read check both transports make, which the probe replaces.
+GATE_MAY_READ = gates.may_read
 
 
 def _entry(ns: str, repo: str, branch: str, **kw: Any) -> repos.RepoConfig:
@@ -51,7 +54,7 @@ ENTRIES = [
 @pytest.fixture(autouse=True)
 def _registry(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(repos, "configured_repos", lambda: list(ENTRIES))
-    monkeypatch.setattr("server.tracker.domain.namespaces.configured_namespaces", lambda: {})
+    monkeypatch.setattr("server.tracker.domain.namespaces.configured_namespaces", lambda: [])
 
 
 def _readable(unreadable: set[str] = frozenset(), unchecked: set[str] = frozenset()):  # type: ignore[assignment]
@@ -66,6 +69,11 @@ def _readable(unreadable: set[str] = frozenset(), unchecked: set[str] = frozense
     return may_read
 
 
+async def _never_hidden(ns: str) -> tuple[bool, bool]:
+    """`kept_from` for a caller kept from no repository."""
+    return False, False
+
+
 def _resolve(name: str, unreadable: set[str] = frozenset()) -> str | None:  # type: ignore[assignment]
     return _resolved(name, unreadable)[0]
 
@@ -75,7 +83,7 @@ def _resolved(name: str, unreadable: set[str] = frozenset()) -> tuple[str | None
 
     async def run() -> tuple[str | None, Any]:
         nr.RESOLVED.set(None)
-        got = await nr.resolve_branch(ORG, name, _readable(unreadable))
+        got = await nr.resolve_branch(ORG, name, _readable(unreadable), _never_hidden)
         return got, nr.RESOLVED.get()
 
     return asyncio.run(run())
@@ -128,9 +136,12 @@ def test_a_configured_namespace_that_holds_an_at_sign_is_the_name_it_spells(
 def test_the_branches_of_another_org_never_resolve() -> None:
     from server.core.errors import UnknownBranchError
 
-    assert asyncio.run(nr.resolve_branch("elsewhere", "kj@master", _readable())) == "code-kj"
+    assert (
+        asyncio.run(nr.resolve_branch("elsewhere", "kj@master", _readable(), _never_hidden))
+        == "code-kj"
+    )
     with pytest.raises(UnknownBranchError) as e:  # that org indexes the repository's trunk only
-        asyncio.run(nr.resolve_branch("elsewhere", "kj@26.7", _readable()))
+        asyncio.run(nr.resolve_branch("elsewhere", "kj@26.7", _readable(), _never_hidden))
     assert e.value.extra["branches"] == ["master"]
 
 
@@ -162,14 +173,46 @@ def test_a_check_that_could_not_run_is_the_servers_failure_never_an_unknown_bran
     unverified, and no list of branches is given from a partial check."""
     for asked in ("kj@26.7", "kj@26.9"):
         with pytest.raises(PermissionError) as e:
-            asyncio.run(nr.resolve_branch(ORG, asked, _readable(unchecked={"code-kj-26-7"})))
+            asyncio.run(
+                nr.resolve_branch(ORG, asked, _readable(unchecked={"code-kj-26-7"}), _never_hidden)
+            )
         assert getattr(e.value, "unverified", False) is True, asked
     with pytest.raises(PermissionError):  # no branch could be checked
         everything = {"code-kj", "code-kj-26-7", "code-kj-26-10"}
-        asyncio.run(nr.resolve_branch(ORG, "kj@26.7", _readable(unchecked=everything)))
+        asyncio.run(
+            nr.resolve_branch(ORG, "kj@26.7", _readable(unchecked=everything), _never_hidden)
+        )
     # The branch asked for was checked and is readable: it resolves.
-    got = asyncio.run(nr.resolve_branch(ORG, "kj@26.10", _readable(unchecked={"code-kj-26-7"})))
+    got = asyncio.run(
+        nr.resolve_branch(ORG, "kj@26.10", _readable(unchecked={"code-kj-26-7"}), _never_hidden)
+    )
     assert got == "code-kj-26-10"
+
+
+@pytest.mark.parametrize("branch", ["26.9", "x" * 100_000], ids=["plain", "long"])
+def test_an_unknown_branch_names_the_branch_within_the_bound(branch: str) -> None:
+    """Fails when the refusal of a branch the repository does not index, or of branches
+    that could not be checked, repeats a name that cannot be listed (in its message or
+    its `branch` field), or changes a byte of the answer for a name that can."""
+    listed = len(branch) < 100
+    err = _unknown_branch(f"Acme/kj@{branch}")
+    assert err.message == (
+        f"'Acme/kj' indexes no branch {repr(branch) if listed else '(name not shown)'} "
+        "that you can read. Readable branches: master, 26.10, 26.7."
+    )
+    assert err.extra["branch"] == (branch if listed else "")
+    assert err.extra["repository"] == "Acme/kj"
+    assert err.extra["branches"] == ["master", "26.10", "26.7"]
+    assert len(json.dumps(err.to_detail())) < 2_000
+
+    name = f"kj@{branch}"
+    with pytest.raises(PermissionError) as unchecked:
+        asyncio.run(
+            nr.resolve_branch(ORG, name, _readable(unchecked={"code-kj-26-7"}), _never_hidden)
+        )
+    assert str(unchecked.value) == (
+        f"the branches {repr(name) if listed else '(name not shown)'} names could not be checked"
+    )
 
 
 def test_a_registry_not_yet_read_resolves_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -317,7 +360,7 @@ def probe(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     monkeypatch.setattr(member_writes, "authorize_op", _authorize_op)
     monkeypatch.setattr(gates, "may_read", _may_read, raising=False)
-    monkeypatch.setattr("server.transport.gates._admitted", _noop)
+    monkeypatch.setattr("server.transport.gates.admitted", _noop)
     monkeypatch.setattr("server.auth.personal_namespace.ensure_personal_namespace_cached", _noop)
     monkeypatch.setattr(settings, "code_org", ORG)
     monkeypatch.setattr(settings, "code_namespace", "code-kj")
@@ -458,6 +501,37 @@ def test_a_check_that_could_not_run_is_refused_as_the_servers_failure_on_both(
     ]
 
 
+def _subject_refused(monkeypatch: pytest.MonkeyPatch) -> str:
+    """The gate's read check refuses the subject the call acts for; the message."""
+    from server.auth import authz
+
+    message = "subject 'alice' is deprovisioned"
+
+    async def refused(*_a: Any, **_k: Any) -> None:
+        raise authz.ActedForRefused(message)
+
+    monkeypatch.setattr(gates, "may_read", GATE_MAY_READ)
+    monkeypatch.setattr(authz, "check_authorized", refused)
+    return message
+
+
+def test_a_refused_subject_on_a_branch_name_is_the_op_gates_refusal_over_http(
+    probe: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No index reason and no retry: the subject is refused, not the branch's index, and
+    the refusal is the caller's."""
+    message = _subject_refused(monkeypatch)
+    rows = _ledger_rows(probe, monkeypatch)
+    r = _http(probe, "alice", "kj@26.7")
+    detail = r.json()["detail"]
+    refused_subject = {"code": "AUTH_INSUFFICIENT", "message": message, "reason": "subject_refused"}
+    assert r.status_code == 403 and detail == refused_subject
+    assert [(e.transport, e.error_code, e.status_class) for e in rows] == [
+        ("http", "AUTH_INSUFFICIENT", "client")
+    ]
+    assert probe["authz"] == [] and probe["ran"] == []
+
+
 def test_a_name_that_is_no_branch_form_reaches_the_gate_as_given(probe: dict[str, Any]) -> None:
     for name in ("code-kj", "nosuch@master"):
         _http(probe, "alice", name)
@@ -485,12 +559,11 @@ def test_only_a_code_op_reads_the_form() -> None:
 # ------------------------------------------------------------------ the MCP screen
 
 
-class _Auth:
-    org = ORG
-    subject = "sa:agent-x"
-
-    def can_access(self, org: str, ns: str) -> bool:
-        return True
+# The token the screen is handed, as `authenticate_token` builds it, holding no role: a refusal
+# adds no unwielded `platform_admin` note.
+_AUTH = AuthInfo(
+    subject="sa:agent-x", org=ORG, namespaces=("*",), roles=(), is_service_account=True
+)
 
 
 def _screen(  # type: ignore[no-untyped-def]
@@ -517,7 +590,7 @@ def _screen(  # type: ignore[no-untyped-def]
     }
 
     async def run() -> tuple[Any, Any]:
-        refused = await mcp_auth._screen_tool_call(req, _Auth())  # type: ignore[arg-type]
+        refused = await mcp_auth._screen_tool_call(req, _AUTH)
         return refused, nr.RESOLVED.get()
 
     refused, note = asyncio.run(run())
@@ -556,6 +629,35 @@ def test_the_mcp_screen_refuses_a_check_that_could_not_run_as_the_servers_failur
     assert refused is not None
     assert refused["result"]["structuredContent"]["code"] == "AUTH_INSUFFICIENT"
     assert args["namespace"] == "kj@26.7" and faults == [True]
+
+
+def test_the_mcp_screen_answers_a_refused_subject_on_a_branch_name_as_the_op_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.transport import mcp_auth
+
+    message = _subject_refused(monkeypatch)
+    ledgered: list[tuple[str, bool]] = []
+    monkeypatch.setattr(
+        mcp_auth,
+        "_ledger_refusal",
+        lambda *a, **k: ledgered.append((k["error_code"], k.get("server_fault", False))),
+    )
+    args = {"namespace": "kj@26.7", "query": "q"}
+    params = {"name": "loom_code_search", "arguments": args}
+    req = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": params}
+    refused = asyncio.run(mcp_auth._screen_tool_call(req, _AUTH))
+    assert refused is not None
+    body = refused["result"]["structuredContent"]
+    # The op gate's refusal over MCP (`_authorize_call`), with no index reason.
+    assert body == {
+        "error": f"role check failed for code.search: {message}",
+        "code": "AUTH_INSUFFICIENT",
+        "required_role": "VIEWER",
+        "reason": "subject_refused",
+    }
+    assert ledgered == [("AUTH_INSUFFICIENT", False)]
+    assert args["namespace"] == "kj@26.7"
 
 
 def test_the_mcp_screen_leaves_a_tracker_tool_alone(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -732,7 +834,7 @@ def test_an_omitted_org_resolves_and_reads_in_the_code_plane_org_on_both_transpo
     monkeypatch.setattr(gates, "may_read", may_read, raising=False)
 
     op = OPERATIONS_BY_NAME["code.search"]
-    http = asyncio.run(gates.with_branch_name(op, {"namespace": "pl@26.7"}, _Auth()))  # type: ignore[arg-type]
+    http = asyncio.run(gates.with_branch_name(op, {"namespace": "pl@26.7"}, _AUTH))
     http_reads = list(reads)
     reads.clear()
 
@@ -743,8 +845,14 @@ def test_an_omitted_org_resolves_and_reads_in_the_code_plane_org_on_both_transpo
         "method": "tools/call",
         "params": {"name": "loom_code_search", "arguments": args},
     }
-    assert asyncio.run(mcp_auth._screen_tool_call(req, _Auth())) is None  # type: ignore[arg-type]
+    assert asyncio.run(mcp_auth._screen_tool_call(req, _AUTH)) is None
     assert http["namespace"] == args["namespace"] == "code-pl-26-7"
     # the screen then reads the namespace it resolved to: in that org too, never the token's
     assert reads[: len(http_reads)] == http_reads and reads[-1] == (plane, "code-pl-26-7")
     assert {org for org, _ in reads} == {plane}
+
+    # a name that is no branch is read in the code plane's org as well
+    reads.clear()
+    req["params"]["arguments"] = {"namespace": "code-pl", "query": "q"}
+    assert asyncio.run(mcp_auth._screen_tool_call(req, _AUTH)) is None
+    assert reads == [(plane, "code-pl")]

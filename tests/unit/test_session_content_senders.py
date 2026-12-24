@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import pytest
 
+from scripts.codegen.op_reach_census import _sdk_index
 from server.operations.registry import OPERATIONS_BY_NAME
 from tests.unit.session_content_senders import collect, javascript_sites, python_sites
 
@@ -26,6 +28,9 @@ FLOOR = frozenset(
         "working_memory.append",
         "run.begin",
         "run.complete",
+        "run.progress",
+        "decision.record",
+        "run.intent",
         "code.outcome",
         "cost.record_turns",
         "ui.vitals",
@@ -56,29 +61,51 @@ def _changed_sources(root, pins):
     return {
         path
         for path, digest in pins.items()
-        if hashlib.sha256((root / path).read_bytes()).hexdigest() != digest
+        if not (root / path).is_file()
+        or hashlib.sha256((root / path).read_bytes()).hexdigest() != digest
     }
 
 
 def test_shipped_automatic_senders_have_an_admission_class_or_reviewed_exception():
     classified = {name for name, op in OPERATIONS_BY_NAME.items() if op.session_content}
-    assert FLOOR <= classified
+    assert FLOOR <= classified, "Ops in FLOOR not registered with session_content"
     sites = collect(ROOT)
     reviewed = json.loads(Path(__file__).with_name("session_content_senders.json").read_text())
     exceptions = reviewed["sites"]
-    assert not _unclassified(sites, classified, exceptions), "Review new sender content provenance"
-    assert set(exceptions) == {site.key for site in sites if site.op not in classified}
+    assert not _unclassified(sites, classified, exceptions), (
+        "Sends of ops not marked session_content with no entry in the JSON's sites"
+    )
+    assert set(exceptions) <= {site.key for site in sites if site.op not in classified}, (
+        "Entries in the JSON's sites that match no send of an op not marked session_content"
+    )
     assert not _changed_sources(ROOT, reviewed["reviewed_source_sha256"]), (
-        "Review changed sender and body-builder provenance before renewing an exception"
+        "Pinned files whose digest differs or that are gone"
     )
     assert {site.path for site in sites if site.key in exceptions} <= set(
         reviewed["reviewed_source_sha256"]
+    ), "Files of sends with an entry in the JSON's sites and no pin"
+    categories = ("bootstrap", "delivery", "explicit", "reference", "scope")
+    bad = sorted(
+        key
+        for key, entry in exceptions.items()
+        if not isinstance(entry, dict)
+        or not entry.get("reason")
+        or entry.get("category") not in categories
     )
-    assert all(
-        entry["reason"]
-        and entry["category"] in {"scope", "reference", "explicit", "delivery", "bootstrap"}
-        for entry in exceptions.values()
-    )
+    assert not bad, f"Entries in the JSON's sites without a reason or a category in {categories}"
+
+
+def test_edited_files_go_only_to_ops_that_take_them_as_session_content():
+    note = (ROOT / "integrations/claude-code-plugin/lib/code-note.mjs").read_text()
+    declared = re.search(r"SENT_OPS = new Set\(\[(.*?)\]\)", note, re.DOTALL)
+    assert declared
+    ops = [OPERATIONS_BY_NAME[name] for name in re.findall(r'"(.+?)"', declared[1])]
+    assert ops
+    fields = {"working_files", "working_deleted"}
+    assert [op.name for op in ops if not fields <= op.input_model.model_fields.keys()] == []
+    assert [
+        op.name for op in ops if not (op.session_content or fields <= op.session_content_fields)
+    ] == []
 
 
 def test_independent_delivery_roots_are_present_in_the_actual_census():
@@ -88,12 +115,15 @@ def test_independent_delivery_roots_are_present_in_the_actual_census():
         "integrations/grep-shim/lib/shim.mjs",
         "integrations/cursor/cursor-session-hook.sh",
         "integrations/generic/ingest.sh",
-        "server/cli/shell.py",
+        "server/cli/_ingest_http.py",
+        "server/cli/_ingest_sessions.py",
         "sdk/python/loom/memory.py",
-    } <= paths
-    for plugin in ("claude-code-plugin", "codex-plugin"):
-        assert f"integrations/{plugin}/hooks/loom-capture.mjs" in paths
-        assert f"integrations/{plugin}/lib/flush-job.mjs" in paths
+        *(
+            f"integrations/{plugin}/{file}"
+            for plugin in ("claude-code-plugin", "codex-plugin")
+            for file in ("hooks/loom-capture.mjs", "lib/flush-job.mjs")
+        ),
+    } <= paths, "A delivery root has no send the census finds"
 
 
 @pytest.mark.parametrize(
@@ -184,17 +214,39 @@ def test_session_capture_producers_keep_their_named_operations_in_the_census():
         "conversation.append",
         "memory.set_from_messages",
         "conversation.create",
-    } <= {site.op for site in sites}
+    } <= {site.op for site in sites}, (
+        "An op in this set has no send the census finds in sdk/python/loom/session.py"
+    )
 
 
 def test_cli_urllib_request_collects_the_formatted_url_operation():
     source = """
-def _cmd_ingest_transcript(args):
-    req = urllib.request.Request(f"{base}/v1/conversation.append", data=encoded)
+def post_turn(base, headers, body, *, use_import):
+    if use_import:
+        req = urllib.request.Request(f"{base}/v1/conversation.import", data=encoded)
+    else:
+        req = urllib.request.Request(f"{base}/v1/conversation.append", data=encoded)
     return urllib.request.urlopen(req)
 """
-    sites = python_sites(source, "server/cli/shell.py", {}, {})
-    assert {site.op for site in sites} == {"conversation.append"}
+    sites = python_sites(source, "server/cli/_ingest_http.py", {}, {})
+    assert {site.op for site in sites} == {"conversation.append", "conversation.import"}
+
+
+def test_a_session_import_queues_its_transcript_to_the_extraction_op_alone():
+    """Fails when the session import's automatic send of transcript windows leaves the
+    census (a renamed entry, or `post_op` read by its first argument, the server URL), or
+    goes to an op not marked session_content."""
+    path = "server/cli/_ingest_sessions.py"
+    sites = python_sites((ROOT / path).read_text(), path, {}, {})
+    assert {site.op for site in sites} == {"memory.set_from_messages"}
+    assert OPERATIONS_BY_NAME["memory.set_from_messages"].session_content
+    source = """
+def _queue(run, body):
+    return post_op(run.base, run.headers, "conversation.append", body, timeout=30.0)
+def _undo_call(target, body):
+    return post_op(target.base, target.headers, "conversation.undo_import", body, timeout=1)
+"""
+    assert {site.op for site in python_sites(source, path, {}, {})} == {"conversation.append"}
 
 
 def test_unchanged_call_with_changed_argument_provenance_invalidates_source_review(tmp_path):
@@ -206,3 +258,34 @@ def test_unchanged_call_with_changed_argument_provenance_invalidates_source_revi
         'query = messages[-1].content\nclient.call("knowledge.search", {"query": query})\n'
     )
     assert _changed_sources(tmp_path, pins) == {path.name}
+
+
+def test_a_deleted_pinned_file_reads_as_changed(tmp_path):
+    path = tmp_path / "adapter.py"
+    path.write_text('client.call("knowledge.search", {"query": query})\n')
+    pins = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()}
+    path.unlink()
+    assert _changed_sources(tmp_path, pins) == {path.name}
+
+
+def test_a_client_method_that_sends_a_route_by_its_name_posts_that_op(tmp_path):
+    """Fails when the SDK index loses a send whose route a module binds to a name, in the
+    method's own module or in one it imports the name from: the sends of that method
+    leave the census."""
+    sdk = tmp_path / "sdk/python/loom"
+    sdk.mkdir(parents=True)
+    (sdk / "_routes.py").write_text('DOWNLOAD_ROUTE = "/v1/knowledge.download"\n')
+    (sdk / "files.py").write_text(
+        "from loom._routes import DOWNLOAD_ROUTE\n"
+        'PLAN: Final = "/v1/compliance.export"\n'
+        "class Files:\n"
+        "    async def download(self, uri):\n"
+        '        return await self.transport.request("GET", DOWNLOAD_ROUTE, params={"uri": uri})\n'
+        "    async def plan(self, body):\n"
+        "        return await self.transport.post(PLAN, body)\n"
+    )
+    assert _sdk_index(tmp_path)[0]["Files"] == {
+        "download": {"knowledge.download"},
+        "plan": {"compliance.export"},
+    }
+    assert _sdk_index(ROOT)[0]["KnowledgeClient"]["download"] == {"knowledge.download"}

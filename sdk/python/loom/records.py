@@ -111,16 +111,23 @@ class MemoryRecordClient:
         filters: Mapping[str, str] | None = None,
         predicates: Sequence[Mapping[str, Any]] | None = None,
         as_of: datetime | str | None = None,
+        known_as_of: datetime | str | None = None,
         limit: int = 100,
         namespace: str | None = None,
     ) -> dict[str, Any]:
         """The active records of `schema_name`: `filters` is exact string
         equality per field; `predicates` are typed comparisons
         (`{"field", "op": eq|ne|gt|gte|lt|lte, "number"|"boolean"|"string"}`)
-        or state questions (`{"field", "value_state": unknown|absent|…}`);
-        `as_of` reads the records valid at that instant. Returns `rows`
-        (each with `record`, `field_states`, `record_id`, `memory_key`) and
-        `truncated`."""
+        or state questions (`{"field", "value_state": unknown|absent|…}`).
+        Returns `rows` (each with `record`, `field_states`, `record_id`,
+        `memory_key`) and `truncated`.
+
+        `known_as_of` is a record time: the records the query returned then, read
+        from their version history. `as_of` is a world time: for each logical key,
+        the record that applied then, whatever its status today; a record whose
+        `valid_to` equals it is outside. With either, the answer carries `coverage`
+        and each row `version`, `recorded_at`, `since` and `superseded_at`, and
+        under `as_of` its `valid_basis`."""
         body: dict[str, Any] = self._scope(namespace)
         body.update({"schema_name": schema_name, "limit": limit})
         if filters:
@@ -129,6 +136,8 @@ class MemoryRecordClient:
             body["predicates"] = [dict(p) for p in predicates]
         if as_of is not None:
             body["as_of"] = _iso(as_of)
+        if known_as_of is not None:
+            body["known_as_of"] = _iso(known_as_of)
         return await self._agent.transport.post("/v1/memory.record.query", body)
 
     async def history(
@@ -187,13 +196,16 @@ class MemorySchemaClient:
         description: str = "",
         status: str = "active",
         created_by: str = "",
+        link: Mapping[str, Any] | None = None,
         namespace: str | None = None,
     ) -> dict[str, Any]:
         """Register (or re-register) schema `name`. Each field is
         `{"name", "type": string|number|integer|boolean, "required",
         "identity", "enum_values", "pattern", "min_length", "max_length",
         "min_value", "max_value", "description"}`; identity fields derive a
-        record's key when the writer names none. Returns `schema_id`,
+        record's key when the writer names none. `link`
+        (`{"relation", "address_field", "title_field"}`) makes each record a
+        lead link from the item its address field names. Returns `schema_id`,
         `name`, `field_count`, `status`."""
         body: dict[str, Any] = self._scope(namespace)
         body.update(
@@ -205,6 +217,8 @@ class MemorySchemaClient:
                 "status": status,
             }
         )
+        if link is not None:
+            body["link"] = dict(link)
         return await self._agent.transport.post("/v1/memory_schema.register", body)
 
     async def list(

@@ -9,45 +9,37 @@ and the ledger would record it as INTERNAL_ERROR.
 
 `refusal_body(e)` classifies: a 4xx other than 401 is a refusal and comes back
 as `isError: true` with the structured body. A 401 (the session must
-re-authenticate) and a 5xx (the server failed) stay transport errors; a 5xx
-Loom raised on purpose (`server_failure`) keeps its code and retry hint there.
+re-authenticate) and a 5xx (the server failed) stay transport errors; one Loom
+raised with a code (`server_failure`) keeps its code and retry hint there.
 """
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable
 from typing import Any
-
-# A 401 means the credential itself failed; the client must re-authenticate,
-# so it stays a transport error. 5xx is a server failure.
-_NOT_REFUSALS = frozenset({401})
-
-
-def _status_and_detail(e: BaseException) -> tuple[int, Any, dict[str, str]] | None:
-    from server.core.errors import LoomServerError
-
-    if isinstance(e, LoomServerError):
-        return int(e.status_code), e.to_detail(), {}
-    status = getattr(e, "status_code", None)
-    if isinstance(status, int) and hasattr(e, "detail"):  # fastapi/starlette HTTPException
-        return status, getattr(e, "detail", None), dict(getattr(e, "headers", None) or {})
-    return None
 
 
 def refusal_body(e: BaseException) -> dict[str, Any] | None:
     """The structured refusal for a handler's 4xx, or None when `e` is not
-    one (a bug, a 5xx, a 401)."""
-    got = _status_and_detail(e)
+    one (a bug, a 5xx, a 401). An error that carries an `mcp_message` answers it in
+    place of its message: the sentence that names only the fields MCP lists."""
+    from server.core.errors import NOT_REFUSALS, default_code, status_and_detail
+
+    got = status_and_detail(e)
     if got is None:
         return None
     status, detail, headers = got
-    if not 400 <= status < 500 or status in _NOT_REFUSALS:
+    if not 400 <= status < 500 or status in NOT_REFUSALS:
         return None
     if isinstance(detail, dict):
         body: dict[str, Any] = dict(detail)
     else:
         body = {"message": str(detail or "")}
-    body.setdefault("code", _default_code(status))
+    body.setdefault("code", default_code(status))
     body.setdefault("message", "")
+    if said := getattr(e, "mcp_message", ""):
+        body["message"] = said
     body["status"] = status
     return _with_retry_after(body, headers)
 
@@ -64,38 +56,33 @@ def _with_retry_after(body: dict[str, Any], headers: dict[str, str]) -> dict[str
 
 
 def server_failure(e: BaseException) -> dict[str, Any] | None:
-    """A 5xx the server raised with a code (a LoomServerError such as OVERLOADED or
-    BACKEND_TIMEOUT, or an HTTPException whose detail names one): its wire detail plus
+    """A 401 or a 5xx the server raised with a code (a LoomServerError such as OVERLOADED
+    or BACKEND_TIMEOUT, or an HTTPException whose detail names one): its wire detail plus
     `status`, the body HTTP answers with. None for anything else. It stays a JSON-RPC
     error, but one that names its code and hint instead of reading as an internal error."""
-    got = _status_and_detail(e)
+    from server.core.errors import NOT_REFUSALS, status_and_detail
+
+    got = status_and_detail(e)
     if got is None:
         return None
     status, detail, headers = got
-    if status < 500 or not isinstance(detail, dict) or not detail.get("code"):
+    if status < 500 and status not in NOT_REFUSALS:
+        return None
+    if not isinstance(detail, dict) or not detail.get("code"):
         return None
     return _with_retry_after({**detail, "status": status}, headers)
 
 
 def refusal_text(body: dict[str, Any]) -> str:
-    """One line for the text block: code, message, and the next step."""
+    """One line for the text block: code, message, and the next step, a sentence or the
+    tool call a rendered `next` names."""
     line = f"{body.get('code')}: {body.get('message') or ''}".strip()
     nxt = body.get("next") or body.get("instead")
     if isinstance(nxt, str) and nxt and nxt not in line:
         line += f" Next: {nxt}"
+    elif isinstance(nxt, dict) and isinstance(tool := nxt.get("tool"), str):
+        line += f" Next: call {tool} with {json.dumps(nxt.get('arguments') or {})}"
     return line
-
-
-def _default_code(status: int) -> str:
-    return {
-        400: "BAD_REQUEST",
-        403: "AUTH_INSUFFICIENT",
-        404: "RESOURCE_NOT_FOUND",
-        409: "CONFLICT",
-        422: "VALIDATION_FAILED",
-        423: "LOCKED",
-        429: "RATE_LIMITED",
-    }.get(status, f"HTTP_{status}")
 
 
 def _with_line(block: dict[str, Any], line: str) -> dict[str, Any]:
@@ -110,27 +97,53 @@ def classify_tool_errors(resp: dict[str, Any]) -> dict[str, Any]:
     A fault carries its code (`INTERNAL_ERROR` for one Loom does not name)."""
     from server.core.errors import classified
 
+    return _on_refusal(resp, classified, _class_line)
+
+
+def _class_line(body: dict[str, Any]) -> str:
+    # The text says it too, for a host that shows the model only the text.
+    said = "do not retry unchanged"
+    if body["retryable"]:
+        wait = body.get("retry_after_s")
+        said = "retry later" if wait is None else f"retry after {wait} s"
+    return f"\n({body['category']}: {said})"
+
+
+def with_error_detail(
+    resp: dict[str, Any], annotate: Callable[[dict[str, Any], int], dict[str, Any]]
+) -> dict[str, Any]:
+    """`resp` with the op's own fields (`Operation.error_detail`) on its coded refusal
+    body, and its `next_step` as a line of each text block, or on its JSON-RPC error
+    `data`, as HTTP's `detail` carries them."""
+    return _on_refusal(resp, annotate, _step_line)
+
+
+def _step_line(body: dict[str, Any]) -> str:
+    step = body.get("next_step")
+    return f"\n{step}" if isinstance(step, str) and step else ""
+
+
+def _on_refusal(
+    resp: dict[str, Any],
+    change: Callable[[dict[str, Any], int], dict[str, Any]],
+    line: Callable[[dict[str, Any]], str],
+) -> dict[str, Any]:
+    """`resp` with `change(body, status)` in place of its coded refusal body, and `line`
+    of the changed body added to each text block; or `change(data, status)` in place of
+    its coded JSON-RPC error `data`. Anything else is returned unchanged."""
     result = resp.get("result")
     if isinstance(result, dict) and result.get("isError"):
         body = result.get("structuredContent")
-        if isinstance(body, dict) and body.get("code"):
-            classed = classified(body, _status_of(body, 0))
-            # The text says it too, for a host that shows the model only the text.
-            said = "do not retry unchanged"
-            if classed["retryable"]:
-                wait = classed.get("retry_after_s")
-                said = "retry later" if wait is None else f"retry after {wait} s"
-            line = f"\n({classed['category']}: {said})"
-            content = [_with_line(c, line) for c in result.get("content") or []]
-            answer = {**result, "structuredContent": classed, "content": content}
-            return {**resp, "result": answer}
-        return resp
+        if not isinstance(body, dict) or not body.get("code"):
+            return resp
+        changed = change(body, _status_of(body, 0))
+        said = line(changed)
+        content = [_with_line(c, said) for c in result.get("content") or []]
+        return {**resp, "result": {**result, "structuredContent": changed, "content": content}}
     error = resp.get("error")
-    if not isinstance(error, dict):
-        return resp
-    data = error.get("data")
-    if isinstance(data, dict) and data.get("code"):
-        return {**resp, "error": {**error, "data": classified(data, _status_of(data, 500))}}
+    data = error.get("data") if isinstance(error, dict) else None
+    if isinstance(error, dict) and isinstance(data, dict) and data.get("code"):
+        return {**resp, "error": {**error, "data": change(data, _status_of(data, 500))}}
     return resp
 
 

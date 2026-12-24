@@ -3,15 +3,26 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 from loom import Agent
 from loom.errors import LoomError
+from loom.tools import _RECALL_MARK_FIELDS, LOOM_TOOL_SPECS
 
 from server.memory.api.models_crud import MemorySetOutput
 from server.memory.api.models_search import MemorySearchOutput, _MemorySearchHit
+from server.memory.domain.event_refs import EventFlag
+from server.memory.domain.use_guidance import guidance_for_row
+
+SDK = Path(__file__).resolve().parents[2] / "sdk"
+# What loom_recall answers for a search answer, which every SDK with the tool is held to.
+RECALL_VECTORS: list[dict[str, Any]] = json.loads(
+    (SDK / "testdata/recall_vectors.json").read_text(encoding="utf-8")
+)["vectors"]
 
 
 def _agent(reply: dict[str, Any]) -> tuple[Agent, list[dict[str, Any]]]:
@@ -75,6 +86,7 @@ async def test_remember_preserves_the_wire_receipt(receipt: dict[str, Any], stor
 
 @pytest.mark.parametrize("state", ["fresh", "changed", "unresolved", "missing"])
 async def test_recall_keeps_code_state_and_provenance(state: str) -> None:
+    guidance = guidance_for_row({"status": "conflicted"}, code_state=state)
     hit = _MemorySearchHit(
         memory_key="claim",
         memory_type="semantic",
@@ -82,6 +94,7 @@ async def test_recall_keeps_code_state_and_provenance(state: str) -> None:
         similarity=0.9,
         distance=0.1,
         code_state=state,
+        use_guidance=guidance,
         status="conflicted",
         source_class="external",
         source_resource_id="src/reader.py",
@@ -95,6 +108,10 @@ async def test_recall_keeps_code_state_and_provenance(state: str) -> None:
     try:
         out = json.loads(await agent.tools().execute("loom_recall", {"query": "reader"}))
         assert out["abstain"] is False
+        assert out["memories"][0]["use_guidance"] == guidance.model_dump()
+        from loom.memory import _parse_search_hit
+
+        assert _parse_search_hit(reply["results"][0]).use_guidance == guidance.model_dump()
         for field in (
             "code_state",
             "status",
@@ -106,6 +123,58 @@ async def test_recall_keeps_code_state_and_provenance(state: str) -> None:
             "namespace",
         ):
             assert out["memories"][0][field] == getattr(hit, field)
+    finally:
+        await agent.close()
+
+
+async def test_recall_keeps_the_event_that_makes_a_memory_out_of_date() -> None:
+    event = EventFlag(
+        ref="#4127",
+        kind="pr",
+        state="merged",
+        at=datetime(2026, 9, 1, tzinfo=UTC),
+        title="Move retries to the queue",
+        cue="until",
+        writer="dana",
+    )
+    hit = _MemorySearchHit(
+        memory_key="retry",
+        memory_type="semantic",
+        content_excerpt="Retries move to the queue once #4127 lands",
+        similarity=0.9,
+        distance=0.1,
+        event=event,
+    )
+    reply = MemorySearchOutput(results=[hit], embedding_model="test").model_dump(mode="json")
+    agent, _ = _agent(reply)
+    try:
+        out = json.loads(await agent.tools().execute("loom_recall", {"query": "retries"}))
+        assert out["memories"][0]["event"] == event.model_dump(mode="json")
+    finally:
+        await agent.close()
+
+
+async def test_recall_labels_only_an_undecided_memory_with_its_speaker_and_stage() -> None:
+    def hit(key: str, stage: str) -> _MemorySearchHit:
+        return _MemorySearchHit(
+            memory_key=key,
+            memory_type="semantic",
+            content_excerpt="Use a queue for retries",
+            similarity=0.9,
+            distance=0.1,
+            said_by="assistant",
+            stage=stage,
+        )
+
+    hits = [hit("idea", "undecided"), hit("choice", "decided"), hit("fact", "")]
+    reply = MemorySearchOutput(results=hits, embedding_model="test").model_dump(mode="json")
+    agent, _ = _agent(reply)
+    try:
+        out = json.loads(await agent.tools().execute("loom_recall", {"query": "retries"}))
+        idea, choice, fact = out["memories"]
+        assert (idea["said_by"], idea["stage"]) == ("assistant", "undecided")
+        for decided in (choice, fact):
+            assert "said_by" not in decided and "stage" not in decided
     finally:
         await agent.close()
 
@@ -138,6 +207,31 @@ async def test_recall_preserves_abstention_even_when_a_weak_hit_is_served() -> N
         assert out["memories"][0]["below_threshold"] is True
     finally:
         await agent.close()
+
+
+@pytest.mark.parametrize("vector", RECALL_VECTORS, ids=lambda v: str(v["name"]))
+async def test_recall_answers_as_the_shared_vector_says(vector: dict[str, Any]) -> None:
+    agent, _ = _agent(vector["answer"])
+    try:
+        tools = agent.tools(max_result_chars=vector["max_result_chars"])
+        text = await tools.execute("loom_recall", {"query": "retries"})
+        assert len(text) <= vector["max_result_chars"]
+        assert json.loads(text) == vector["result"]
+    finally:
+        await agent.close()
+
+
+def test_recall_reads_the_fields_the_server_sends() -> None:
+    assert set(_RECALL_MARK_FIELDS) <= set(_MemorySearchHit.model_fields)
+    assert {"searched", "private_results"} <= set(MemorySearchOutput.model_fields)
+
+
+def test_the_sdks_describe_recall_in_the_same_words() -> None:
+    (python,) = [s["description"] for s in LOOM_TOOL_SPECS if s["name"] == "loom_recall"]
+    rust_specs = json.loads((SDK / "rust/src/tool_specs.json").read_text(encoding="utf-8"))
+    assert python in [s["description"] for s in rust_specs]
+    typescript = (SDK / "typescript/src/tools.ts").read_text(encoding="utf-8")
+    assert json.dumps(python, ensure_ascii=False) in typescript
 
 
 @pytest.mark.parametrize("with_governed", [True, False])
@@ -234,6 +328,19 @@ async def test_memory_set_sends_explicit_file_references_including_clear(files: 
         assert calls[0]["files"] == files
         assert calls[0]["tags"] == ["repo:0123456789"]
         assert calls[0]["namespace"] == "support"
+    finally:
+        await agent.close()
+
+
+@pytest.mark.parametrize("op", ["set", "pin"])
+async def test_a_save_sends_its_stage_and_scope_only_when_given(op: str) -> None:
+    agent, calls = _agent(MemorySetOutput(version=3).model_dump())
+    try:
+        save = getattr(agent.memory, op)
+        await save("retries", "Cap the retries at 2", stage="decided", only_for="branch")
+        await save("retries", "Cap the retries at 2")
+        assert (calls[0]["stage"], calls[0]["only_for"]) == ("decided", "branch")
+        assert not {"stage", "only_for"} & set(calls[1])
     finally:
         await agent.close()
 

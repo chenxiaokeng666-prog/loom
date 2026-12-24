@@ -15,8 +15,14 @@ from fastapi.testclient import TestClient
 
 from server.code.app import common as cc
 from server.code.domain.index import verdicts
+from server.core.errors import listed_errors
+from server.core.listed_names import KEY_NOT_SHOWN, NAME_NOT_SHOWN_AT
+from server.observability import degradations
 from server.observability.event_args import bounded_error, validation_error_text
 from server.settings import settings
+
+# The identity a refusal's ledger row is filed under, which its trace row names.
+_FILED = {"org": "o", "namespace": "n", "agent": "-", "user_id": "-", "session_id": "-"}
 
 # ---- pure helpers ----------------------------------------------------------------
 
@@ -141,6 +147,87 @@ def test_validation_error_text_names_the_field_first_and_bounds_like_the_ledger(
     )
 
 
+_STRING = "Input should be a valid string"
+_ENDED = f"filter{NAME_NOT_SHOWN_AT}: {_STRING}"
+_LONG = "x" * 300
+
+
+def _cut(text: str) -> str:
+    return text[:199] + "…"
+
+
+@pytest.mark.parametrize(
+    ("errors", "kept"),
+    [
+        # A key the refusal lists whole, past the field's share of the row.
+        ([(("filter", "k" * 2044), _STRING)], _ENDED),
+        ([(("filter", "k" * 93), _STRING)], f"filter.{'k' * 93}: {_STRING}"),
+        ([(("filter", "k" * 94), _STRING)], _ENDED),
+        # What the bound would change: a line break, a run of spaces, a quote mark.
+        ([(("filter", "a\nb"), _STRING)], _ENDED),
+        ([(("filter", "a  b"), _STRING)], _ENDED),
+        (
+            [(("filter", "it's"), "Input should be 'x'")],
+            f"filter{NAME_NOT_SHOWN_AT}: Input should be '…'",
+        ),
+        ([(("filter", "a b"), _STRING)], f"filter.a b: {_STRING}"),
+        # The note follows the field, so the cut of a long message keeps it: the note the
+        # refusal ends a message with, and the row's own.
+        ([(("filter", ""), _LONG)], _cut(f"filter{KEY_NOT_SHOWN}: {_LONG}")),
+        ([(("filter", "k" * 2044), _LONG)], _cut(f"filter{NAME_NOT_SHOWN_AT}: {_LONG}")),
+        # A later error is written whole or not at all, in order: the text ends at the
+        # first that does not fit, and a shorter one after it is left out with it.
+        (
+            [(("a",), _STRING), (("b", "k" * 90), _STRING), (("c", "k" * 90), _STRING)],
+            f"a: {_STRING}; b.{'k' * 90}: {_STRING}; …",
+        ),
+        (
+            [(("a",), _STRING), (("b",), _LONG), (("c",), _STRING)],
+            f"a: {_STRING}; …",
+        ),
+        ([(("a",), _STRING), (("b",), _STRING)], f"a: {_STRING}; b: {_STRING}"),
+    ],
+    ids=[
+        "listed-past-the-share",
+        "at-the-share",
+        "past-the-share",
+        "line-break",
+        "two-spaces",
+        "quote-mark",
+        "one-space",
+        "a-long-message-under-a-key-not-shown",
+        "a-long-message-past-the-share",
+        "a-later-error-left-out",
+        "a-shorter-error-after-one-left-out",
+        "two-that-fit",
+    ],
+)
+def test_the_error_text_of_a_row_names_a_key_whole_or_not_at_all(
+    errors: list[tuple[tuple[str, ...], str]], kept: str
+) -> None:
+    """Fails when the 200 characters a ledger row and a trace row keep of a refusal cut a
+    segment of a field, change one, lose the first error's message to a long one, or lose
+    the note that says the field ends early: such a segment ends the field at its parent,
+    the note follows the field, and the text ends at the first later error that does not
+    fit whole."""
+    listed = listed_errors([{"type": "x", "loc": loc, "msg": msg} for loc, msg in errors])
+    text = validation_error_text(listed)
+    assert bounded_error(text)[1] == cc.bounded_error_text(text) == kept
+
+
+@pytest.mark.asyncio
+async def test_the_422_row_hides_a_key_past_the_fields_share(capture: Any) -> None:
+    """Fails when the trace row of a refusal under a 2,044-character key, which the
+    refusal itself names whole, cuts the key or loses the message."""
+    rows, _, _ = capture
+    listed = listed_errors([{"type": "x", "loc": ("filter", "k" * 2044), "msg": _STRING}])
+    assert listed[0]["loc"] == ["filter", "k" * 2044]
+    cc.schedule_code_trace_validation_failure("code.grep", {"org": "o"}, listed, _FILED)
+    await _flush()
+    (row,) = rows
+    assert row["error_text"] == _ENDED
+
+
 def test_impact_reason_names_why_the_radius_is_empty() -> None:
     assert verdicts.impact_reason("", ["treesitter_only_files"], []) == ""
     assert verdicts.impact_reason(
@@ -227,6 +314,25 @@ async def test_row_carries_as_of_from_the_cache_inside_the_write_task(capture) -
 
 
 @pytest.mark.asyncio
+async def test_a_failed_as_of_read_in_the_write_task_adds_no_note_to_the_request(
+    capture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows, _, _ = capture
+
+    async def _lag_unknown(_repo, org, ns):
+        degradations.partial("git_mirror", "lag_unknown", RuntimeError("gone"))
+        return {}
+
+    monkeypatch.setattr(cc, "index_as_of", _lag_unknown)
+    degradations.begin()
+    _schedule()
+    await _flush()
+    (row,) = rows
+    assert row["lag_commits"] == -1
+    assert degradations.current() == []
+
+
+@pytest.mark.asyncio
 async def test_a_handler_supplied_as_of_block_skips_the_read_and_empty_means_unknown(
     capture,
 ) -> None:
@@ -308,10 +414,9 @@ async def test_the_422_row_names_the_failing_field_the_knobs_and_a_query_digest(
             "type": "less_than_equal",
             "loc": ["depth"],
             "msg": "Input should be less than or equal to 2",
-            "input": 3,
         }
     ]
-    cc.schedule_code_trace_validation_failure("code.impact", body, errors)
+    cc.schedule_code_trace_validation_failure("code.impact", body, errors, _FILED)
     await _flush()
     (row,) = rows
     assert reads == [], "a refused request names no index: no as_of read"
@@ -354,7 +459,7 @@ async def test_the_422_row_names_the_at_commit_the_model_refused(capture, op) ->
     body = {"org": "o", "namespace": "n", **body}
     with pytest.raises(PydanticValidationError) as e:
         model.model_validate(body)
-    cc.schedule_code_trace_validation_failure(op, body, validation_errors(e.value))
+    cc.schedule_code_trace_validation_failure(op, body, validation_errors(e.value), _FILED)
     await _flush()
     (row,) = rows
     assert row["error_text"].startswith("at_commit: ")
@@ -365,9 +470,9 @@ async def test_the_422_row_names_the_at_commit_the_model_refused(capture, op) ->
 async def test_the_422_row_is_written_for_code_ops_only(capture) -> None:
     rows, _, _ = capture
     cc.schedule_code_trace_validation_failure(
-        "memory.search", {"org": "o"}, [{"loc": ["top_k"], "msg": "x"}]
+        "memory.search", {"org": "o"}, [{"loc": ["top_k"], "msg": "x"}], _FILED
     )
-    cc.schedule_code_trace_validation_failure("code.grep", "not a body", [])  # type: ignore[arg-type]
+    cc.schedule_code_trace_validation_failure("code.grep", "not a body", [], _FILED)  # type: ignore[arg-type]
     await _flush()
     assert rows == []
 
@@ -389,7 +494,7 @@ def test_http_422_emits_the_field_on_the_event_and_a_code_trace_row(
     monkeypatch.setattr(
         http_mod,
         "schedule_code_trace_validation_failure",
-        lambda op, body, errs: traced.append((op, body, errs)),
+        lambda op, body, errs, filed: traced.append((op, body, errs)),
     )
     app = FastAPI()
     app.include_router(build_router())

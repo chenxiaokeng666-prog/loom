@@ -1,8 +1,9 @@
-import { cleanup, render, screen } from "../test/rtl";
+import { act, cleanup, render, screen } from "../test/rtl";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { MemoryListEntry } from "../api";
 import { axeViolations } from "../test/axe";
+import { PROTECTED_TIP } from "../lib/format";
 import { MemoryCard, valuePairs } from "./MemoryCard";
 
 const getMemory = vi.hoisted(() => vi.fn());
@@ -22,7 +23,10 @@ const entry: MemoryListEntry = {
 const identity = { org: "acme", namespace: "team", agent: "loom-ui" };
 
 describe("MemoryCard", () => {
-  afterEach(() => cleanup());
+  afterEach(() => {
+    cleanup();
+    getMemory.mockReset();
+  });
 
   it("opens on the card and filters on a tag, with no control inside another", async () => {
     const onSelect = vi.fn();
@@ -57,6 +61,33 @@ describe("MemoryCard", () => {
     expect(open).not.toHaveAccessibleDescription(/prefs\/coffee/);
   });
 
+  // A card that opens nothing stays a focusable button, so the list's arrow keys reach it and
+  // a screen reader hears why; its click and Enter select nothing.
+  it("opens nothing when it is read-only, and says why", async () => {
+    const onSelect = vi.fn();
+    const why = "Preview only: this passage has no memory of its own to open.";
+    const { container } = render(
+      <MemoryCard
+        identity={identity}
+        entry={entry}
+        onSelect={onSelect}
+        readOnly={why}
+        active={false}
+        value="oat milk"
+      />,
+    );
+    const open = screen.getByRole("button", { name: "prefs/coffee" });
+    expect(open).toHaveAttribute("aria-disabled", "true");
+    expect(open).not.toBeDisabled();
+    expect(open).toHaveAccessibleDescription(/oat milk.*Preview only: this passage has no memory of its own to open\./);
+    expect(screen.getByText(why)).toBeVisible();
+    await userEvent.click(open);
+    open.focus();
+    await userEvent.keyboard("{Enter}");
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
   // A row that opens in place has no chevron, and its time is the list
   // time ("3d ago", "Sep 20") with the UTC time behind it, not a clock time without a day.
   it("shows the list time and no chevron", () => {
@@ -84,6 +115,36 @@ describe("MemoryCard", () => {
     expect(screen.queryByText(/"steps"/)).toBeNull();
   });
 
+  it("shows one badge for the memory's worst code state, and none for current, moved or unknown code", () => {
+    const card = (code_state?: string) =>
+      render(
+        <MemoryCard
+          identity={identity}
+          entry={{ ...entry, code_state }}
+          onSelect={() => {}}
+          active={false}
+          value="oat milk"
+        />,
+      );
+    const words = /Code changed|Possibly renamed|Code removed|Current|Moved/;
+    for (const [state, text] of [
+      ["changed", "Code changed"],
+      ["unresolved", "Possibly renamed"],
+      ["missing", "Code removed"],
+    ]) {
+      card(state);
+      // The badge, then its words for a screen reader, in the button's description.
+      expect(screen.getAllByText(words).map((e) => e.textContent)).toEqual([text, `, ${text}`]);
+      expect(screen.getByRole("button", { name: "prefs/coffee" })).toHaveAccessibleDescription(new RegExp(text));
+      cleanup();
+    }
+    for (const state of ["fresh", "moved", "unlinked", undefined]) {
+      card(state);
+      expect(screen.queryByText(words)).toBeNull();
+      cleanup();
+    }
+  });
+
   it("puts the row's aside after the meta, outside the open button", () => {
     render(
       <MemoryCard
@@ -97,6 +158,24 @@ describe("MemoryCard", () => {
     );
     const open = screen.getByRole("button", { name: /prefs\/coffee/ });
     expect(open).not.toContainElement(screen.getByRole("button", { name: "Why this result" }));
+  });
+
+  it("reads a missing preview under the row's user and session", async () => {
+    const row = { ...entry, user_id: "u1", session_id: "s1" };
+    getMemory.mockResolvedValueOnce({ ...row, found: true, value: "oat milk" });
+    render(<MemoryCard identity={identity} entry={row} onSelect={vi.fn()} active={false} />);
+    await screen.findByText("oat milk");
+    expect(getMemory.mock.calls[0]?.[0]).toEqual({ ...identity, agent: "bot", user_id: "u1", session_id: "s1" });
+  });
+
+  it("leaves the preview empty when the lookup returns another session's row", async () => {
+    const row = { ...entry, user_id: "u1", session_id: "s1" };
+    getMemory.mockResolvedValueOnce({ ...row, found: true, session_id: "s2", value: "other session" });
+    await act(async () => {
+      render(<MemoryCard identity={identity} entry={row} onSelect={vi.fn()} active={false} />);
+    });
+    expect(getMemory).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("other session")).toBeNull();
   });
 
   it("says a high row is sensitive and leaves its read to the inspector", () => {
@@ -113,6 +192,200 @@ describe("MemoryCard", () => {
   });
 });
 
+describe("MemoryCard protection", () => {
+  afterEach(() => cleanup());
+
+  it("Protected only where the rule covers it", () => {
+    const card = (row: MemoryListEntry) => (
+      <MemoryCard identity={identity} entry={row} onSelect={() => {}} active={false} value="oat milk" />
+    );
+    const { rerender } = render(card(entry));
+    expect(screen.queryByText("Protected")).toBeNull();
+    rerender(card({ ...entry, protected: true }));
+    expect(screen.getByText("Protected")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /prefs\/coffee/ })).toHaveAccessibleDescription(
+      expect.stringContaining(`Protected (${PROTECTED_TIP})`),
+    );
+  });
+});
+
+describe("MemoryCard stage", () => {
+  afterEach(() => cleanup());
+
+  // An assistant-only preference from a coding session: undecided by the server's stage,
+  // with no decision:proposed tag at all.
+  const idea: MemoryListEntry = {
+    ...entry,
+    memory_key: "ci/caching",
+    memory_type: "preference",
+    pinned: false,
+    tags: ["source:claude-code", "source_role:assistant"],
+    stage: "undecided",
+  };
+  const card = (e: MemoryListEntry, onStageClick?: () => void) => (
+    <MemoryCard
+      identity={identity}
+      entry={e}
+      onSelect={() => {}}
+      onStageClick={onStageClick}
+      active={false}
+      value="x"
+    />
+  );
+
+  it("undecided badge from stage: the badge, its words and a chip that says how to decide it", async () => {
+    const onStageClick = vi.fn();
+    const { container } = render(card(idea, onStageClick));
+    expect(screen.getByText("Undecided")).toBeInTheDocument();
+    const open = screen.getByRole("button", { name: "ci/caching" });
+    expect(open).toHaveAccessibleDescription(/undecided: put forward in a session, never decided/);
+    // The badge sits in the open button; the control is the chip beside it.
+    const chip = screen.getByRole("button", { name: "Filter by Undecided" });
+    expect(open).not.toContainElement(chip);
+    chip.focus();
+    await screen.findByRole("tooltip");
+    expect(chip).toHaveAccessibleDescription(/pin it/);
+    expect(chip).toHaveAccessibleDescription(/edit it/);
+    await userEvent.click(chip);
+    expect(onStageClick).toHaveBeenCalledTimes(1);
+    expect(container.querySelector("[title]")).toBeNull();
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  it("no badge on a pinned proposed row: a pin decided it", () => {
+    render(card({ ...idea, pinned: true, tags: [...idea.tags, "decision:proposed"], stage: "decided" }, vi.fn()));
+    expect(screen.queryByText("Undecided")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Filter by Undecided" })).toBeNull();
+    expect(screen.queryByText(/proposed/)).toBeNull();
+  });
+
+  it("shows no badge from a server a release behind, which sends no stage", () => {
+    const { stage: _, ...older } = idea;
+    render(card(older, vi.fn()));
+    expect(screen.queryByText("Undecided")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Filter by Undecided" })).toBeNull();
+  });
+});
+
+// A refuted or set-aside row is labelled in the list, a search's hits included: a person
+// browsing never reads it as current.
+describe("MemoryCard kind label", () => {
+  afterEach(() => cleanup());
+  const card = (e: MemoryListEntry) => (
+    <MemoryCard identity={identity} entry={e} onSelect={() => {}} active={false} value="x" />
+  );
+  const refuted = {
+    kind: "hypothesis",
+    status: "refuted",
+    status_by: "exp:latency-run",
+    status_on: "2026-12-14",
+  } as const;
+  const hypothesis: MemoryListEntry = {
+    ...entry,
+    memory_key: "hyp:ledger-latency",
+    memory_type: "hypothesis",
+    kind_state: refuted,
+  };
+
+  it("a refuted hit shows its label in the list", async () => {
+    const { container } = render(card(hypothesis));
+    expect(screen.getByText("refuted by exp:latency-run, 14 Dec")).toBeVisible();
+    expect(screen.getByRole("button", { name: "hyp:ledger-latency" })).toHaveAccessibleDescription(
+      /\(refuted by exp:latency-run, 14 Dec\)/,
+    );
+    expect(await axeViolations(container)).toEqual([]);
+    cleanup();
+    render(
+      card({
+        ...hypothesis,
+        memory_type: "decision",
+        kind_state: {
+          kind: "decision",
+          status: "decided",
+          status_by: "",
+          status_on: "",
+          set_aside: { reason: "constraint", note: "infra budget cut", on: "2026-12-15" },
+        },
+      }),
+    );
+    expect(screen.getByText('set aside: a constraint, "infra budget cut", 15 Dec')).toBeVisible();
+  });
+
+  it("no badge for a plain fact or a decision not set aside", () => {
+    const { container } = render(card(entry));
+    const meta = () => container.querySelector("[data-memory-open] > span") as HTMLElement;
+    const plain = meta().textContent;
+    cleanup();
+    // The server serves no kind state for a decision that is not set aside, nor for a
+    // hypothesis from a replica a release behind.
+    const { container: decision } = render(card({ ...entry, memory_type: "decision" }));
+    expect(decision.querySelector("[data-memory-open] > span")?.textContent).toBe(plain);
+    cleanup();
+    render(card({ ...hypothesis, kind_state: { ...refuted, status: "supported" } }));
+    expect(screen.queryByText(/refuted|set aside/)).toBeNull();
+  });
+});
+
+// One badge per ref: what the repository's file holds of the memory, said on the card and
+// in the open button's description (the tooltip opens on hover only, inside the button).
+describe("MemoryCard instruction-file badges", () => {
+  afterEach(() => cleanup());
+  const ref = {
+    repo: "repo:0123456789",
+    repo_name: "acme/app",
+    path: "AGENTS.md",
+    commit: "0123456789abcdef0123456789abcdef01234567",
+    state: "present" as const,
+    current: true,
+  };
+  const card = (refs: MemoryListEntry["instruction_refs"]) =>
+    render(
+      <MemoryCard
+        identity={identity}
+        entry={{ ...entry, instruction_refs: refs }}
+        onSelect={() => {}}
+        active={false}
+        value="oat milk"
+      />,
+    );
+  const open = () => screen.getByRole("button", { name: "prefs/coffee" });
+
+  it("says the file and repository of a line at the current wording, a kept line too", () => {
+    const { container } = card([ref, { ...ref, repo: "repo:9876543210", repo_name: "acme/web", state: "kept" }]);
+    expect(screen.getByText("In AGENTS.md · acme/app")).toBeInTheDocument();
+    expect(screen.getByText("In AGENTS.md · acme/web")).toBeInTheDocument();
+    expect(open()).toHaveAccessibleDescription(/In AGENTS\.md · acme\/app \(commit 0123456789ab\)/);
+    expect(container.textContent).not.toContain("0123456789abcdef");
+  });
+
+  it("says a line at an older wording is still served, and a declined rewrite", () => {
+    card([{ ...ref, current: false, rewrite_declined: true }]);
+    expect(screen.getByText("AGENTS.md has an older wording · acme/app")).toBeInTheDocument();
+    expect(open()).toHaveAccessibleDescription(
+      /Loom serves this memory there until the line is updated; a rewrite was declined in review · commit 0123456789ab/,
+    );
+  });
+
+  it("says a declined line, and names no commit for a ref without one", () => {
+    card([{ ...ref, state: "declined", current: false, commit: "" }]);
+    expect(screen.getByText("Declined in review · acme/app")).toBeInTheDocument();
+    expect(open()).not.toHaveAccessibleDescription(/commit/);
+  });
+
+  it("cuts a long path to 40 characters from its end, and names a repository it has no name for", () => {
+    const path = ".claude/rules/backend/services/payments/ledger/AGENTS.md";
+    card([{ ...ref, path, repo_name: "" }]);
+    const shown = `…${path.slice(-39)}`;
+    expect(shown).toHaveLength(40);
+    expect(screen.getByText(`In ${shown} · a repository`)).toBeInTheDocument();
+  });
+
+  it("shows no badge for a memory without refs", () => {
+    card(undefined);
+    expect(screen.queryByText(/ · /)).toBeNull();
+  });
+});
+
 describe("valuePairs", () => {
   it("reads an object or a JSON object string, and nothing else", () => {
     expect(valuePairs({ a: 1, b: [1, 2], c: { d: true }, e: null })).toBe('a: 1 · b: 1, 2 · c: {"d":true} · e: null');
@@ -121,5 +394,61 @@ describe("valuePairs", () => {
     expect(valuePairs('{"cut": "off')).toBeNull();
     expect(valuePairs("[1,2]")).toBeNull();
     expect(valuePairs({})).toBeNull();
+  });
+});
+
+describe("MemoryCard scope", () => {
+  afterEach(() => cleanup());
+
+  const card = (over: Partial<MemoryListEntry>) => (
+    <MemoryCard identity={identity} entry={{ ...entry, ...over }} onSelect={() => {}} active={false} value="x" />
+  );
+
+  it.each([
+    [{ tags: ["scope:session"], fact_scope: "session" as const }, "session only"],
+    [
+      { tags: ["scope:branch", "branch:feat/x"], fact_scope: "branch" as const, fact_branch: "feat/x" },
+      "branch feat/x only",
+    ],
+    [{ tags: ["scope:person"], fact_scope: "person" as const, fact_scope_label: "(applies to you)" }, "applies to you"],
+    [
+      { tags: ["scope:person"], fact_scope: "person" as const, fact_scope_label: "(applies to dana)" },
+      "applies to dana",
+    ],
+    // The list marks a session that idled or a branch that merged.
+    [{ tags: ["scope:session"], fact_scope: "session" as const, fact_scope_ended: true }, "session ended"],
+    [
+      {
+        tags: ["scope:branch", "branch:feat/x"],
+        fact_scope: "branch" as const,
+        fact_branch: "feat/x",
+        fact_scope_ended: true,
+      },
+      "branch feat/x merged",
+    ],
+    // A server a release behind sends no scope fields: the card reads the tags.
+    [{ tags: ["scope:branch", "branch:feat/y"] }, "branch feat/y only"],
+    [{ tags: ["scope:person"] }, "applies to one person"],
+  ])("badges a scoped row (%o) and says it in the description", async (over, badge) => {
+    const { container } = render(card(over));
+    expect(screen.getByText(badge)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "prefs/coffee" })).toHaveAccessibleDescription(new RegExp(badge));
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  // Where a memory applies is not who can read it, except in a private note.
+  it("says who can read a person's memory, and not of a private note", () => {
+    const scoped = { fact_scope: "person" as const, fact_scope_label: "(applies to you)" };
+    const everyone = expect.stringContaining("applies to you (Everyone in this namespace can read it.)");
+    const { rerender } = render(card(scoped));
+    const row = screen.getByRole("button", { name: "prefs/coffee" });
+    expect(row).toHaveAccessibleDescription(everyone);
+    rerender(card({ ...scoped, private: true }));
+    expect(row).not.toHaveAccessibleDescription(everyone);
+  });
+
+  it("shows no scope badge on a row that applies everywhere", () => {
+    render(card({}));
+    expect(screen.queryByText(/ only$|^applies to/)).toBeNull();
   });
 });

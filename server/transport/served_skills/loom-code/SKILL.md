@@ -1,25 +1,20 @@
 ---
 name: loom-code
-description: "Use before you grep or open files to answer how Loom-indexed code works, where it is defined, who calls it, what a change touches."
+description: "Use before you grep or open Loom-indexed code: how it works, where it is, who calls it, what a change touches, a Mermaid diagram."
 ---
 
 # loom-code — the indexed answer before the grep reflex
 
-The thought "let me grep for that" or "let me read a few files" is the cue:
-pick a row below; `loom_code_grep` covers exact literals too. A
-`loom_code_search` that abstains on everything means the repository is not
-indexed: work locally.
+The thought "let me grep for that" or "let me read a few files" is the cue: pick a row below.
 
-Loom indexes this codebase (symbols, call graph,
-tests, PR history), served as MCP tools. Choose the operation that answers the question; do not call tools just to
-show use. Static callers and impact can be lower bounds.
+Loom indexes this codebase (symbols, call graph, tests, PR history). Choose the
+operation that answers the question.
 
-If the current prompt already supplied sufficient evidence, use it
-without repeating the lookup. Skip code retrieval for memory-only questions,
-ordinary chat and self-contained tasks. Use memory tools for saved decisions.
-If the needed code tool is deferred, use client tool discovery (ToolSearch in
-Claude Code). A definition does not supply its callers. Retrieve the missing
-evidence, then stop. Quoting an identifier or error in a code question does not
+If the current prompt already supplied sufficient evidence, use it without repeating
+the lookup. Skip code retrieval for memory-only questions, ordinary chat and self-contained
+tasks. Use memory tools for saved decisions. If the needed code tool is deferred, use client
+tool discovery (ToolSearch in Claude Code). A definition does not supply its callers. Retrieve
+the missing evidence, then stop. Quoting an identifier or error in a code question does not
 make it a literal-search request.
 
 ## The tools (MCP names)
@@ -35,19 +30,44 @@ make it a literal-search request.
 | the function around a `path:line` | `loom_code_symbol` with `name="src/F.cpp:123"`, or `loom_code_enclosing` |
 | how does X work, in prose, with citations | `loom_code_ask` |
 | a bundle for a task (symbols, callers, tests, history) | `loom_code_context_pack` |
+| callers, a change or modules as a Mermaid diagram | `code.diagram` through `loom_op` (`kind`); paste `mermaid` unchanged |
+| a document for a module, when the user asks | `code.draft_doc` through `loom_op` (`repo`, `path`, `tree`): a cited draft a person publishes; relay its `note` |
+| rename a symbol | `loom_code_rename_plan` (`name`, `new_name`); apply it by running its `patch_command` |
+| why this line or code exists | `code.why` through `loom_op` (`path`, `start_line`, `end_line`, `at_commit`: `git merge-base HEAD origin/HEAD`); `no_readable_run`: say no run you can read is linked, not that none exists |
+| review PR N or its evidence | `code.review_brief` through `loom_op` (`pr_number`; `open: true` while open) |
+| catch me up on an area | `code.catch_up` through `loom_op` (`prefix`, `path` or `symbol`); `remember: true` only if the person asks to mark it read |
+| the person asks to see their runs or the questions waiting for them | no tool: point them to the Runs page of the Loom dashboard, or `loom runs` / `loom questions` in their own terminal |
 
-Pass `namespace` when the session primer names it. The MCP code tools infer
-`org` from the token. Grep UNCOMMITTED or unindexed files; abstention permits local fallback.
+Pass `namespace` when the session primer names it. `org` comes from the token.
+Grep UNCOMMITTED or unindexed files.
 
 ## Reading a result
 
-- `abstain: true` is an answer ("nothing relevant"); do not retry with
-  synonyms more than once — grep instead.
+- `abstain: true` is an answer ("nothing relevant"); do not retry with synonyms more than once —
+  grep instead. On `abstain_code` `unknown_namespace`, send one of the names in `did_you_mean`.
+- An answer that says the repository is not indexed (`repo_not_indexed`) holds for
+  every Loom code tool: use grep and Read for the rest of the session.
 - `as_of` names the indexed commit. Line numbers are that commit's; when your
   checkout is at another commit, report them as the index's.
 - Caller and impact counts are floors: static evidence may miss dynamic calls.
+  `registrations` says where a function without callers is registered; it is not dead code.
   A structural claim ("nothing calls X") needs `loom_code_callers`
   evidence, not a hunch.
+
+## Other runs on this code
+
+- Before the first edit of a change that spans two or more files (a rename, a signature
+  change), declare it once, with or without the code index:
+  `loom_op {op: "run.intent", arguments: {source: "declared", paths: [...], symbols: [...], summary: "<one line>"}}`
+  (pass `run_id`: the id your `run.begin` returned).
+- A Loom overlap warning is advisory. Keep going unless your edit changes the named symbol's
+  signature or how this file calls it; then tell your person first, naming the other run only
+  when the warning does. One marked "details hidden" names no run: never guess one.
+- With no person attending (a headless or orchestrated run), make only the change that keeps that
+  signature, and name the overlap in your final summary; ask with `question.ask` only if you cannot.
+- A decision you cannot make alone: when your person is in this conversation, ask them here.
+  Use `question.ask` only when no person is attending or when your person asks you to queue the
+  question, and never answer a question meant for your person.
 
 ## Stop rules
 
@@ -55,6 +75,6 @@ Pass `namespace` when the session primer names it. The MCP code tools infer
   chain callers + impact + history as a ritual.
 - If two loom calls in a row did not move you forward, grep.
 
-The full substitution table (impact, test_gate, pr_check, trace, verify,
-outline, grep neighbours) and the verification gate are in `reference.md`
-beside this file; open it only when one of those rows is what you need.
+Open `reference.md` beside this file only for its full substitution table (impact, test_gate,
+pr_check, trace, verify, outline, grep neighbours, repository groups, directory reads, module
+drafts, why, review briefs, catch-up), applying a rename plan or the verification gate.

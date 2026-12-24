@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from server.core import secrets_at_rest
-from server.insights.api.models_provider_setup import ProviderSetupInput
+from server.insights.api.models_provider_setup import EmbeddingSetup, ProviderSetupInput
 from server.insights.app.provider_credentials import open_configuration, seal_configuration
 from server.insights.store.provider_configuration import write_configuration
 from tests.unit.schema_ddl import column_names
@@ -44,15 +44,29 @@ def test_encrypted_envelope_round_trip(
     assert restored.keys["openai"].get_secret_value() == "embedding-secret"
 
 
+def test_a_saved_local_embedder_opens(
+    monkeypatch: pytest.MonkeyPatch, setup: ProviderSetupInput
+) -> None:
+    # The reader half: a build that saves `local` follows one that opens it.
+    monkeypatch.setattr(
+        secrets_at_rest.settings, "jwt_secret", "test-signing-secret-at-least-32-chars"
+    )
+    embedding = EmbeddingSetup(provider="local", model="local:bge-base")
+    saved = seal_configuration(setup.model_copy(update={"embedding": embedding}), {})
+    restored = open_configuration(saved)
+    assert (restored.embedding.provider, restored.embedding.model) == ("local", "local:bge-base")
+    assert restored.embedding.dimensions == 768
+
+
 def test_rotated_secret_requires_reentry(
     monkeypatch: pytest.MonkeyPatch, setup: ProviderSetupInput
 ) -> None:
     monkeypatch.setattr(
-        secrets_at_rest.settings, "jwt_secret", "first-signing-secret-at-least-32-chars"
+        secrets_at_rest.settings, "sealing_secret", "first-sealing-root-at-least-32-chars"
     )
     envelope = seal_configuration(setup, {})
     monkeypatch.setattr(
-        secrets_at_rest.settings, "jwt_secret", "second-signing-secret-at-least-32-chars"
+        secrets_at_rest.settings, "sealing_secret", "second-sealing-root-at-least-32-chars"
     )
     with pytest.raises(ValueError, match="provider_configuration_unreadable"):
         open_configuration(envelope)
@@ -70,12 +84,16 @@ def test_invalid_payload_never_echoes_secrets(monkeypatch: pytest.MonkeyPatch) -
     assert "secret-value" not in str(exc.value)
 
 
-def test_keys_cannot_be_saved_under_a_weak_secret(
+def test_keys_cannot_be_saved_without_a_sealing_root(
     monkeypatch: pytest.MonkeyPatch, setup: ProviderSetupInput
 ) -> None:
-    monkeypatch.setattr(secrets_at_rest.settings, "jwt_secret", "short")
-    with pytest.raises(ValueError, match="unique LOOM_JWT_SECRET"):
+    monkeypatch.setattr(secrets_at_rest.settings, "sealing_secret", "")
+    with pytest.raises(secrets_at_rest.NoSealingRoot):
         seal_configuration(setup, {})
+    # The signing root plays no part: the checked-in one seals nothing.
+    monkeypatch.setattr(secrets_at_rest.settings, "sealing_secret", "s" * 40)
+    monkeypatch.setattr(secrets_at_rest.settings, "jwt_secret", "short")
+    assert seal_configuration(setup, {})
 
 
 @pytest.mark.asyncio

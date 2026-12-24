@@ -3,7 +3,7 @@
 Every authenticated human caller gets a ``personal-<slug>`` namespace that
 is unambiguously theirs. This module owns the slug rules and the idempotent
 "create if missing" path, with a process-local cache so the hot path is one
-set-membership check.
+membership check.
 
 Runs from the HTTP auth pre-step after each successful JWT verify, so
 federated callers get a personal namespace without touching the dashboard.
@@ -15,25 +15,34 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 from contextlib import AsyncExitStack
 from typing import Any, Final
 
 from server.auth.directory import directory
 from server.auth.grant_claims import account_change
 from server.auth.sharing import is_personal
+from server.core import pg, pg_grants, pg_registry
 from server.core.errors import GrantBusyError
-from server.core.naming import is_sso_namespace_name, slugify
+from server.core.naming import SSO_NAMESPACE_PREFIX, is_sso_namespace_name, slugify
+from server.core.principals import PERSONAL_PREFIX
+from server.core.ttl_cache import TtlCache
 
 log = logging.getLogger(__name__)
 
-_seen: Final[set[tuple[str, str]]] = set()
-_MAX_CACHE = 100_000
+# (org, subject) pairs this process resolved. A pair the cap drops reads again.
+_seen: Final[TtlCache[tuple[str, str], bool]] = TtlCache(
+    math.inf, name="auth.personal_namespace", maxsize=100_000
+)
 # The claim outlives the read and the two inserts; a dead holder's is taken over.
 CLAIM_TTL_S = 30
 
 
 # The prefix of the namespace Loom provisions for a person.
 PROVISIONED_NAMESPACE_PREFIX = "personal-"
+# What the name of a person's own place starts with, for a statement to read few other rows:
+# `is_own_namespace` decides.
+OWN_PREFIXES: Final = (PROVISIONED_NAMESPACE_PREFIX, SSO_NAMESPACE_PREFIX, PERSONAL_PREFIX)
 
 
 def is_own_namespace(namespace: str) -> bool:
@@ -138,6 +147,11 @@ async def namespace_owner(ch: Any, org: str, namespace: str) -> str | None:
     """Who owns `namespace` (its row's `owner_email`), None with no row."""
     from server.core.ch import sequential_reads
 
+    if pg.enabled():
+        rows = await pg_registry.select(
+            ("owner_email",), "org = $1 AND namespace = $2", org, namespace
+        )
+        return str(rows[0]["owner_email"]) if rows else None
     with sequential_reads():  # a row another replica just provisioned
         row = await ch.query_one(
             """
@@ -174,7 +188,7 @@ async def ensure_personal_namespace_cached(
     matching grants row on file.
 
     Caches each ``(org, subject)`` pair after the first resolution so
-    the hot path is one set-membership check.
+    the hot path is one membership check.
 
     Errors are swallowed and logged — provisioning is opportunistic; if
     ClickHouse is unhappy, the request still goes through and the next
@@ -187,10 +201,6 @@ async def ensure_personal_namespace_cached(
     key = (org, subject)
     if key in _seen:
         return
-    if len(_seen) >= _MAX_CACHE:
-        # Forget, don't stop: a full cache must not end provisioning for every
-        # new subject. The next call per subject re-reads one grant row.
-        _seen.clear()
 
     try:
         from server.auth.aliases import subject_aliases
@@ -201,19 +211,27 @@ async def ensure_personal_namespace_cached(
         # Any spelling of the person, in any case, counts, as it does at the
         # gate: a person granted under their verified email already has a namespace.
         subjects = [s.lower() for s in await subject_aliases(org, subject, ch=ch)]
-        owned = await ch.query_one(
-            """
+        if pg.enabled():
+            owned = await pg_grants.exists(
+                f"org = $1 AND lower(subject) = ANY($2::text[]) AND {LIVE_GRANT}", org, subjects
+            )
+        else:
+            owned = (
+                await ch.query_one(
+                    """
             SELECT 1 FROM loom.namespace_grants FINAL
             WHERE org = {org:String}
               AND lower(subject) IN {subs:Array(String)}
               AND {live}
             LIMIT 1
             """.replace("{live}", LIVE_GRANT),
-            params={"org": org, "subs": subjects},
-        )
-        if owned is None:
+                    params={"org": org, "subs": subjects},
+                )
+                is not None
+            )
+        if not owned:
             await ensure_personal_namespace(ch, org, subject)
-        _seen.add(key)
+        _seen.put(key, True)
     except PersonalNamespaceBusy:
         return  # another request is provisioning it; not cached, so the next one checks
     except Exception:

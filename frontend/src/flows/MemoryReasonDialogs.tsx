@@ -4,9 +4,14 @@ import { TextField } from "@clickhouse/click-ui/TextField";
 import type { Identity } from "../api";
 import { lockMemory, rejectMemory, type LockMode } from "../api/memoryLifecycle";
 import { humanizeError } from "../lib/errorWords";
+import { REDACT_TITLE, redactIntro } from "../lib/pastTimeWords";
 import { toast } from "../components/Toast";
 import { Modal, ModalFooter } from "../components/ui/Modal";
 import { Alert, ChoiceGroup } from "../components/ui";
+
+/** The ops' bounds on a stored reason: `memory.lock`'s and `memory.reject`'s. */
+const LOCK_REASON_MAX = 512;
+const REJECT_REASON_MAX = 512;
 
 const LOCK_MODES = [
   { value: "read_only", label: "Read only", hint: "No edit, no new expiry, no delete" },
@@ -30,6 +35,7 @@ export function LockMemoryDialog({
   return (
     <ReasonDialog
       title="Lock memory"
+      maxLength={LOCK_REASON_MAX}
       intro={
         <>
           Lock <span className="font-mono text-text">{memoryKey}</span> against writes. Only a namespace admin can
@@ -65,6 +71,7 @@ export function RejectMemoryDialog({
   return (
     <ReasonDialog
       title="Mark as wrong"
+      maxLength={REJECT_REASON_MAX}
       intro={
         <>
           <span className="font-mono text-text">{memoryKey}</span> leaves search, and extraction will not write it
@@ -92,18 +99,20 @@ export function RedactVersionDialog({
   onClose,
 }: {
   memoryKey: string;
-  /** The version as the history names it (`v3`). */
+  /** The version as a sentence names it ("the version of" and its recorded time). */
   label: string;
   onSubmit: (reason: string) => Promise<void>;
   onClose: () => void;
 }) {
+  const [lead, rest] = redactIntro(label);
   return (
     <ReasonDialog
-      title={`Redact ${label}`}
+      title={REDACT_TITLE}
       intro={
         <>
-          The value of {label} of <span className="font-mono text-text">{memoryKey}</span> is scrubbed for good; the
-          version and its audit row stay.
+          {lead}
+          <span className="font-mono text-text">{memoryKey}</span>
+          {rest}
         </>
       }
       confirm="Redact"
@@ -119,6 +128,7 @@ function ReasonDialog({
   intro,
   confirm,
   danger = false,
+  maxLength,
   onSubmit,
   onClose,
   children,
@@ -127,6 +137,8 @@ function ReasonDialog({
   intro: React.ReactNode;
   confirm: string;
   danger?: boolean;
+  /** The op's bound on the reason; none where the op sets none. */
+  maxLength?: number;
   onSubmit: (reason: string) => Promise<void>;
   onClose: () => void;
   children?: React.ReactNode;
@@ -160,7 +172,13 @@ function ReasonDialog({
         <div className="space-y-4">
           <p className="text-sm text-text-muted leading-relaxed">{intro}</p>
           {children}
-          <TextField id="memory-action-reason" label="Reason" value={reason} onChange={setReason} />
+          <TextField
+            id="memory-action-reason"
+            label="Reason"
+            value={reason}
+            onChange={setReason}
+            maxLength={maxLength}
+          />
           {error && <Alert role="alert" state="danger" text={error} />}
         </div>
         <ModalFooter>

@@ -18,27 +18,39 @@ rate limit, audit and idempotency path as `POST /v1/<op>`. The protocol is in th
 
 ## Plugin or plain MCP
 
-| You run                                                          | Use                                                                        | You get                                                                                                                                          |
-| ---------------------------------------------------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Claude Code                                                      | the [Claude Code plugin](claude-code.md)                                   | tools, capture hooks, code shunt, skills, the code-scope header                                                                                  |
-| Codex                                                            | the [Codex plugin](codex.md)                                               | the same, with Codex wiring                                                                                                                      |
-| Cursor                                                           | the [Cursor plugin](cursor.md#plugin) or `loom install --client cursor`    | the tools; every skill in the root `skills/` from the plugin; capture through the [`sessionEnd` hook](cursor.md#transcript-capture) you register |
-| Claude Desktop, Cline, Windsurf, Zed, Gemini CLI, OpenCode, Kiro | `loom install --client <name>` ([below](#wire-a-client-with-loom-install)) | the tools; capture only through a [transcript template](index.md#transcript-capture-hooks)                                                       |
-| VS Code                                                          | the [Copilot and editor profile setup](vscode.md)                          | the tools; capture only through a [transcript template](index.md#transcript-capture-hooks)                                                       |
-| an agent driven through its SDK or its headless command line     | [headless bots](../../guides/headless-bots.md#3-connect-the-runtime)       | the plugin's tools, hooks and skills when it is loaded by path, else the tools alone                                                             |
-| an orchestrator running several agents                           | one MCP mount per agent ([frameworks.md](frameworks.md))                   | shared memory across the agents                                                                                                                  |
+| You run                                                      | Use                                                                        | You get                                                                                                                                                                                                                                                                                                             |
+| ------------------------------------------------------------ | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code                                                  | the [Claude Code plugin](claude-code.md)                                   | tools, capture hooks, code shunt, skills, the code-scope header                                                                                                                                                                                                                                                     |
+| Codex                                                        | the [Codex plugin](codex.md)                                               | the same, with Codex wiring                                                                                                                                                                                                                                                                                         |
+| Cursor                                                       | the [Cursor plugin](cursor.md#plugin) or `loom install --client cursor`    | the tools; every skill in the root `skills/` from the plugin; the experimental [code hook](../../guides/code-hook-in-other-clients.md) from `loom install --client cursor`; capture through the [`sessionEnd` hook](cursor.md#transcript-capture), which `loom install --client cursor --record-sessions` registers |
+| Claude Desktop, Cline, Windsurf, Zed, Kiro                   | `loom install --client <name>` ([below](#wire-a-client-with-loom-install)) | the tools; capture only through a [transcript template](index.md#transcript-capture-hooks)                                                                                                                                                                                                                          |
+| Gemini CLI, OpenCode, GitHub Copilot CLI                     | `loom install --client <name>` ([below](#wire-a-client-with-loom-install)) | the tools and the experimental [code hook](../../guides/code-hook-in-other-clients.md); capture only through a [transcript template](index.md#transcript-capture-hooks)                                                                                                                                             |
+| VS Code                                                      | the [Copilot and editor profile setup](vscode.md)                          | the tools; capture only through a [transcript template](index.md#transcript-capture-hooks)                                                                                                                                                                                                                          |
+| an agent driven through its SDK or its headless command line | [headless bots](../../guides/headless-bots.md#3-connect-the-runtime)       | the plugin's tools, hooks and skills when it is loaded by path, else the tools alone                                                                                                                                                                                                                                |
+| an orchestrator running several agents                       | one MCP mount per agent ([frameworks.md](frameworks.md))                   | shared memory across the agents                                                                                                                                                                                                                                                                                     |
 
 A plain MCP entry does not install session hooks or the code shunt. The session primer
 arrives in the `initialize` instructions where the client reads them, and `loom_activate`
-returns it on demand. The primer is the Loom rules and the caller's profile; it holds no
-[namespace guide](../namespaces-and-sharing.md#a-namespaces-guide), which a session reads
-in a pack (`loom_context_pack`, its `namespace_guide` section) or with
+returns it on demand. The primer is the Loom rules and the caller's profile; the
+`initialize` instructions carry a short form of the rules, since a client writes them into
+every session's prompt. On the `core`, `atomic`, `readonly` and `all` toolsets, the
+`initialize` instructions then list up to five of the default namespace's pinned and
+newest memories that the token may read, so the first turn can start from them;
+`loom_activate` does not repeat them. A second connection of the same token and client to
+the same server process within five minutes of one whose recall answered or is still
+running, which a client that opens a session for every tool call makes, gets none. An
+`initialize` sent with a verified token is refused at once, with `RATE_LIMITED` and
+`retry_after_s`, while its subject's slot or the org's `default` budget, which the org's
+calls in that class also draw, is spent; a client that is refused sends `initialize`
+again after `retry_after_s` ([rate limit](../../reference/mcp.md#security)). The
+primer holds no [namespace guide](../namespaces-and-sharing.md#a-namespaces-guide), which
+a session reads in a pack (`loom_context_pack`, its `namespace_guide` section) or with
 `namespace.guide_get`. Loom still records an implicit run per MCP session and names the
 agent after the client's `clientInfo.name` (`Cursor` becomes `cursor`). To teach the agent
 when to call the tools, add the [agent instructions](agent-instructions.md) block to a
 coding client's rule file, with `?toolset=coding` on the entry's URL (`--toolset coding`
-with `loom install`, the default only for Claude Code, Codex, Cursor, Gemini CLI and
-OpenCode).
+with `loom install`, the default only for Claude Code, Codex, Cursor, Gemini CLI, OpenCode
+and GitHub Copilot CLI).
 
 Where the connection reaches `skill.get`, the rules also say what to do with a
 [skill a pack lists](../skills.md#what-a-session-is-listed): load it with `skill.get` when
@@ -62,7 +74,7 @@ session has with the server alone and with the plugin:
 | Memories added to a prompt or before an edit                       | no                                                    | yes, by hooks                                                    |
 | Code pointers added to a prompt                                    | no                                                    | by a hook, where this Loom indexes the checkout's own repository |
 | A local read redirected to the code index                          | no                                                    | yes, by a hook                                                   |
-| The checkout's repository bound to the connection                  | only with an `X-Loom-Code-Scope` header you set       | yes, by the plugin's header helper                               |
+| The checkout's repository bound to the connection                  | by [a header you set](#bind-a-client-to-a-repository) | yes, by the plugin's header helper                               |
 
 - **Which clients.** A client must declare the MCP skills extension when it connects.
   The MCP Inspector command line (checked with 2.13.0) lists, reads and verifies
@@ -97,24 +109,33 @@ and Codex, runs their `mcp add` command:
 loom install --client cursor --server-url https://loom.example.com --token "$LOOM_API_KEY"
 ```
 
-| Flag           | Default                                                                                                                                                                                            | Meaning                                                                                                                                      |
-| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--client`     | every supported client whose config directory exists (Gemini CLI: its `settings.json` or the `gemini` binary, since Google Antigravity also creates `~/.gemini/`; OpenCode: `~/.config/opencode/`) | one or more of `claude-desktop`, `claude-code`, `codex`, `cursor`, `vscode`, `cline`, `windsurf`, `zed`, `gemini`, `opencode`, `kiro`        |
-| `--server-url` | `LOOM_BASE_URL`, then `~/.loom/config.json`, else `http://localhost:7777`                                                                                                                          | the Loom base URL; the entry points at `<url>/mcp`                                                                                           |
-| `--token`      | `LOOM_API_KEY`, then `~/.loom/config.json`, then `~/.loom/token`                                                                                                                                   | the JWT the entry authenticates with; required                                                                                               |
-| `--name`       | `loom`                                                                                                                                                                                             | the server key in the config file, and the name `claude mcp add` / `codex mcp add` registers                                                 |
-| `--toolset`    | empty: `coding` for Claude Code, Codex, Cursor, Gemini CLI and OpenCode, else the server default (`LOOM_MCP_TOOLSET`)                                                                              | appended as `?toolset=`; a toolset name or a `+` union of curated rosters such as `coding+tracker`; anything else is rejected before writing |
-| `--dry-run`    | off                                                                                                                                                                                                | print what would be written or run, touching nothing                                                                                         |
-| `--force`      | off                                                                                                                                                                                                | Claude Code only: add the user-scope entry even when the `loom` plugin is installed                                                          |
+| Flag                  | Default                                                                                                                                                                                            | Meaning                                                                                                                                                                                                                                     |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--client`            | every supported client whose config directory exists (Gemini CLI: its `settings.json` or the `gemini` binary, since Google Antigravity also creates `~/.gemini/`; OpenCode: `~/.config/opencode/`) | one or more of `claude-desktop`, `claude-code`, `codex`, `cursor`, `vscode`, `cline`, `windsurf`, `devin`, `zed`, `gemini`, `opencode`, `kiro`, `copilot`                                                                                   |
+| `--server-url`        | `LOOM_BASE_URL`, then `~/.loom/config.json`, else `http://localhost:7777`                                                                                                                          | the Loom base URL; the entry points at `<url>/mcp`                                                                                                                                                                                          |
+| `--token`             | `LOOM_API_KEY`, then `~/.loom/config.json`, then `~/.loom/token`                                                                                                                                   | the JWT the entry authenticates with; required                                                                                                                                                                                              |
+| `--name`              | `loom`                                                                                                                                                                                             | the server key in the config file, and the name `claude mcp add` / `codex mcp add` registers                                                                                                                                                |
+| `--toolset`           | empty: `coding` for Claude Code, Codex, Cursor, Gemini CLI, OpenCode and GitHub Copilot CLI, else the server default (`LOOM_MCP_TOOLSET`)                                                          | appended as `?toolset=`; a toolset name or a `+` union of curated rosters such as `coding+tracker`; anything else is rejected before writing                                                                                                |
+| `--dry-run`           | off                                                                                                                                                                                                | print what would be written or run, touching nothing                                                                                                                                                                                        |
+| `--force`             | off                                                                                                                                                                                                | Claude Code only: add the user-scope entry even when the `clickhouse-loom` plugin is installed                                                                                                                                              |
+| `--hook`, `--no-hook` | a client named with `--client` gets the hook; auto-detect asks on a terminal                                                                                                                       | `cursor`, `copilot`, `gemini`, `opencode`: install the [code hook](../../guides/code-hook-in-other-clients.md) with the MCP entry, or not; `--hook` without `--client` installs it for every one found without asking                       |
+| `--remove`            | off                                                                                                                                                                                                | `cursor`, `copilot`, `gemini`, `opencode` only, named with `--client`: remove what the install added, the [code hook](../../guides/code-hook-in-other-clients.md#remove-the-hook) and the MCP entry that carries its `X-Loom-Client` header |
 
-Restart the client afterwards. Exit codes: `2` no token, `5` no client detected, `1` any
-client failed (the others still run). See the [CLI reference](../../reference/cli.md).
+Restart the client afterwards. Exit codes: `2` no token, or a refused `--remove`, `5` no
+client detected, `1` any client failed (the others still run, and the run ends with
+`installed: …; failed: …`). See the [CLI reference](../../reference/cli.md).
 
 Get a token from the dashboard's **Settings → Tokens** tab (`<server>/settings`), which
 also prints the per-client blocks below, or with
 `loom mint-token --subject you --org <org> --namespaces <ns> --roles writer`. A client
 that only reads can use a `viewer` token; see
-[tokens and grants](../../guides/tokens-and-grants.md).
+[tokens and grants](../../guides/tokens-and-grants.md). Over MCP the sessions of the tokens
+a person makes on that tab and the own sessions of the person count toward one
+[share of the kept session agents](../../reference/mcp.md#sessions-and-identity). The
+share is counted for the root of a token's chain: the person at the root of a token, or
+the workload trust of an agent. The agents of one workload trust keep one share between
+them in each server process, a sixty-fourth of the cap `LOOM_PROCESS_CACHE_ENTRIES` sets
+for `transport.mcp_agents`, and a session under an id the server assigned loses nothing.
 
 ### What it writes per client
 
@@ -124,13 +145,21 @@ that only reads can use a `viewer` token; see
 | `cursor`         | `~/.cursor/mcp.json`                                                                                                                                 | `mcpServers`      | `url` + `headers`                                                       |
 | `vscode`         | `~/.config/Code/User/mcp.json` (default Stable profile; `settings.json` is left alone); [use with Copilot](vscode.md#editor-profile-entry)           | `servers`         | `url` + `headers` + `type: "http"`                                      |
 | `cline`          | `~/.config/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json`                                                          | `mcpServers`      | `npx mcp-remote` bridge                                                 |
-| `windsurf`       | `~/.codeium/windsurf/mcp_config.json`                                                                                                                | `mcpServers`      | `url` + `headers`                                                       |
+| `windsurf`       | `~/.codeium/windsurf/mcp_config.json` (Windows: `%USERPROFILE%\.codeium\windsurf\mcp_config.json`)                                                   | `mcpServers`      | `url` + `headers`                                                       |
+| `devin`          | `~/.config/devin/mcp_config.json` (Windows: `%APPDATA%\devin\mcp_config.json`)                                                                       | `mcpServers`      | `url` + `headers`                                                       |
 | `zed`            | `~/.config/zed/settings.json`                                                                                                                        | `context_servers` | `url` + `headers`                                                       |
 | `gemini`         | `~/.gemini/settings.json`                                                                                                                            | `mcpServers`      | `httpUrl` + `headers` (Gemini CLI reads streamable HTTP from `httpUrl`) |
 | `opencode`       | `~/.config/opencode/opencode.json`, or `opencode.jsonc` when that is the file there (`$OPENCODE_CONFIG_DIR` or `$XDG_CONFIG_HOME/opencode` when set) | `mcp.servers`     | `type: "remote"` + `url` + `headers`                                    |
 | `kiro`           | `~/.kiro/settings/mcp.json`, which the Kiro IDE and Kiro CLI both read                                                                               | `mcpServers`      | `url` + `headers`                                                       |
+| `copilot`        | `~/.copilot/mcp-config.json` (`$COPILOT_HOME/mcp-config.json` when set)                                                                              | `mcpServers`      | `type: "http"` + `url` + `headers` + `tools: ["*"]`                     |
 | `claude-code`    | none: runs `claude mcp add … -s user`                                                                                                                |                   | see [Claude Code](#claude-code-without-the-plugin)                      |
 | `codex`          | none: runs `codex mcp add`                                                                                                                           |                   | see [Codex](#codex-without-the-plugin)                                  |
+
+For `cursor`, `copilot`, `gemini` and `opencode`, `headers` also carries
+`X-Loom-Client: <client>`, which names the client to the server, so the
+[adoption report](../code-index/agent-use.md#clients-with-a-code-hook) counts its MCP
+calls under it. For these four clients the command also installs the client's
+[code hook](../../guides/code-hook-in-other-clients.md) unless you pass `--no-hook`.
 
 The file is replaced atomically with mode 0600; every other key is kept. A file that is
 not a valid JSON object is refused, not overwritten. A file that holds `//` or `/* */`
@@ -154,16 +183,16 @@ or `enabled`. When the file cannot be merged, the command leaves it unchanged an
 entry to add by hand.
 
 Cursor's CLI (`agent`) reads the same `mcp.json` as the editor, so the `cursor` entry
-serves both. To bind code tools to one repository, use the
-[checkout configuration](cursor.md#connect-an-indexed-checkout), including its code-scope
-header and the CLI approval step.
+serves both. To bind code tools to one repository, give the project its
+[own entry](#bind-a-client-to-a-repository); the CLI's approval step is under
+[Connect an indexed checkout](cursor.md#connect-an-indexed-checkout).
 
 The two entry shapes, the first as the Cursor command above writes it:
 
 ```json
 {
   "url": "https://loom.example.com/mcp?toolset=coding",
-  "headers": { "Authorization": "Bearer <JWT>" }
+  "headers": { "Authorization": "Bearer <JWT>", "X-Loom-Client": "cursor" }
 }
 ```
 
@@ -201,19 +230,8 @@ claude mcp add --transport http loom "https://loom.example.com/mcp?toolset=codin
 The header names the variable, not the token; Claude Code expands `${LOOM_API_KEY}` at
 launch. `loom install` writes `LOOM_BASE_URL` and `LOOM_API_KEY` into the `env` block of
 `~/.claude/settings.json` (the plugin's hooks read them there too) and prints the plugin
-install commands. For one repository, put the entry in `<repo>/.mcp.json`:
-
-```json
-{
-  "mcpServers": {
-    "loom": {
-      "type": "http",
-      "url": "https://loom.example.com/mcp?toolset=coding",
-      "headers": { "Authorization": "Bearer ${LOOM_API_KEY}" }
-    }
-  }
-}
-```
+install commands. For one repository, put the entry in `<repo>/.mcp.json`, with the
+header that [binds it to that repository](#bind-a-client-to-a-repository).
 
 Without the plugin's skills, add the [agent instructions](agent-instructions.md) block to
 the repository's `CLAUDE.md`, or to its `AGENTS.md` with `@AGENTS.md` in `CLAUDE.md`. The
@@ -229,12 +247,207 @@ codex mcp add loom --url "https://loom.example.com/mcp?toolset=coding" --bearer-
 ```
 
 Codex reads the token from the environment, so export `LOOM_API_KEY` in your shell
-profile. The command also prints the equivalent TOML block, writes `url` and `token` to
-`~/.loom/config.json` for the plugin's hooks, and prints the plugin install commands.
+profile. Codex also cuts each tool's output to the model's default budget, so after
+`codex mcp add` the command appends each of these tables that `config.toml` (under
+`CODEX_HOME`, else `~/.codex`) lacks:
+
+```toml
+[mcp_servers.loom.tools.loom_code_read]
+output_token_limit = 25000
+
+[mcp_servers.loom.tools.loom_code_rename_plan]
+output_token_limit = 25000
+
+[mcp_servers.loom.tools.loom_op]
+output_token_limit = 25000
+```
+
+A table already in the file stays as it is. The command prints the tables to add by hand
+instead when the file cannot be parsed or holds no `[mcp_servers.loom]` entry with a `url`
+or `command`. It also prints them after a `codex mcp add` line it shows rather than runs,
+and `--dry-run` lists them. It prints the equivalent TOML block with these tables, writes
+`url` and `token` to `~/.loom/config.json` for the plugin's hooks, and prints the plugin
+install commands. The dashboard's token dialog shows the same tables under its
+`codex mcp add` line.
 With the plugin installed, read [codex.md](codex.md#the-server) first: an entry under the
 same name replaces the plugin's. Without the plugin, add the
 [agent instructions](agent-instructions.md) block to `AGENTS.md`; the memory, code and
 status skills install on their own as [standalone bundles](standalone-skills.md).
+To bind Codex to one repository, give the project its
+[own entry](#bind-a-client-to-a-repository).
+
+## Bind a client to a repository
+
+A plain MCP connection does not say which repository its client works in. Until you bind
+it:
+
+- **Code reads** that name no `namespace` run on the server's default repository, when
+  the token reads it, else on the only repository the token reads, and each answer starts
+  by saying so. A token that reads several repositories and no default is refused
+  ([the order](../../reference/mcp.md#sessions-and-identity)). A single-user server
+  answers a call without a token from its default or its only repository.
+- **`loom_search`** leaves out the repository's documents and decisions.
+- **`memory.set`** adds no `repo:` tag, the one that ties a memory to the repository.
+
+The header `X-Loom-Code-Scope: <org>/<code namespace>` binds the connection. It grants
+nothing: the token still needs to read that namespace. The [Claude Code](claude-code.md)
+and [Codex](codex.md) plugins send it for the checkout a session starts in and need
+nothing from this section.
+
+1. **Find the two names.** Ask the agent to run `loom_op` with `{"op": "code.repos"}`:
+   each row has the `org` and the `namespace` of one indexed branch, and says whether the
+   token reads it (`readable`). Take the row of the branch you start work from, usually
+   `main`. In the dashboard, the **Repositories** page shows the org beside its title, and
+   the namespace at the top of a repository you open.
+2. **Write the entry in the project's own file**, from the snippets below. In a user-wide
+   file such as `~/.cursor/mcp.json`, the header would send the code questions of every
+   other checkout to this repository. An entry named `loom` in the project's file is used
+   in place of a user-wide `loom`. Where `loom install` wrote the user-wide one, copy its
+   `X-Loom-Client` header into a file that one client reads, such as `.cursor/mcp.json`.
+   Leave it out of `.mcp.json`, which several clients read: the header would count all
+   their calls under one client.
+3. **Export `LOOM_API_KEY`** where the client starts. A project file is usually committed,
+   so each snippet names the variable and holds no token. A single-user server on the same
+   machine takes calls without a token: leave out the line that names the variable.
+4. **Trust the project in the client.** Claude Code asks you to approve the entry; Codex,
+   Gemini CLI, Copilot CLI and
+   [VS Code](https://code.visualstudio.com/docs/agents/run/manage-mcp-servers#_mcp-server-trust)
+   use the file only in a folder you trust; in Cursor you
+   [enable the server](cursor.md#connect-an-indexed-checkout).
+
+A committed entry reaches everyone who opens the repository, plugin users included. In
+Codex an entry named `loom` replaces the plugin's, and in Claude Code it lists every tool
+twice. Where somebody uses one of these two plugins, keep the entry out of the commit: list
+the file in the path that `git rev-parse --git-path info/exclude` prints. That does not
+hide a change to a file the project already tracks.
+
+The [Copilot CLI plugin](#other-editors-and-agents) has its own `loom` entry, for a server
+on the same machine and with no scope header, which overrides the project's: uninstall the
+plugin first.
+
+**Cursor**, in `.cursor/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "loom": {
+      "url": "https://loom.example.com/mcp?toolset=coding",
+      "headers": {
+        "Authorization": "Bearer ${env:LOOM_API_KEY}",
+        "X-Loom-Code-Scope": "acme/code-myrepo"
+      }
+    }
+  }
+}
+```
+
+**VS Code with Copilot, Copilot CLI, and Claude Code without the plugin**, in `.mcp.json`
+at the repository root:
+
+```json
+{
+  "mcpServers": {
+    "loom": {
+      "type": "http",
+      "url": "https://loom.example.com/mcp?toolset=coding",
+      "headers": {
+        "Authorization": "Bearer ${LOOM_API_KEY}",
+        "X-Loom-Code-Scope": "acme/code-myrepo"
+      }
+    }
+  }
+}
+```
+
+Leave out the `tools` key of the [Copilot user file](vscode.md#remote-or-authenticated-server):
+Copilot offers every tool without it, and Claude Code skips an entry that has it.
+`.vscode/mcp.json` belongs to VS Code's deprecated Local harness, and the Copilot harness
+[does not read it directly](https://code.visualstudio.com/docs/agents/reference/mcp-configuration).
+
+**Gemini CLI**, in `.gemini/settings.json`:
+
+```json
+{
+  "mcpServers": {
+    "loom": {
+      "httpUrl": "https://loom.example.com/mcp?toolset=coding",
+      "headers": {
+        "Authorization": "Bearer ${LOOM_API_KEY}",
+        "X-Loom-Code-Scope": "acme/code-myrepo"
+      }
+    }
+  }
+}
+```
+
+**Codex without the plugin**, in `.codex/config.toml`:
+
+```toml
+[mcp_servers.loom]
+url = "https://loom.example.com/mcp?toolset=coding"
+bearer_token_env_var = "LOOM_API_KEY"
+http_headers = { "X-Loom-Code-Scope" = "acme/code-myrepo" }
+```
+
+Codex merges this table into the one in your own `config.toml`, so the
+[`output_token_limit` tables](#codex-without-the-plugin) there still apply.
+
+**OpenCode** 2.x, in `opencode.json` at the project root. The entry follows
+[OpenCode's documentation](https://opencode.ai/docs/mcp-servers/) and has not been loaded
+in the client:
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "loom": {
+        "type": "remote",
+        "url": "https://loom.example.com/mcp?toolset=coding",
+        "headers": {
+          "Authorization": "Bearer {env:LOOM_API_KEY}",
+          "X-Loom-Code-Scope": "acme/code-myrepo"
+        }
+      }
+    }
+  }
+}
+```
+
+**Any other client**: add the header to its project file if it has one that takes headers
+([the table below](#other-editors-and-agents) names the files). Otherwise tell the agent,
+in the prompt or the project's rules file, which `namespace` to pass to code tools; the
+[agent instructions](agent-instructions.md) block has a line for it.
+
+To check the binding, ask the agent to call `loom_code_search` for a function you know,
+without a `namespace`. A bound connection answers with `source_basis: "scope"`. An answer
+that the repository is not indexed means that the header names no repository this token may
+be told of.
+
+### A note for one branch
+
+`only_for: "branch"` keeps a memory to one branch of one repository. Without a plugin the
+connection names neither, so the agent names both in tags:
+
+```json
+{
+  "memory_key": "oauth-retries",
+  "value": "Cap the OAuth retries at 2.",
+  "only_for": "branch",
+  "tags": ["branch:feat/oauth", "repo:3f2a9c1b00"]
+}
+```
+
+On a connection bound with `X-Loom-Code-Scope`, `loom_memory_set` adds the `repo:` tag of
+that repository, so the agent sends the `branch:` tag alone. Elsewhere the id is
+`documents.repo_id` in the repository's row of `code.repos`, or, for a repository Loom does
+not index, the first ten hex digits of the SHA-256 of its `host/owner/name` in lower case:
+
+```bash
+printf %s github.com/acme/api | sha256sum | cut -c1-10
+```
+
+A save that lacks either one, and names no session, is refused with the tag to add
+([the rules](../memory/writing.md#undecided-or-only-for-this-session-or-branch)).
 
 ## Choosing a toolset
 
@@ -242,11 +455,19 @@ A toolset decides which tools `tools/list` shows, not what is callable. Every op
 hidden from MCP stays callable by name or through `loom_op`. Under `all`, an experimental
 op that neither the core nor the atomic roster lists is left out of the listing; code
 tools are listed only with `LOOM_MCP_CODE_TOOLS=true`. Fewer listed tools means less
-context spent on every turn.
+context spent on every turn. The byte size of each listing is in the
+[tool-schema footprint](../../reference/mcp.md#tool-schema-footprint).
 
 The server default is `LOOM_MCP_TOOLSET` (`core`). Coding agents use `?toolset=coding`.
 Curated rosters combine with `,` or `+` (`?toolset=coding,tracker`). The rosters are
 tabled in the [MCP reference](../../reference/mcp.md#toolsets).
+
+A new token's setup takes its toolset from the **Toolset** choice under **Connect** on
+**Settings → Tokens**: Client default, Read only (`context`), Memory and read
+(`core+context`) or Coding and read (`coding+context`), for a chat client as for a coding
+agent. `loom token create --toolset <name>` prints setups on that toolset. The choice
+shapes only the URL, so picking another needs no new token
+([toolset](../../guides/tokens-and-grants.md#toolset)).
 
 Two more URL parameters shape a connection:
 
@@ -268,48 +489,48 @@ needed) or `https://loom.example.com/mcp` with a token; add `?toolset=coding` fo
 agent that uses the code index ([choosing a toolset](#choosing-a-toolset)). Restart or
 reload the client afterwards.
 
-| Client                                                              | Where                                                                                                                                                                                                                                                                              | Entry                                                                                                                                                                                                                                                                                                                                                               | Checked                                                            |
-| ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| JetBrains AI Assistant (IntelliJ IDEA, PyCharm, WebStorm, GoLand)   | Settings → Tools → AI Assistant → Model Context Protocol (MCP) → Add                                                                                                                                                                                                               | `{"mcpServers": {"loom": {"url": "URL"}}}` (single-user server only: no header field or sign-in is documented)                                                                                                                                                                                                                                                      |                                                                    |
-| JetBrains Junie                                                     | `~/.junie/mcp/mcp.json`, or `.junie/mcp/mcp.json` in the project                                                                                                                                                                                                                   | `{"mcpServers": {"loom": {"url": "URL", "headers": {…}}}}`                                                                                                                                                                                                                                                                                                          | installed (26.11.1); MCP status unmeasured                         |
-| Visual Studio (Copilot agent mode)                                  | `%USERPROFILE%\.mcp.json`, or `.mcp.json` in the solution                                                                                                                                                                                                                          | `{"servers": {"loom": {"type": "http", "url": "URL", "headers": {…}}}}` (Visual Studio also reads `.vscode/mcp.json`)                                                                                                                                                                                                                                               |                                                                    |
-| [Kiro](../../guides/headless-bots.md#kiro-cli)                      | `~/.kiro/settings/mcp.json`, or `.kiro/settings/mcp.json`; Kiro CLI reads the same `~/.kiro/settings/mcp.json` as the Kiro IDE (and copies `~/.aws/amazonq/mcp.json` there once, when Kiro CLI is installed, skipping servers that conflict with ones already there)               | `{"mcpServers": {"loom": {"url": "URL", "headers": {…}}}}`, which [`loom install`](#what-it-writes-per-client) writes (the Kiro IDE expands a `${LOOM_API_KEY}` placeholder only for a variable listed in **Mcp Approved Env Vars**); for a single-user server, an install link `https://kiro.dev/launch/mcp/add?name=loom&config=<URL-encoded {"url": "URL"}>`     | installed (CLI 3.3.0); `mcp list` requires login                   |
-| Gemini CLI                                                          | `~/.gemini/settings.json`, or `.gemini/settings.json`                                                                                                                                                                                                                              | `{"mcpServers": {"loom": {"httpUrl": "URL", "headers": {…}}}}`, or `gemini mcp add --transport http --header "Authorization: Bearer <JWT>" loom URL` (drop `--header` for a single-user server); or the extension, below; Gemini lists a server as disabled in a folder it does not trust                                                                           | connected (`gemini mcp add`, and the extension)                    |
-| GitHub Copilot CLI                                                  | `$COPILOT_HOME/mcp-config.json`, or `~/.copilot/mcp-config.json` when `COPILOT_HOME` is unset                                                                                                                                                                                      | `{"mcpServers": {"loom": {"type": "http", "url": "URL", "headers": {…}, "tools": ["*"]}}}`; or the plugin, below                                                                                                                                                                                                                                                    | accepted                                                           |
-| Neovim with mcphub.nvim (also serves avante.nvim and CodeCompanion) | `~/.config/mcphub/servers.json`                                                                                                                                                                                                                                                    | `{"mcpServers": {"loom": {"url": "URL", "headers": {…}}}}`                                                                                                                                                                                                                                                                                                          |                                                                    |
-| Emacs with mcp.el and gptel                                         | `mcp-hub-servers` in your init file, then `gptel-mcp-connect`                                                                                                                                                                                                                      | `(setq mcp-hub-servers '(("loom" . (:url "URL"))))` (single-user server only: no header field is documented)                                                                                                                                                                                                                                                        |                                                                    |
-| OpenCode                                                            | `opencode.json` or `.opencode/opencode.json` in the project or a folder above it, or `~/.config/opencode/opencode.json`                                                                                                                                                            | `loom install --client opencode`, or `opencode mcp add loom --url URL --header "Authorization=Bearer <JWT>"`, which in OpenCode 2.x writes `{"mcp": {"servers": {"loom": {"type": "remote", "url": "URL", "headers": {…}}}}}`; the 1.x `opencode-ai` npm package takes `{"mcp": {"loom": {"type": "remote", "url": "URL", "headers": {…}}}}`, which 2.x still reads | configuration checked; connectivity unverified                     |
-| Kilo Code (extension and CLI)                                       | `kilo.jsonc` in the project, or `~/.config/kilo/kilo.jsonc`                                                                                                                                                                                                                        | `{"mcp": {"loom": {"type": "remote", "url": "URL", "headers": {…}}}}`                                                                                                                                                                                                                                                                                               | connected (CLI)                                                    |
-| [Cline CLI](#use-shared-memory-in-cline-cli)                        | `~/.cline/data/settings/cline_mcp_settings.json`                                                                                                                                                                                                                                   | `cline mcp add loom URL --transport http --header "Authorization: Bearer <JWT>" --yes` (the Cline extension: [`loom install`](#what-it-writes-per-client))                                                                                                                                                                                                          | verified read                                                      |
-| Google Antigravity                                                  | `~/.gemini/config/mcp_config.json`, or `.agents/mcp_config.json` in the workspace                                                                                                                                                                                                  | `{"mcpServers": {"loom": {"serverUrl": "URL", "headers": {…}}}}` (`url` also works)                                                                                                                                                                                                                                                                                 |                                                                    |
-| Devin Desktop and Devin CLI                                         | `.devin/mcp_config.local.json` in the project (git-ignored, for the token), or `~/.config/devin/mcp_config.json`                                                                                                                                                                   | `{"mcpServers": {"loom": {"url": "URL", "transport": "http", "headers": {…}}}}` (`loom install --client windsurf` writes the older `~/.codeium/windsurf/` path)                                                                                                                                                                                                     | accepted (CLI 3000.12.57 configuration only); Desktop unmeasured   |
-| Qwen Code                                                           | `~/.qwen/settings.json`, or `.qwen/settings.json`                                                                                                                                                                                                                                  | `qwen mcp add --transport http loom URL --header "Authorization: Bearer <JWT>"`                                                                                                                                                                                                                                                                                     | connected (`qwen mcp list`)                                        |
-| Kimi Code CLI                                                       | `~/.kimi-code/mcp.json`, or `.kimi-code/mcp.json` in the working directory (read once the folder is trusted); or `/mcp-config` in the TUI                                                                                                                                          | `{"mcpServers": {"loom": {"url": "URL", "headers": {…}}}}`, or `"bearerTokenEnvVar": "LOOM_API_KEY"` in place of `headers`                                                                                                                                                                                                                                          | installed (2.5.3); MCP status unmeasured                           |
-| Grok Build                                                          | `~/.grok/config.toml`, or `.grok/config.toml`; below those it also reads a project `.mcp.json`, `~/.claude.json` and `.cursor/mcp.json`, so an existing Claude Code or Cursor entry is picked up (`[compat.claude] mcps = false` and `[compat.cursor] mcps = false` turn that off) | `grok mcp add --transport http loom URL --header "Authorization: Bearer <JWT>"`                                                                                                                                                                                                                                                                                     | accepted (1.0.77); connection unmeasured                           |
-| Qoder CLI and IDE                                                   | CLI: `~/.qoder/settings.json`, `.qoder/settings.json`, or a project `.mcp.json`; IDE: Settings → MCP → My Servers → Add (its docs show no header field: single-user server)                                                                                                        | `qodercli mcp add -t http -s user loom URL` (single-user server), or `{"mcpServers": {"loom": {"type": "http", "url": "URL", "headers": {…}}}}`                                                                                                                                                                                                                     | CLI accepted (1.1.90); connection unmeasured                       |
-| Qoder CN CLI                                                        | `~/.qoder-cn/settings.json`                                                                                                                                                                                                                                                        | `qoderclicn mcp add -t http -s user loom URL` (single-user server); native HTTP entries use `mcpServers` with `url` and optional `headers`                                                                                                                                                                                                                          | accepted (1.1.90); connection unmeasured                           |
-| Muse Code                                                           | `~/.config/muse/settings.json`                                                                                                                                                                                                                                                     | `muse mcp add loom --url URL --user`; add `--bearer-token-env-var LOOM_API_KEY` for a team server with the raw token in that environment variable                                                                                                                                                                                                                   | accepted (1.4.20), without token; connection unmeasured            |
-| MiniMax Code                                                        | `~/.minimax/mcp.json`, or the MCP Servers tab                                                                                                                                                                                                                                      | `{"mcpServers": {"loom": {"type": "streamable-http", "url": "URL", "headers": {…}}}}`                                                                                                                                                                                                                                                                               | installed (mcode 0.7.7); MCP status unmeasured                     |
-| goose                                                               | `~/.config/goose/config.yaml`, under `extensions`                                                                                                                                                                                                                                  | `goose configure` → Add Extension → Remote Extension (Streamable HTTP), then add the `Authorization` header when asked; or, in the file, `loom: {type: streamable_http, name: loom, enabled: true, uri: URL, headers: {Authorization: "Bearer <JWT>"}}`                                                                                                             | starts (`goose doctor`)                                            |
-| Amp                                                                 | `~/.config/amp/settings.json`, or `.amp/settings.json`, under `amp.mcpServers`                                                                                                                                                                                                     | `amp mcp add loom --header "Authorization=Bearer <JWT>" URL`, which writes `{"loom": {"url": "URL", "headers": {…}}}`                                                                                                                                                                                                                                               | accepted (`amp mcp list`; `amp mcp doctor` needs a sign-in)        |
-| Warp desktop                                                        | `~/.warp/.mcp.json`, `.warp/.mcp.json` in the project (a project server needs approval), or Settings → Agents → MCP servers                                                                                                                                                        | `{"mcpServers": {"loom": {"url": "URL", "headers": {…}}}}`                                                                                                                                                                                                                                                                                                          |                                                                    |
-| Factory droid                                                       | `~/.factory/mcp.json`                                                                                                                                                                                                                                                              | `droid mcp add loom URL --type http --header "Authorization: Bearer <JWT>" --no-oauth`                                                                                                                                                                                                                                                                              | connected (`droid mcp list`)                                       |
-| Augment (Auggie CLI)                                                | `~/.augment/settings.json` (`--project` writes `.augment/settings.json`)                                                                                                                                                                                                           | `auggie mcp add loom --transport http --url URL --header "Authorization:Bearer <JWT>"`                                                                                                                                                                                                                                                                              | accepted (`auggie mcp list` does not probe the URL)                |
-| Hermes Agent                                                        | `~/.hermes/config.yaml`, under `mcp_servers`                                                                                                                                                                                                                                       | `hermes mcp add loom --url URL --auth header`, which asks for the token, saves it to `~/.hermes/.env` as `MCP_LOOM_API_KEY` and writes the header as `Bearer ${MCP_LOOM_API_KEY}`; or `loom: {url: URL, headers: {Authorization: "Bearer <JWT>"}}` in the file                                                                                                      | connected (`hermes mcp test loom`)                                 |
-| Zed                                                                 | `context_servers` in `settings.json`                                                                                                                                                                                                                                               | `{"context_servers": {"loom": {"url": "URL", "headers": {…}}}}` ([`loom install`](#what-it-writes-per-client))                                                                                                                                                                                                                                                      |                                                                    |
-| OpenHands cloud UI                                                  | Customize → MCP Servers                                                                                                                                                                                                                                                            | transport SHTTP, the URL, Authentication `Bearer token` with the token in the API key field                                                                                                                                                                                                                                                                         |                                                                    |
-| n8n                                                                 | an MCP Client Tool node on an AI Agent node                                                                                                                                                                                                                                        | **Endpoint** = URL, Server Transport HTTP Streamable, Authentication Bearer Auth, with the token in a new Bearer Auth credential                                                                                                                                                                                                                                    |                                                                    |
-| smolagents (Python)                                                 | code                                                                                                                                                                                                                                                                               | `MCPClient({"url": URL, "transport": "streamable-http", "headers": {…}})`; `ToolCollection.from_mcp` takes the same dict with `trust_remote_code=True` (smolagents 1.26 needs `mcp<2`: its MCP adapter does not load with `mcp` 2)                                                                                                                                  | connected (`MCPClient` listed the tools)                           |
-| OpenClaw                                                            | `~/.openclaw/openclaw.json`, under `mcp.servers`                                                                                                                                                                                                                                   | `openclaw mcp set loom '{"url": "URL", "transport": "streamable-http", "headers": {…}}'`                                                                                                                                                                                                                                                                            | connected (`openclaw mcp probe`)                                   |
-| Strix                                                               | `~/.strix/mcp-servers.json` (a JSON list), or `--mcp-config <file>`                                                                                                                                                                                                                | `[{"name": "loom", "transport": "http", "url": "URL", "auth": {"kind": "bearer", "token": "<JWT>"}}]`                                                                                                                                                                                                                                                               | connected (Strix's MCP client listed the tools; no status command) |
-| Open WebUI                                                          | Admin Panel → Settings → Integrations → External Tool Servers → + Add Connection                                                                                                                                                                                                   | Type MCP (Streamable HTTP), the URL, Auth Bearer with the bare token as the key (Open WebUI adds `Bearer`)                                                                                                                                                                                                                                                          |                                                                    |
-| Continue (no longer actively maintained)                            | a YAML file in `.continue/mcpServers/` in the workspace                                                                                                                                                                                                                            | `mcpServers: [{name: loom, type: streamable-http, url: URL, requestOptions: {headers: {Authorization: "Bearer <JWT>"}}}]`, with the file's `name`, `version` and `schema` fields                                                                                                                                                                                    |                                                                    |
-| Cherry Studio                                                       | Settings → MCP, added by JSON import                                                                                                                                                                                                                                               | `{"mcpServers": {"loom": {"type": "streamableHttp", "url": "URL", "headers": {…}}}}`; Cherry Studio switches an imported server on, and hovering the error dot on its server card shows why a connection failed                                                                                                                                                     |                                                                    |
-| LM Studio                                                           | `mcp.json`, opened from the Program tab → Install → Edit mcp.json                                                                                                                                                                                                                  | `{"mcpServers": {"loom": {"url": "URL", "headers": {…}}}}`                                                                                                                                                                                                                                                                                                          |                                                                    |
-| Jan                                                                 | the Jan Agent CLI                                                                                                                                                                                                                                                                  | `jan cli mcp add loom --type http --url URL --header "Authorization=Bearer <JWT>" --active`                                                                                                                                                                                                                                                                         |                                                                    |
-| Crush                                                               | `.crushrc` or `crushrc` in the project, or `~/.config/crush/crushrc` (there is no `crush mcp add` command)                                                                                                                                                                         | `mcp add loom --type http --url URL --header Authorization "Bearer <JWT>"`                                                                                                                                                                                                                                                                                          |                                                                    |
-| Mistral Vibe                                                        | `~/.vibe/config.toml`                                                                                                                                                                                                                                                              | `[[mcp_servers]]` with `name = "loom"`, `transport = "streamable-http"`, `url = "URL"`, then `[mcp_servers.auth]` with `type = "static"`, `api_key_env = "LOOM_API_KEY"`, `api_key_header = "Authorization"`, `api_key_format = "Bearer {token}"`                                                                                                                   |                                                                    |
-| Amazon Q Developer (IDE plugins)                                    | Q Developer chat panel → tools icon → **+**; saved to `~/.aws/amazonq/default.json`, or `.amazonq/default.json` in the project                                                                                                                                                     | transport `http`, the URL, and the `Authorization` header under Headers                                                                                                                                                                                                                                                                                             |                                                                    |
+| Client                                                              | Where                                                                                                                                                                                                                                                                              | Entry                                                                                                                                                                                                                                                                                                                                                                                                                                                | Checked                                                            |
+| ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| JetBrains AI Assistant (IntelliJ IDEA, PyCharm, WebStorm, GoLand)   | Settings → Tools → AI Assistant → Model Context Protocol (MCP) → Add                                                                                                                                                                                                               | `{"mcpServers": {"loom": {"url": "URL"}}}` (single-user server only: no header field or sign-in is documented)                                                                                                                                                                                                                                                                                                                                       |                                                                    |
+| JetBrains Junie                                                     | `~/.junie/mcp/mcp.json`, or `.junie/mcp/mcp.json` in the project                                                                                                                                                                                                                   | `{"mcpServers": {"loom": {"url": "URL", "headers": {…}}}}`                                                                                                                                                                                                                                                                                                                                                                                           | installed (26.11.1); MCP status unmeasured                         |
+| Visual Studio (Copilot agent mode)                                  | `%USERPROFILE%\.mcp.json`, or `.mcp.json` in the solution                                                                                                                                                                                                                          | `{"servers": {"loom": {"type": "http", "url": "URL", "headers": {…}}}}` (Visual Studio also reads `.vscode/mcp.json`)                                                                                                                                                                                                                                                                                                                                |                                                                    |
+| [Kiro](../../guides/headless-bots.md#kiro-cli)                      | `~/.kiro/settings/mcp.json`, or `.kiro/settings/mcp.json`; Kiro CLI reads the same `~/.kiro/settings/mcp.json` as the Kiro IDE (and copies `~/.aws/amazonq/mcp.json` there once, when Kiro CLI is installed, skipping servers that conflict with ones already there)               | `{"mcpServers": {"loom": {"url": "URL", "headers": {…}}}}`, which [`loom install`](#what-it-writes-per-client) writes (the Kiro IDE expands a `${LOOM_API_KEY}` placeholder only for a variable listed in **Mcp Approved Env Vars**); for a single-user server, an install link `https://kiro.dev/launch/mcp/add?name=loom&config=<URL-encoded {"url": "URL"}>`                                                                                      | installed (CLI 3.3.0); `mcp list` requires login                   |
+| Gemini CLI                                                          | `~/.gemini/settings.json`, or `.gemini/settings.json`                                                                                                                                                                                                                              | `{"mcpServers": {"loom": {"httpUrl": "URL", "headers": {…}}}}`, or `gemini mcp add --transport http --header "Authorization: Bearer <JWT>" loom URL` (drop `--header` for a single-user server); or the extension, below; Gemini lists a server as disabled in a folder it does not trust                                                                                                                                                            | connected (`gemini mcp add`, and the extension)                    |
+| GitHub Copilot CLI                                                  | `$COPILOT_HOME/mcp-config.json`, or `~/.copilot/mcp-config.json` when `COPILOT_HOME` is unset; or `.mcp.json` at the repository root                                                                                                                                               | `{"mcpServers": {"loom": {"type": "http", "url": "URL", "headers": {…}, "tools": ["*"]}}}`, which [`loom install`](#what-it-writes-per-client) writes with the code hook; or the plugin, below                                                                                                                                                                                                                                                       | accepted                                                           |
+| Neovim with mcphub.nvim (also serves avante.nvim and CodeCompanion) | `~/.config/mcphub/servers.json`                                                                                                                                                                                                                                                    | `{"mcpServers": {"loom": {"url": "URL", "headers": {…}}}}`                                                                                                                                                                                                                                                                                                                                                                                           |                                                                    |
+| Emacs with mcp.el and gptel                                         | `mcp-hub-servers` in your init file, then `gptel-mcp-connect`                                                                                                                                                                                                                      | `(setq mcp-hub-servers '(("loom" . (:url "URL"))))` (single-user server only: no header field is documented)                                                                                                                                                                                                                                                                                                                                         |                                                                    |
+| OpenCode                                                            | `opencode.json` or `.opencode/opencode.json` in the project or a folder above it, or `~/.config/opencode/opencode.json`                                                                                                                                                            | `loom install --client opencode`, which also installs the [code hook](../../guides/code-hook-in-other-clients.md), or `opencode mcp add loom --url URL --header "Authorization=Bearer <JWT>"`, which in OpenCode 2.x writes `{"mcp": {"servers": {"loom": {"type": "remote", "url": "URL", "headers": {…}}}}}`; the 1.x `opencode-ai` npm package takes `{"mcp": {"loom": {"type": "remote", "url": "URL", "headers": {…}}}}`, which 2.x still reads | configuration checked; connectivity unverified                     |
+| Kilo Code (extension and CLI)                                       | `kilo.jsonc` in the project, or `~/.config/kilo/kilo.jsonc`                                                                                                                                                                                                                        | `{"mcp": {"loom": {"type": "remote", "url": "URL", "headers": {…}}}}`                                                                                                                                                                                                                                                                                                                                                                                | connected (CLI)                                                    |
+| [Cline CLI](#use-shared-memory-in-cline-cli)                        | `~/.cline/data/settings/cline_mcp_settings.json`                                                                                                                                                                                                                                   | `cline mcp add loom URL --transport http --header "Authorization: Bearer <JWT>" --yes` (the Cline extension: [`loom install`](#what-it-writes-per-client))                                                                                                                                                                                                                                                                                           | verified read                                                      |
+| Google Antigravity                                                  | `~/.gemini/config/mcp_config.json`, or `.agents/mcp_config.json` in the workspace                                                                                                                                                                                                  | `{"mcpServers": {"loom": {"serverUrl": "URL", "headers": {…}}}}` (`url` also works)                                                                                                                                                                                                                                                                                                                                                                  |                                                                    |
+| Devin CLI and Devin Local                                           | `.devin/mcp_config.local.json` in the project (git-ignored, for the token), or `~/.config/devin/mcp_config.json`                                                                                                                                                                   | `{"mcpServers": {"loom": {"url": "URL", "transport": "http", "headers": {…}}}}` (`loom install --client devin` writes this path; `--client windsurf` writes the older `~/.codeium/windsurf/` one)                                                                                                                                                                                                                                                    | accepted (CLI 3000.12.57 configuration only); Desktop unmeasured   |
+| Qwen Code                                                           | `~/.qwen/settings.json`, or `.qwen/settings.json`                                                                                                                                                                                                                                  | `qwen mcp add --transport http loom URL --header "Authorization: Bearer <JWT>"`                                                                                                                                                                                                                                                                                                                                                                      | connected (`qwen mcp list`)                                        |
+| Kimi Code CLI                                                       | `~/.kimi-code/mcp.json`, or `.kimi-code/mcp.json` in the working directory (read once the folder is trusted); or `/mcp-config` in the TUI                                                                                                                                          | `{"mcpServers": {"loom": {"url": "URL", "headers": {…}}}}`, or `"bearerTokenEnvVar": "LOOM_API_KEY"` in place of `headers`                                                                                                                                                                                                                                                                                                                           | installed (2.5.3); MCP status unmeasured                           |
+| Grok Build                                                          | `~/.grok/config.toml`, or `.grok/config.toml`; below those it also reads a project `.mcp.json`, `~/.claude.json` and `.cursor/mcp.json`, so an existing Claude Code or Cursor entry is picked up (`[compat.claude] mcps = false` and `[compat.cursor] mcps = false` turn that off) | `grok mcp add --transport http loom URL --header "Authorization: Bearer <JWT>"`                                                                                                                                                                                                                                                                                                                                                                      | accepted (1.0.77); connection unmeasured                           |
+| Qoder CLI and IDE                                                   | CLI: `~/.qoder/settings.json`, `.qoder/settings.json`, or a project `.mcp.json`; IDE: Settings → MCP → My Servers → Add (its docs show no header field: single-user server)                                                                                                        | `qodercli mcp add -t http -s user loom URL` (single-user server), or `{"mcpServers": {"loom": {"type": "http", "url": "URL", "headers": {…}}}}`                                                                                                                                                                                                                                                                                                      | CLI accepted (1.1.90); connection unmeasured                       |
+| Qoder CN CLI                                                        | `~/.qoder-cn/settings.json`                                                                                                                                                                                                                                                        | `qoderclicn mcp add -t http -s user loom URL` (single-user server); native HTTP entries use `mcpServers` with `url` and optional `headers`                                                                                                                                                                                                                                                                                                           | accepted (1.1.90); connection unmeasured                           |
+| Muse Code                                                           | `~/.config/muse/settings.json`                                                                                                                                                                                                                                                     | `muse mcp add loom --url URL --user`; add `--bearer-token-env-var LOOM_API_KEY` for a team server with the raw token in that environment variable                                                                                                                                                                                                                                                                                                    | accepted (1.4.20), without token; connection unmeasured            |
+| MiniMax Code                                                        | `~/.minimax/mcp.json`, or the MCP Servers tab                                                                                                                                                                                                                                      | `{"mcpServers": {"loom": {"type": "streamable-http", "url": "URL", "headers": {…}}}}`                                                                                                                                                                                                                                                                                                                                                                | installed (mcode 0.7.7); MCP status unmeasured                     |
+| goose                                                               | `~/.config/goose/config.yaml`, under `extensions`                                                                                                                                                                                                                                  | `goose configure` → Add Extension → Remote Extension (Streamable HTTP), then add the `Authorization` header when asked; or, in the file, `loom: {type: streamable_http, name: loom, enabled: true, uri: URL, headers: {Authorization: "Bearer <JWT>"}}`                                                                                                                                                                                              | starts (`goose doctor`)                                            |
+| Amp                                                                 | `~/.config/amp/settings.json`, or `.amp/settings.json`, under `amp.mcpServers`                                                                                                                                                                                                     | `amp mcp add loom --header "Authorization=Bearer <JWT>" URL`, which writes `{"loom": {"url": "URL", "headers": {…}}}`                                                                                                                                                                                                                                                                                                                                | accepted (`amp mcp list`; `amp mcp doctor` needs a sign-in)        |
+| Warp desktop                                                        | `~/.warp/.mcp.json`, `.warp/.mcp.json` in the project (a project server needs approval), or Settings → Agents → MCP servers                                                                                                                                                        | `{"mcpServers": {"loom": {"url": "URL", "headers": {…}}}}`                                                                                                                                                                                                                                                                                                                                                                                           |                                                                    |
+| Factory droid                                                       | `~/.factory/mcp.json`                                                                                                                                                                                                                                                              | `droid mcp add loom URL --type http --header "Authorization: Bearer <JWT>" --no-oauth`                                                                                                                                                                                                                                                                                                                                                               | connected (`droid mcp list`)                                       |
+| Augment (Auggie CLI)                                                | `~/.augment/settings.json` (`--project` writes `.augment/settings.json`)                                                                                                                                                                                                           | `auggie mcp add loom --transport http --url URL --header "Authorization:Bearer <JWT>"`                                                                                                                                                                                                                                                                                                                                                               | accepted (`auggie mcp list` does not probe the URL)                |
+| Hermes Agent                                                        | `~/.hermes/config.yaml`, under `mcp_servers`                                                                                                                                                                                                                                       | `hermes mcp add loom --url URL --auth header`, which asks for the token, saves it to `~/.hermes/.env` as `MCP_LOOM_API_KEY` and writes the header as `Bearer ${MCP_LOOM_API_KEY}`; or `loom: {url: URL, headers: {Authorization: "Bearer <JWT>"}}` in the file                                                                                                                                                                                       | connected (`hermes mcp test loom`)                                 |
+| Zed                                                                 | `context_servers` in `settings.json`                                                                                                                                                                                                                                               | `{"context_servers": {"loom": {"url": "URL", "headers": {…}}}}` ([`loom install`](#what-it-writes-per-client))                                                                                                                                                                                                                                                                                                                                       |                                                                    |
+| OpenHands cloud UI                                                  | Customize → MCP Servers                                                                                                                                                                                                                                                            | transport SHTTP, the URL, Authentication `Bearer token` with the token in the API key field                                                                                                                                                                                                                                                                                                                                                          |                                                                    |
+| n8n                                                                 | an MCP Client Tool node on an AI Agent node                                                                                                                                                                                                                                        | **Endpoint** = URL, Server Transport HTTP Streamable, Authentication Bearer Auth, with the token in a new Bearer Auth credential                                                                                                                                                                                                                                                                                                                     |                                                                    |
+| smolagents (Python)                                                 | code                                                                                                                                                                                                                                                                               | `MCPClient({"url": URL, "transport": "streamable-http", "headers": {…}})`; `ToolCollection.from_mcp` takes the same dict with `trust_remote_code=True` (smolagents 1.26 needs `mcp<2`: its MCP adapter does not load with `mcp` 2)                                                                                                                                                                                                                   | connected (`MCPClient` listed the tools)                           |
+| OpenClaw                                                            | `~/.openclaw/openclaw.json`, under `mcp.servers`                                                                                                                                                                                                                                   | `openclaw mcp set loom '{"url": "URL", "transport": "streamable-http", "headers": {…}}'`                                                                                                                                                                                                                                                                                                                                                             | connected (`openclaw mcp probe`)                                   |
+| Strix                                                               | `~/.strix/mcp-servers.json` (a JSON list), or `--mcp-config <file>`                                                                                                                                                                                                                | `[{"name": "loom", "transport": "http", "url": "URL", "auth": {"kind": "bearer", "token": "<JWT>"}}]`                                                                                                                                                                                                                                                                                                                                                | connected (Strix's MCP client listed the tools; no status command) |
+| Open WebUI                                                          | Admin Panel → Settings → Integrations → External Tool Servers → + Add Connection                                                                                                                                                                                                   | Type MCP (Streamable HTTP), the URL, Auth Bearer with the bare token as the key (Open WebUI adds `Bearer`)                                                                                                                                                                                                                                                                                                                                           |                                                                    |
+| Continue (no longer actively maintained)                            | a YAML file in `.continue/mcpServers/` in the workspace                                                                                                                                                                                                                            | `mcpServers: [{name: loom, type: streamable-http, url: URL, requestOptions: {headers: {Authorization: "Bearer <JWT>"}}}]`, with the file's `name`, `version` and `schema` fields                                                                                                                                                                                                                                                                     |                                                                    |
+| Cherry Studio                                                       | Settings → MCP, added by JSON import                                                                                                                                                                                                                                               | `{"mcpServers": {"loom": {"type": "streamableHttp", "url": "URL", "headers": {…}}}}`; Cherry Studio switches an imported server on, and hovering the error dot on its server card shows why a connection failed                                                                                                                                                                                                                                      |                                                                    |
+| LM Studio                                                           | `mcp.json`, opened from the Program tab → Install → Edit mcp.json                                                                                                                                                                                                                  | `{"mcpServers": {"loom": {"url": "URL", "headers": {…}}}}`                                                                                                                                                                                                                                                                                                                                                                                           |                                                                    |
+| Jan                                                                 | the Jan Agent CLI                                                                                                                                                                                                                                                                  | `jan cli mcp add loom --type http --url URL --header "Authorization=Bearer <JWT>" --active`                                                                                                                                                                                                                                                                                                                                                          |                                                                    |
+| Crush                                                               | `.crushrc` or `crushrc` in the project, or `~/.config/crush/crushrc` (there is no `crush mcp add` command)                                                                                                                                                                         | `mcp add loom --type http --url URL --header Authorization "Bearer <JWT>"`                                                                                                                                                                                                                                                                                                                                                                           |                                                                    |
+| Mistral Vibe                                                        | `~/.vibe/config.toml`                                                                                                                                                                                                                                                              | `[[mcp_servers]]` with `name = "loom"`, `transport = "streamable-http"`, `url = "URL"`, then `[mcp_servers.auth]` with `type = "static"`, `api_key_env = "LOOM_API_KEY"`, `api_key_header = "Authorization"`, `api_key_format = "Bearer {token}"`                                                                                                                                                                                                    |                                                                    |
+| Amazon Q Developer (IDE plugins)                                    | Q Developer chat panel → tools icon → **+**; saved to `~/.aws/amazonq/default.json`, or `.amazonq/default.json` in the project                                                                                                                                                     | transport `http`, the URL, and the `Authorization` header under Headers                                                                                                                                                                                                                                                                                                                                                                              |                                                                    |
 
 `{…}` is `{"Authorization": "Bearer <JWT>"}`; leave it out for a single-user server. In
 **Checked**:
@@ -348,15 +569,18 @@ with `type: "streamable-http"`; use its
 assuming a hand-written entry is accepted by every version. `enabled` in Muse's output
 means configured, not connected.
 
-Devin CLI's [native configuration](https://docs.devin.ai/cli/extensibility/mcp/configuration)
-uses the dedicated user file in the table. The tested CLI also reads
-`~/.codeium/windsurf/mcp_config.json` through its default
-[Windsurf import](https://docs.devin.ai/cli/reference/configuration/read-config-from).
-`loom install --client windsurf` writes that imported file; disabling
-`read_config_from.windsurf` removes that route from Devin. The CLI check wrote a native
-entry and listed distinct disabled entries from both files; it did not connect to Loom.
-Current [Devin Local documentation](https://docs.devin.ai/desktop/devin-local/customizations)
-describes shared CLI configuration discovery; Desktop itself was not run.
+The `devin` target, `~/.config/devin/mcp_config.json`, is the user file that Devin CLI and
+Devin Local read. Devin CLI's [native configuration](https://docs.devin.ai/cli/extensibility/mcp/configuration)
+and the [Devin Local customizations](https://docs.devin.ai/desktop/devin-local/customizations)
+both name it, so `loom install --client devin` writes that file. `loom install --client windsurf`
+writes the legacy Windsurf editor's `~/.codeium/windsurf/mcp_config.json`, which the CLI still
+imports by default through its [Windsurf import](https://docs.devin.ai/cli/reference/configuration/read-config-from),
+so an entry written there stays until it is removed or `read_config_from.windsurf` is set to `false`.
+Devin Desktop's [editor FAQ](https://docs.devin.ai/desktop/devin-desktop-faq#per-user-configuration-directory)
+lists a different file, `~/.codeium/mcp_config.json`, for its per-user configuration. Do not write
+the token there when following the Desktop editor configuration. Desktop itself was not run, so
+that path rests on the FAQ alone. The CLI check wrote a native entry and listed distinct disabled
+entries from both files; it did not connect to Loom.
 
 Kimi's `/mcp` and `/mcp-config` are TUI commands. Kimi's
 `doctor` does not validate its MCP file, and the tested MiniMax binary has no
@@ -381,8 +605,10 @@ gemini extensions install https://github.com/ClickHouse/loom --ref v1.4.1
 
 The command pins a release that contains the extension manifest. An unpinned
 install follows the repository's latest release; `--ref <tag-or-branch>` selects a
-different revision. The extension also installs Loom's two agent skills, `loom` and
-`loom-code`. `gemini extensions config clickhouse-loom` changes the two values later; a
+different revision. Gemini CLI loads the skills in the repository's `skills/` folder
+(`loom`, `loom-memory`, `loom-code`, `loom-status`). The walkthrough is
+[Gemini CLI](gemini-cli.md). `gemini extensions config clickhouse-loom` changes the two
+values later; a
 scripted install passes `--skip-settings` and writes `LOOM_MCP_URL` and `LOOM_API_KEY` to
 the extension's `.env` file (`~/.gemini/extensions/clickhouse-loom/.env`).
 `gemini mcp list` shows the `loom` server as connected once the URL and token are right.
@@ -412,6 +638,10 @@ the `loom`, `loom-memory`, `loom-code` and `loom-status` skills; `copilot mcp ge
 - **Claude Code marketplace**: `copilot plugin marketplace add ClickHouse/loom`, then
   `copilot plugin install loom-code-skill@loom`, installs the same package, MCP server
   included, under the name `loom-code-skill`.
+- **Code hook**: the plugin carries none. `loom install --client copilot` installs it in
+  `~/.copilot/hooks/loom-code-hook.json`, with a user entry named `loom`, which an
+  installed plugin's entry overrides
+  ([code hook in other clients](../../guides/code-hook-in-other-clients.md)).
 
 Checked with Copilot CLI 1.0.112: the install, the update, the marketplace install,
 `copilot mcp get loom`, and MCP `initialize` and `tools/list` through the entry pointed at
@@ -575,13 +805,34 @@ client that supports MCP OAuth connects with the bare URL and a browser sign-in,
 a Loom JWT for the signed-in user. Details: [MCP reference](../../reference/mcp.md#oauth),
 [configuration](../../reference/configuration.md#auth).
 
+## A search that found nothing usable
+
+An MCP client reads no response header, so a search result that found nothing usable
+carries the request id of its call. A
+[report of missing knowledge](agent-instructions.md#reporting-a-problem-with-knowledge-that-is-not-yours-to-change)
+names that id in `search`.
+
+A `loom_search` result carries the id when the memory section abstains or holds no hit
+and the knowledge section holds no hit; or the memory section's `retrieval_risk` is
+`high`; or the answer's `degraded` has an entry. It shows the id twice:
+`Request id: <id>` as the last line of its text, after the `Degraded:` line when there
+is one, and the key `request_id` in its structured result. A memory section that
+abstains while the knowledge section holds a hit carries no id, and neither does the
+result of any other tool. The rule reads the memory and knowledge sections alone: an
+answer whose only hits are profile, conversation, tracker or live source hits carries
+the id. A call that fails answers as any failed tool call, with no such line.
+
+The id is the one the call's read record and event rows carry. It matches a read record
+only under the caller's own subject, org and namespace, so it gives a reader of the
+result no reach.
+
 ## Checking the connection
 
 - The client lists `loom_*` tools after a restart. A `401` in the client means the
   bearer is missing or invalid: the server answers with `WWW-Authenticate: Bearer`, so
   most clients report "needs authentication".
-- After the first tool call the client appears on the admin drawer's **Agents** page
-  (`agents.connected`), named after its `clientInfo.name`.
+- After the first tool call the client appears on the **Clients** tab of the admin
+  drawer's **Usage** page (`agents.connected`), named after its `clientInfo.name`.
 - `loom_activate` returns the session primer, the quickest end-to-end check that the
   token resolves to the namespace you expect.
 - `loom install --dry-run` shows exactly what would be written, for comparing with a

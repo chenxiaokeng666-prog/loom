@@ -140,7 +140,7 @@ async def test_platform_authority_writes_no_repository_the_snapshot_does_not_hol
     for role in (Role.WRITER, Role.ADMIN):
         with pytest.raises(PermissionError):
             await authz.check_authorized(_admin(), role, ORG, "code-new")
-    row.assert_awaited_with(ORG, "code-new")
+    row.assert_awaited_with(ORG, "code-new", self_service_off_too=False)
 
 
 @pytest.mark.parametrize("role", [Role.VIEWER, Role.WRITER, Role.ADMIN])
@@ -180,7 +180,7 @@ async def test_a_write_a_known_grant_admits_reads_no_registry(repository, monkey
     await authz.check_authorized(_admin(), Role.WRITER, ORG, STANDARD, known_grant=Role.WRITER)
     row.assert_not_awaited()
     await authz.check_authorized(_admin(), Role.WRITER, ORG, STANDARD, known_grant=Role.VIEWER)
-    row.assert_awaited_once_with(ORG, STANDARD)
+    row.assert_awaited_once_with(ORG, STANDARD, self_service_off_too=False)
 
 
 @pytest.mark.registry_rows
@@ -383,7 +383,11 @@ async def test_admin_listing_returns_actual_heads_and_counts(
     monkeypatch.setattr(
         listing,
         "_repo_directory_state",
-        AsyncMock(return_value=({(ORG, NS): join_policy}, {}, {}, set())),
+        AsyncMock(
+            return_value=listing._DirectoryState(
+                {(ORG, NS): join_policy}, {(ORG, NS): "code"}, {}, {}, set()
+            )
+        ),
     )
     monkeypatch.setattr(listing, "_bound_trackers", AsyncMock(return_value=lambda *a: []))
     status = SimpleNamespace(
@@ -494,6 +498,9 @@ def transports(repository, monkeypatch):
     monkeypatch.setattr(files, "_not_covered_output", lambda *a: None)
     monkeypatch.setattr(files, "schedule_code_trace", lambda **kw: None)
     monkeypatch.setattr(files, "index_as_of", AsyncMock(return_value={"commit": "indexed-head"}))
+    monkeypatch.setattr(
+        "server.code.app.common.index_as_of", AsyncMock(return_value={"commit": "indexed-head"})
+    )
     read = AsyncMock(return_value=([{"path": "src/private.py", "lang": "python"}], 1))
     monkeypatch.setattr(files.CodeRepo, "list_files", read)
     op = OPERATIONS_BY_NAME["code.files"]
@@ -693,6 +700,67 @@ async def test_repository_read_authority_does_not_widen_member_writes(
         assert not admitted_as_code_member()
 
 
+@pytest.mark.parametrize("names_it", [False, True])
+async def test_a_members_scoped_token_writes_only_where_it_names_the_repository(
+    repository, monkeypatch, names_it
+):
+    """Through the real gate: a viewer member reads an org-readable repository with any
+    token of the org, and writes its own team rows there only with one naming it."""
+    from server.code.app.member_writes import admitted_as_code_member, authorize_op
+    from server.operations.registry import OPERATIONS_BY_NAME
+
+    repository[(ORG, NS)] = replace(
+        repository[(ORG, NS)], classification="standard", org_readable=True
+    )
+    monkeypatch.setattr(authz, "grant_role_for", AsyncMock(return_value=Role.VIEWER))
+    monkeypatch.setattr(authz, "_lookup_grant", AsyncMock(return_value=Role.VIEWER))
+    ranks = grant_cache.GrantMap({NS: grant_rank("viewer")})
+    monkeypatch.setattr(grant_cache, "grant_map", AsyncMock(return_value=ranks))
+    ns, role = (NS, "viewer") if names_it else (STANDARD, "writer")
+    auth = principal(org=ORG, namespaces=(ns,), service_account=False, ns_roles=((ns, role),))
+    op = OPERATIONS_BY_NAME["memory.set"]
+    if names_it:
+        await authorize_op(auth, op, org=ORG, namespace=NS)
+        assert admitted_as_code_member()
+    else:
+        with pytest.raises(PermissionError, match="acts for a member of this repository"):
+            await authorize_op(auth, op, org=ORG, namespace=NS)
+        assert not admitted_as_code_member()
+
+
+@pytest.mark.parametrize("names_it", [False, True])
+async def test_a_members_delegated_token_writes_only_where_it_names_the_repository(
+    repository, monkeypatch, names_it
+):
+    """Through the real gate: a delegated token reads a repository that is not
+    org-readable on its creator's grant alone, whatever its namespaces, and writes the
+    member's own team rows there only when its namespaces name it."""
+    from server.code.app.member_writes import admitted_as_code_member, authorize_op
+    from server.operations.registry import OPERATIONS_BY_NAME
+
+    repository[(ORG, NS)] = replace(repository[(ORG, NS)], classification="standard")
+    monkeypatch.setattr(authz, "grant_role_for", AsyncMock(return_value=Role.VIEWER))
+    monkeypatch.setattr(authz, "_lookup_grant", AsyncMock(return_value=Role.VIEWER))
+    monkeypatch.setattr(authz, "_check_creator", AsyncMock())
+    auth = principal(
+        Role.WRITER,
+        org=ORG,
+        namespaces=(NS if names_it else STANDARD,),
+        subject="owner@example.com",
+        service_account=False,
+        creator="owner@example.com",
+        parents=("parent-token",),
+    )
+    op = OPERATIONS_BY_NAME["memory.set"]
+    if names_it:
+        await authorize_op(auth, op, org=ORG, namespace=NS)
+        assert admitted_as_code_member()
+    else:
+        with pytest.raises(PermissionError, match="acts for a member of this repository"):
+            await authorize_op(auth, op, org=ORG, namespace=NS)
+        assert not admitted_as_code_member()
+
+
 @pytest.mark.parametrize("level", ["standard", "restricted"])
 @pytest.mark.parametrize("unavailable", [False, True])
 async def test_provisioning_precedes_repository_authority(
@@ -743,17 +811,31 @@ async def test_a_reads_admin_check_answers_a_retry_while_the_registry_is_unreada
         assert await runtime._gate_role(_admin(), ORG, STANDARD) == "unknown"
 
 
-async def test_inspect_reports_the_policy_unreadable_while_the_registry_is(repository, monkeypatch):
-    """`memory.inspect` and `namespace.tune` ask the org-admin check for one field: a
-    registry it cannot read leaves that field unread, never the whole report a 503, and
-    marks the request the server's."""
-    from server.auth import fail_closed
+async def test_inspect_reads_the_policy_without_the_registry_and_reports_a_retry_as_unreadable(
+    repository, monkeypatch
+):
+    """`memory.inspect` and `namespace.tune` ask who reads the extraction rules for one
+    field. The org's admin is checked on the org, which reads no registry, so the field
+    is read while the registry is down. A check that answers a retry leaves the field
+    unread, never the whole report a 503, and marks the request the server's."""
+    from server.auth import fail_closed, login, scim
     from server.core import request_work
     from server.memory.app import extraction_policy
 
+    async def _policy(org: str, namespace: str) -> str:
+        return "Never store PINs."
+
+    monkeypatch.setattr(extraction_policy, "effective", _policy)
     request_work.begin()
     monkeypatch.setattr(grant_cache, "grant_map", AsyncMock(return_value=grant_cache.GrantMap({})))
     monkeypatch.setattr(repo_registry, "registered", AsyncMock(side_effect=OSError("down")))
+    with acting_as(_admin()):
+        read = await extraction_policy.for_caller(ORG, STANDARD)
+    assert read == extraction_policy.CallerPolicy("Never store PINs.", "", "")
+    assert not fail_closed.answered_unverified()
+
+    unread = AsyncMock(side_effect=login.SignInUnavailable("provisioning unread"))
+    monkeypatch.setattr(scim, "refuses_auth", unread)
     with acting_as(_admin()):
         read = await extraction_policy.for_caller(ORG, STANDARD)
     assert read == extraction_policy.CallerPolicy(

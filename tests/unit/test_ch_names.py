@@ -211,7 +211,8 @@ def test_the_default_database_never_reads_for_a_moved_schema() -> None:
 def test_a_carried_write_goes_to_the_configured_database() -> None:
     from server.core import ch, rmt_carry
 
-    statement = ch._fenced_statement("loom.memory", ["id"], ["String"], frozenset({"id"}), 0.0)
+    condition = ch._fenced_condition("loom.memory", frozenset({"id"}), 0.0)
+    statement = ch._fenced_statement("loom.memory", ["id"], ["String"], condition)
     assert statement.startswith("INSERT INTO `acme-loom`.memory (`id`)")
     assert "database = 'acme-loom' AND table = 'memory'" in statement
     assert "loom." not in statement.replace("`acme-loom`.", "")
@@ -235,9 +236,14 @@ _LITERAL = re.compile(r"""database\s*(?:!?=|IN)\s*\(?\s*'loom(?:_telemetry)?'"""
 
 
 def test_no_statement_names_a_loom_database_by_value() -> None:
-    # scripts/ops runs on the server's clients; the gates run their own throwaway
-    # ClickHouse at the default names.
-    paths = [*(ROOT / "server").rglob("*.py"), *(ROOT / "scripts" / "ops").rglob("*.py")]
+    # scripts/ops and the cell checks run on the server's clients; the other gates run
+    # their own throwaway ClickHouse at the default names.
+    paths = [
+        *(ROOT / "server").rglob("*.py"),
+        *(ROOT / "scripts" / "ops").rglob("*.py"),
+        ROOT / "scripts" / "gates" / "p1h_check.py",
+        ROOT / "scripts" / "gates" / "scan_slots_check.py",
+    ]
     hits = [
         f"{path.relative_to(ROOT)}:{n}"
         for path in sorted(paths)
@@ -254,21 +260,31 @@ _CLIENT_MODULES = {
     "server/core/schema/preflight.py",
     "server/observability/otel_exporters.py",
 }
-# Clients that never name Loom's tables: the reader-login probe, the SQL surface
-# users' login probe, an external source.
+# Clients that name no Loom table, or name one with its database: the reader-login probe,
+# the login of a SQL user of the surface (its login check, and the probe user that reads the
+# surface's views), an external source.
 _UNWRAPPED = {
     "server/cli/ch_setup.py",
-    "server/cli/sql_access.py",
     "server/core/remote_ch.py",
+    "server/insights/store/sql_access.py",
 }
+# Builds the embedded engine's connections (Loom Lite), which each module above wraps.
+_WRAPPED_BY_CALLERS = {"server/core/chdb.py"}
 
 
 def test_every_client_on_loom_clickhouse_is_wrapped() -> None:
+    # A builder calls a factory of the driver, or the driver's client class by its name.
+    builds = re.compile(r"clickhouse_connect\.get_(?:async_)?client\(|(?<![.\w])AsyncClient\(")
     builders = {
         str(path.relative_to(ROOT))
         for path in (ROOT / "server").rglob("*.py")
-        if re.search(r"clickhouse_connect\.get_(?:async_)?client\(", path.read_text("utf-8"))
+        if builds.search(path.read_text("utf-8"))
     }
-    assert builders == _CLIENT_MODULES | _UNWRAPPED
+    assert builders == _CLIENT_MODULES | _UNWRAPPED | _WRAPPED_BY_CALLERS
     for module in _CLIENT_MODULES:
         assert "NamedClient(" in (ROOT / module).read_text("utf-8"), module
+    # Each module that opens the embedded engine wraps what it opens.
+    for path in (ROOT / "server").rglob("*.py"):
+        text = path.read_text("utf-8")
+        if re.search(r"\b(?:sync_client|AsyncChdbClient)\(", text) and path.name != "chdb.py":
+            assert str(path.relative_to(ROOT)) in _CLIENT_MODULES, path

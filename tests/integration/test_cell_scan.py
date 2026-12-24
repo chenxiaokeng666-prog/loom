@@ -29,6 +29,10 @@ from tests.integration._pg_database import own_database
 from tests.integration._resources import unique_org
 from tests.log_tables import LOGGED, closure
 
+pytestmark = pytest.mark.lite_differs(
+    "cells span ClickHouse hosts and their users and grants; Lite refuses LOOM_CELL"
+)
+
 
 @pytest.fixture
 async def ch() -> AsyncIterator[Any]:
@@ -152,7 +156,7 @@ async def test_the_postgres_scan_skips_through_the_org_index(own_pg: Any) -> Non
     )
     await own_pg.execute("ANALYZE loom.tenancy")
     plan = json.loads(
-        await own_pg.fetchval("EXPLAIN (FORMAT JSON) " + cell_scan.pg_skip_scan_sql("loom.tenancy"))
+        await own_pg.fetchval("EXPLAIN (FORMAT JSON) " + pg.skip_scan_sql("loom.tenancy"))
     )
     nodes = []
 
@@ -325,7 +329,7 @@ async def test_every_table_a_view_fills_from_a_log_table_is_a_log_table(ch: Any)
                 f"{ch_names.logical(to.group(1))}.{to.group(2)}",
             )
         )
-    assert closure(LOGGED, edges) == cell_scan.LOG_TABLES
+    assert closure(LOGGED, edges) == cell_ch.LOG_TABLES
 
 
 async def test_the_schemas_own_objects_read_nothing_outside(ch: Any) -> None:

@@ -8,9 +8,14 @@ This is the fleet tier for the served response: the shape of the query-embedding
 applied one level up.
 
   key      sha256 over every request field that shapes the result plus the
-           embedding model and the effective reranker — never over fields
-           that are attribution only (agent, consumer). `user_id` enters
-           only through the recent-directory prior it selects.
+           embedding model, the effective reranker, the shipment an entry another
+           Loom instance indexes applied last, and the thresholds the search
+           applies (`resolve_code_thresholds`: a `code.calibrate`, or a sibling
+           branch's, moves them, and the explanation, the abstain verdict and
+           the confidence the memo replays were computed with them), named at the
+           precision the verdict compares them — never over fields that are
+           attribution only (agent, consumer). `user_id` enters only through the
+           recent-directory prior it selects.
   get      one point read under the identity prefix, bounded by the
            read-side TTL; fail-open to a computed search.
   put      fire-and-forget async insert after a computed search; a lost
@@ -24,6 +29,9 @@ The payload is the handler's own response (bodies included), scoped by
 (org, namespace) in the table key, so a hit serves exactly what the same
 caller would have been served up to `ttl` seconds earlier. A namespace
 that re-indexes inside the TTL is disclosed, not refused (`memo_stale`).
+A response whose history looked up numbered items is never stored: the lookup
+reads the bound tracker under the caller's grant, which the key does not name,
+so it holds the tracker's records or not by who asked (`handler._finish_search`).
 """
 
 from __future__ import annotations
@@ -38,11 +46,13 @@ from typing import Any
 from server.code.api.models_search import CodeSearchInput
 from server.core.background import TaskSet
 from server.core.datetimes import naive_utc_now
-from server.core.llm_free import reads_llm_free
+from server.core.llm_free import no_llm_call
 
 logger = logging.getLogger("loom.code_search_memo")
 
-MEMO_VERSION = 2  # bump when the served shape changes incompatibly
+# In the key, so a row stored under an earlier served shape or storage rule is never
+# replayed: bump it when the shape changes incompatibly or what may be stored narrows.
+MEMO_VERSION = 3
 hits = 0
 misses = 0
 errors = 0
@@ -112,15 +122,25 @@ def key_for(
     rerank: str,
     token_budget: int,
     recent_dirs: list[str],
+    thresholds: tuple[float, float, float],
+    shipment: str = "",
 ) -> str:
+    """`shipment`: the shipment an entry another Loom instance indexes had applied last
+    when the search began ('' for any other entry, and before its first). A memo is
+    then found only until the next shipment ends: one computed before a shipment, or
+    while it was half applied, is not replayed for the index after it, whose head may
+    be the same commit."""
     parts: dict[str, Any] = {f: getattr(inp, f, None) for f in _SHAPING_FIELDS}
     parts["query"] = " ".join(str(parts["query"]).split())
     # `llm_legs="none"` is another pool; auto / unset keep the key
     if getattr(inp, "llm_legs", None) == "none":
         parts["llm_legs"] = "none"
-    # An LLM-free read also drops query expansion and the default rerank: its own pool
-    if reads_llm_free():
+    # An LLM-free read also drops query expansion and the default rerank, and
+    # LOOM_LLM_PROVIDER=none its LLM legs: its own pool
+    if no_llm_call():
         parts["llm_free"] = True
+    if shipment:
+        parts["shipment"] = shipment
     parts.update(
         v=MEMO_VERSION,
         ranking=_ranking_fingerprint(),
@@ -128,6 +148,12 @@ def key_for(
         rerank=rerank,
         token_budget=int(token_budget),
         recent_dirs=sorted(recent_dirs),
+        # The threshold as the verdict compares it: `finalize_abstain` switches on
+        # `top_similarity < abstain_threshold`, so two values inside the fourth decimal
+        # are two verdicts for a top hit between them, and a memo computed under one must
+        # not replay under the other. `float` normalises a Decimal or a numpy scalar to
+        # the double its comparison used; json writes a float's repr, which round-trips.
+        thresholds=[float(t) for t in thresholds],
     )
     return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
 

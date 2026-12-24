@@ -20,9 +20,9 @@ from server.code.app.common import (
 )
 from server.code.app.spans import code_span, set_code_span_attributes, span_attrs
 from server.code.app.symbol.coverage import (
+    _coverage_marks_and_stale,
     _declined_safe,
     _graph_paths,
-    _scip_coverage,
     _unindexed_paths,
 )
 from server.code.app.symbol.diff import (
@@ -88,7 +88,7 @@ async def handle_code_test_gate(input: CodeTestGateInput) -> CodeTestGateOutput:
         (
             links,
             (unresolved_n, ambiguous_n),
-            scip_paths,
+            (scip_paths, marked, stale),
             unindexed,
         ) = await asyncio.gather(
             link_tests(
@@ -102,7 +102,7 @@ async def handle_code_test_gate(input: CodeTestGateInput) -> CodeTestGateOutput:
                 neighbors=near_rows + over,
             ),
             _declined_safe(repo, org, ns, touched),
-            _scip_coverage(repo, org, ns, known_paths, symbol_rows),
+            _coverage_marks_and_stale(repo, org, ns, known_paths, symbol_rows),
             _unindexed_paths(repo, org, ns, bare_paths),
         )
         span_attrs(sp, results=len(links.impacted))
@@ -133,6 +133,7 @@ async def handle_code_test_gate(input: CodeTestGateInput) -> CodeTestGateOutput:
         seed_paths=[*known_paths, *sorted(unindexed)],
         scip_paths=scip_paths,
         unindexed_paths=unindexed,
+        scip_stale=bool(marked or stale),
         truncated=links.capped or cut,
     )
     # The graph is never proof that no test runs a definition: the answer is `measured`
@@ -214,7 +215,9 @@ async def _held_at(
 ) -> tuple[Links, list[dict[str, Any]], at_commit.FilesAt, bool]:
     """The gate's inputs as `at` holds them, and whether `at` thinned a read that has rows
     past its cap: those rows were never checked, and the commit may hold their tests. At
-    an older commit each read takes one row past its cap to tell; it is left out here."""
+    an older commit each read takes one row past its cap to tell; it is left out here.
+    The gate has read its last index row by now, so `at` is confirmed here
+    (`at_commit.confirm`)."""
     map_over, near_over = len(test_map) > TEST_MAP_ROWS, len(links.neighbors) > near_rows
     test_map = test_map[:TEST_MAP_ROWS]
     links = replace(links, neighbors=links.neighbors[:near_rows])
@@ -223,6 +226,7 @@ async def _held_at(
             at, links, test_map, changed, op="code.test_gate"
         )
         span_attrs(sp, at_dropped=seen.dropped)
+    await at_commit.confirm(at, op="code.test_gate")
     cut = (map_over and len(held_map) < len(test_map)) or (
         near_over and len(held.neighbors) < len(links.neighbors)
     )

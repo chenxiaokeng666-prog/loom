@@ -1,17 +1,20 @@
 """Served reads: which keys an agent read returned to the agent.
 
 `recall_count` holds only the recall credit (`recall_credit.py`), which a credited
-`memory.search` writes and the rank reads. Every agent read that recalls memory, credited
-or not, also writes one row per key it returned to `loom.memory_served_daily`, in the
-background (`store.served`). No retrieval ranks on it; it answers "has an agent been shown
-this?" for the inspector and `memory.health`, and `namespace.worklist` orders the rows
-that wait for a decision by it.
+`memory.search` writes. Every agent read that recalls memory, credited or not, also writes
+one row per key it returned to `loom.memory_served_daily`, in the background
+(`store.served`). No retrieval ranks on either; the served row answers "has an agent been
+shown this?" for the inspector and `memory.health`, and `namespace.worklist` orders the
+rows that wait for a decision by it.
 
 The row is written by the op, over what its answer carries, so a hit the op trims (a
 transcript row a context pack drops, an item past a section budget) is never counted. The
 op's handler is wrapped where the op is declared; a handler another op calls directly
 records nothing of its own. Not written: a `memory.search` sent with `auto_touch: false`
-or a `memory.ask` with `reinforce: false` (evaluation reads), a key lookup (`memory.get`,
+or a `memory.ask` with `reinforce: false` (evaluation reads), a `search.query` through the
+assistant toolset, a call that continues a cut answer (it names a position earlier pages
+served, `read_envelope.continues`, or it is a `memory.search` page of the hits a reply
+budget cut: the first page wrote every key of the answer), a key lookup (`memory.get`,
 `memory.bulk_get`, `memory.list`: the agent names the key it reads), a read by the
 dashboard or the assistant (a person inspecting), and a measurement read (a bench label,
 or the `*` / `-` agent with no named consumer behind it, as
@@ -24,19 +27,36 @@ from __future__ import annotations
 import functools
 import logging
 from collections.abc import Awaitable, Callable, Iterable
+from datetime import date, timedelta
 from typing import Any, Protocol
 
+from server.core.datetimes import naive_utc_now
+from server.core.read_envelope import continues
 from server.identity.app.request_scope import request_scope
 from server.memory.app import after_write, recall_credit
 from server.memory.domain.context_layout import STACK_ROW_LAYERS
 from server.memory.domain.search_types import hit_row
 from server.memory.store import served
+from server.observability import degradations
+from server.observability.assistant_call import assistant_call
 from server.observability.consumer import INSPECTOR_CONSUMERS
 
 log = logging.getLogger(__name__)
 
 # (namespace, memory_key) pairs an answer returned.
 Keys = list[tuple[str, str]]
+
+# The ops whose handler `records_served` wraps: a count of recall reads over the read
+# record names these operations, so it counts the reads a served day is written for.
+RECALL_OPS: tuple[str, ...] = (
+    "memory.search",
+    "memory.ask",
+    "context.pack",
+    "memory.stack",
+    "memory.for_file",
+    "procedure.match",
+    "search.query",
+)
 
 
 def _counted_agent(agent: str) -> bool:
@@ -99,6 +119,9 @@ def records_served[I: _AgentRead, O](
             # Through `__wrapped__` (the handler, set by functools.wraps), so a test can
             # stand in the answer of a registered op and check what the op records.
             out = await handle.__wrapped__(input)
+            if continues(input):
+                # A later page of a cut answer: the first page wrote every key of it.
+                return out
             try:
                 keys = keys_of(input, out)
                 if keys:
@@ -119,11 +142,24 @@ def _hit_keys(hits: Iterable[Any], namespace: str) -> Keys:
     return [hit_row(h, namespace) for h in hits]
 
 
+def served_hits(out: Any) -> list[Any]:
+    """The hits a memory search's answer carries: its results, then those of the namespaces
+    the caller took up and the caller's own private notes, which `memory.ask` answers
+    neither of."""
+    return [
+        *out.results,
+        *getattr(out, "taken_up_results", ()),
+        *getattr(out, "private_results", ()),
+    ]
+
+
 def search_keys(input: Any, out: Any) -> Keys:
-    """memory.search: the hits served, unless the caller asked for no usage."""
-    if not input.auto_touch:
+    """memory.search: the hits served (`served_hits`), unless the caller asked for no usage
+    or the answer is a page of the hits a reply budget cut from an earlier one
+    (`_reply_cut`), whose call wrote every key of its answer."""
+    if not input.auto_touch or getattr(out, "_reply_cut", False):
         return []
-    return _hit_keys(out.results, input.namespace)
+    return _hit_keys(served_hits(out), input.namespace)
 
 
 def ask_keys(input: Any, out: Any) -> Keys:
@@ -135,7 +171,10 @@ def ask_keys(input: Any, out: Any) -> Keys:
 
 
 def procedure_keys(input: Any, out: Any) -> Keys:
-    """procedure.match: the procedures matched."""
+    """procedure.match: the procedures matched; none on a page of a cut answer, whose
+    call wrote every key of it."""
+    if getattr(input, "page", ""):
+        return []
     return [(str(m.namespace or input.namespace), str(m.memory_key)) for m in out.matches]
 
 
@@ -162,10 +201,47 @@ def stack_keys(input: Any, out: Any) -> Keys:
 
 
 def search_query_keys(input: Any, out: Any) -> Keys:
-    """search.query: the memory section's hits it kept."""
+    """search.query: the memory section's hits it kept and the caller's private notes beside
+    them, unless the call came through the assistant toolset, whose memory section records
+    no usage (`fanout._memory_input`)."""
+    if assistant_call():
+        return []
     memory = out.memory or {}
     return [
         hit_row(h, input.namespace)
-        for h in memory.get("results") or []
+        for h in [*(memory.get("results") or []), *(memory.get("private_results") or [])]
         if isinstance(h, dict) and h.get("memory_key")
     ]
+
+
+# The window of the served figure a summary answers: today and the six days before it,
+# in UTC, the date `record_served` writes.
+# not a setting: the field is named for it (`served_7d`), and it is the Flow summary's window
+SERVED_WINDOW_DAYS = 7
+
+
+def _window_start() -> date:
+    return naive_utc_now().date() - timedelta(days=SERVED_WINDOW_DAYS)
+
+
+async def _figure[T](read: Awaitable[T]) -> T | None:
+    """What `read` answers, or None when it failed or passed its time limit: the summary
+    the figure rides on answers without it."""
+    try:
+        return await read
+    except Exception as e:  # noqa: BLE001 — the served figure must not fail the summary it rides on
+        log.warning("served figure not read: %s", type(e).__name__)
+        degradations.partial("served_7d", "unread", e)
+        return None
+
+
+async def served_7d(org: str, namespace: str) -> int | None:
+    """Memories the namespace served to agents in the window, one for each memory an
+    agent's read returned (context packs included); None when the read failed."""
+    return await _figure(served.served_sum(org, namespace, _window_start()))
+
+
+async def served_7d_by_namespace(org: str, namespaces: list[str]) -> dict[str, int] | None:
+    """`served_7d` of each of `namespaces` that served a memory in the window, in one
+    read; None when the read failed."""
+    return await _figure(served.served_sums(org, namespaces, _window_start()))

@@ -11,10 +11,11 @@ from server.core.datetimes import to_naive_utc_second
 from server.core.diagnostics import private_work
 from server.knowledge.app import source_search
 from server.knowledge.app.source_access import Admitted, ReadPlan
-from server.knowledge.app.source_search import Hydrated, _chunk_key
+from server.knowledge.app.source_search import Hydrated
 from server.knowledge.store import source_access as evidence
 from server.knowledge.store import source_documents as store
 from server.knowledge.store.documents import DocumentRow
+from server.knowledge.store.source_candidates import chunk_key
 from server.observability import degradations
 
 
@@ -80,7 +81,10 @@ async def get(
     plan: ReadPlan, namespace: str, source_uri: str, *, copy: tuple[str, str] | None = None
 ) -> CheckedDocument | None:
     """Admit metadata before text, then retain only an unchanged, freshly admitted copy.
-    `copy`, a (mirror, source URI) pair, reads that copy alone."""
+    `copy`, a (mirror, source URI) pair, reads that copy alone. The mirror of the copy
+    answered counts as a namespace the reply serves from (`request_work.note_served`):
+    no item of the answer names it."""
+    # served: hidden_text.served
     pairs = sorted(
         (mirror, source_uri + "#" + source)
         for (mirror, source), original in plan.discovery_sources.items()
@@ -123,6 +127,7 @@ async def get(
                 if plan.failed or plan.unread:
                     return None
                 if refreshed is not None:
+                    request_work.note_served(refreshed.row.namespace)
                     return refreshed
         except Exception:  # noqa: BLE001 — conditional content or permission failure invalidates all copies
             plan.failed = True
@@ -154,9 +159,16 @@ async def admitted_copies(
 
 
 async def _chunk_batch(plan: ReadPlan, batch: list[dict[str, Any]], model: str) -> list[Hydrated]:
-    admitted = await plan.check(batch, chunks=True)
+    # Inside the chunk stream: no source is asked here. `chunks` asks about the chunks it
+    # keeps once the stream is closed (`ReadPlan.confirm`).
+    admitted = await plan.check(batch, chunks=True, live=False)
     hydrated = await source_search.hydrate(
-        plan, {"semantic": admitted}, model=model, embedded_only=False
+        plan,
+        {"semantic": admitted},
+        model=model,
+        discovery=False,
+        embedded_only=False,
+        live=False,
     )
     return hydrated.get("semantic", [])
 
@@ -189,16 +201,16 @@ async def chunks(plan: ReadPlan, document: CheckedDocument, *, model: str) -> li
                     for item in await _chunk_batch(plan, batch, model):
                         retained.setdefault(int(item.admitted.candidate["chunk_idx"]), item)
             refreshed = await source_search.recheck(
-                plan, {"semantic": [item.admitted for item in retained.values()]}
+                plan, {"semantic": [item.admitted for item in retained.values()]}, discovery=False
             )
-            proof = {_chunk_key(item.candidate): item for item in refreshed.get("semantic", [])}
+            proof = {chunk_key(item.candidate): item for item in refreshed.get("semantic", [])}
             if await refresh(plan, document) is None:
                 return None
             return [
-                Hydrated(proof[_chunk_key(item.admitted.candidate)], item.row)
+                Hydrated(proof[chunk_key(item.admitted.candidate)], item.row)
                 for _idx, item in sorted(retained.items())
-                if _chunk_key(item.admitted.candidate) in proof
-                and plan.current(proof[_chunk_key(item.admitted.candidate)])
+                if chunk_key(item.admitted.candidate) in proof
+                and plan.current(proof[chunk_key(item.admitted.candidate)])
             ]
     except Exception:  # noqa: BLE001 — conditional chunk failure invalidates the entire document
         plan.failed = True

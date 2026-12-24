@@ -1,46 +1,61 @@
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { Button } from "@clickhouse/click-ui/Button";
-import { Select } from "@clickhouse/click-ui/Select";
+import { Icon } from "@clickhouse/click-ui/Icon";
 import {
   collapseMemoryDuplicates,
-  consolidateMemories,
   listDocumentDuplicates,
-  listMemoryAgents,
   listMemoryDuplicates,
   repairOrphanDuplicates,
   resolveMemoryDuplicate,
   retireDocumentDuplicate,
   COLLAPSE_PAIRS,
-  CONSOLIDATE_READ,
   DUPLICATE_LIST_LIMIT,
   type Scope,
   type DocumentDuplicateCluster,
   type MemoryDuplicateCluster,
   type MemoryDuplicateDecision,
 } from "../../api";
+import { errorLine } from "../../lib/errorWords";
+import { formatValue, SENSITIVE_READ_BY_KEY, truncate } from "../../lib/format";
 import { useIdentity } from "../../lib/state";
+import { deleteAdds, restingNow } from "../../lib/upstream";
+import { useLastPageFocus } from "../../lib/useLastPageFocus";
+import { useRestingOn } from "../../lib/useRestingOn";
 import { useAbortableEffect } from "../../lib/hooks";
+import { useMemoryById } from "../../lib/useMemoryById";
 import { confirmAction } from "../../components/ConfirmDialog";
 import { toast, toastError } from "../../components/Toast";
 import { ListState } from "../../components/ui/ListState";
 import { RowMenu } from "../../components/ui/RowMenu";
 import { Loading, Panel, SectionHeading } from "../../components/ui";
+import { DuplicateReview } from "./DuplicateReview";
+import { queueReadSignal } from "./queueReadSignal";
+import { NearDuplicateMerges } from "./NearDuplicateMerges";
 
 /**
- * Duplicates — the pairs the dedup worker flagged, memories and documents, each settled
- * by hand, and the namespace-wide repairs: mark the search rows of duplicates so search
- * skips them, bring back duplicates whose canonical is gone, and merge one agent's
- * near-duplicates with a model call per cluster.
+ * Duplicates — the memories stored as a duplicate of another and the documents that hold
+ * the same content, each settled by hand, the namespace-wide repairs (mark the search rows
+ * of duplicates so search skips them, bring back duplicates whose canonical is gone), and
+ * one agent's near-duplicates, previewed and merged by ticked cluster.
  */
-export function DuplicatesPanel() {
+export function DuplicatesPanel({ onDecided }: { onDecided?: () => void }) {
   const identity = useIdentity();
   const scope = { org: identity.org, namespace: identity.namespace };
   const [reload, setReload] = useState(0);
-  const refresh = () => setReload((n) => n + 1);
+  // Each decision and repair reads the lists again, and the page's counts.
+  const refresh = () => {
+    setReload((n) => n + 1);
+    onDecided?.();
+  };
   return (
     <div className="space-y-6">
-      <Repairs scope={scope} onDone={refresh} />
+      <p className="m-0 text-sm text-text-muted">
+        Duplicates repeat the same information. A group can contain several copies. Conflicts are memories that may
+        disagree.
+      </p>
       <MemoryDuplicates scope={scope} reload={reload} onDone={refresh} />
+      <Repairs scope={scope} onDone={refresh} />
+      <NearDuplicateMerges scope={scope} onDone={refresh} />
       <DocumentDuplicates scope={scope} reload={reload} onDone={refresh} />
     </div>
   );
@@ -57,7 +72,7 @@ function useDuplicateList<T>(scope: Scope, reload: number, read: (signal: AbortS
     (signal, live) => {
       setError(null);
       setBusy(true);
-      read(signal)
+      read(queueReadSignal(signal))
         .then((r) => live() && setRows(r))
         .catch((e) => live() && setError(e))
         .finally(() => live() && setBusy(false));
@@ -78,10 +93,18 @@ function CapNote({ shown, things }: { shown: number; things: string }) {
 }
 
 function MemoryDuplicates({ scope, reload, onDone }: { scope: Scope; reload: number; onDone: () => void }) {
+  const [visible, setVisible] = useState(5);
   const list = useDuplicateList(scope, reload, (signal) =>
     listMemoryDuplicates(scope, { signal }).then((r) => r.clusters ?? []),
   );
   const section = useRef<HTMLElement>(null);
+  const copies = () => Array.from(section.current?.querySelectorAll<HTMLElement>("[data-copy-id]") ?? []);
+  const markShown = useLastPageFocus({
+    loading: list.busy,
+    more: visible < (list.rows?.length ?? 0),
+    rows: () => copies().map((el) => [el.dataset.copyId ?? "", el]),
+    fallback: () => section.current,
+  });
   const settled = () => {
     // The row that was decided unmounts; focus goes to the section.
     section.current?.focus();
@@ -98,11 +121,33 @@ function MemoryDuplicates({ scope, reload, onDone }: { scope: Scope; reload: num
         <p className="text-sm text-text-muted">No pair waits for a decision.</p>
       ) : (
         <>
+          <p className="mb-2 text-sm text-text-muted">
+            Loom calls the memory it keeps in search the canonical memory. Open a copy to compare the two.
+          </p>
+          <DuplicateReview scope={scope} groups={list.rows} held={list.busy} onDone={settled} />
           <ul className="space-y-3">
-            {list.rows.map((c) => (
-              <MemoryCluster key={c.canonical_id} scope={scope} cluster={c} held={list.busy} onDone={settled} />
+            {list.rows.slice(0, visible).map((c) => (
+              <MemoryCluster
+                key={c.canonical_id || c.duplicates[0]?.memory_id}
+                scope={scope}
+                cluster={c}
+                held={list.busy}
+                onDone={settled}
+              />
             ))}
           </ul>
+          {visible < list.rows.length && (
+            <Button
+              htmlType="button"
+              type="secondary"
+              onClick={() => {
+                markShown(copies().map((el) => el.dataset.copyId ?? ""));
+                setVisible((n) => n + 5);
+              }}
+            >
+              Show more groups ({visible} of {list.rows.length})
+            </Button>
+          )}
           <CapNote shown={list.rows.length} things="clusters" />
         </>
       )}
@@ -124,17 +169,25 @@ function MemoryCluster({
 }) {
   const [working, setWorking] = useState(false);
   const busy = working || held;
+  // Read when the pair shows, so a delete's confirm can say what rests on the row it deletes.
+  useRestingOn(
+    scope,
+    cluster.canonical_key ? [cluster.canonical_key, ...cluster.duplicates.map((d) => d.memory_key)] : [],
+  );
   // The canonical was deleted: its duplicates point at nothing and no pair can be settled.
   if (!cluster.canonical_key) {
     return (
-      <li>
+      <li tabIndex={-1} data-copy-id={cluster.duplicates[0]?.memory_id}>
         <Panel>
           <p className="text-sm">
-            {cluster.dup_count} duplicate{cluster.dup_count === 1 ? "" : "s"} of a deleted memory
+            {cluster.dup_count} duplicate{cluster.dup_count === 1 ? "" : "s"} of{" "}
+            {cluster.canonical_id ? "a deleted memory" : "an unavailable memory"}
             {cluster.dup_count > cluster.duplicates.length && `, ${cluster.duplicates.length} listed`}:{" "}
             <span className="font-mono text-xs">{cluster.duplicates.map((d) => d.memory_key).join(", ")}</span>
           </p>
-          <p className="mt-1 text-xs text-text-muted">Repair orphaned duplicates brings them back.</p>
+          {cluster.canonical_id && (
+            <p className="mt-1 text-xs text-text-muted">Repair orphaned duplicates brings them back.</p>
+          )}
         </Panel>
       </li>
     );
@@ -149,9 +202,13 @@ function MemoryCluster({
         keepsDuplicate && others > 0
           ? ` ${others === 1 ? "The other duplicate of it loses its" : `The other ${others} duplicates of it lose their`} canonical; Repair orphaned duplicates brings them back.`
           : "";
+      const deleted = keepsDuplicate ? cluster.canonical_key : duplicateKey;
+      const resting = restingNow(scope, [deleted]);
       const ok = await confirmAction({
-        title: `Delete ${keepsDuplicate ? cluster.canonical_key : duplicateKey}?`,
-        message: `It can be restored for 14 days from Memories → Recently deleted.${orphaned}`,
+        title: `Delete ${deleted}?`,
+        message: `It can be restored for 14 days from Memories → Recently deleted.${orphaned}${
+          resting ? ` ${deleteAdds(resting.n)}` : ""
+        }`,
         confirmLabel: "Delete",
         danger: true,
       });
@@ -172,46 +229,152 @@ function MemoryCluster({
     <li>
       <Panel>
         <p className="text-xs text-text-muted">
-          Canonical <span className="font-mono text-text">{cluster.canonical_key}</span> · {cluster.canonical_agent}
+          {cluster.dup_count + 1} memories · Canonical{" "}
+          <span className="font-mono text-text">{cluster.canonical_key}</span> · {cluster.canonical_agent}
           {cluster.dup_count > cluster.duplicates.length &&
             ` · ${cluster.duplicates.length} of its ${cluster.dup_count} duplicates shown`}
         </p>
         <ul className="mt-2 space-y-2">
           {cluster.duplicates.map((d) => (
-            <li key={d.memory_id} className="flex items-center gap-2">
-              <span className="font-mono text-xs min-w-0 flex-1 truncate">{d.memory_key}</span>
-              <span className="text-xs text-text-muted">{d.agent}</span>
-              <Button
-                type="secondary"
-                htmlType="button"
-                disabled={busy}
-                aria-label={`Keep both: ${d.memory_key}`}
-                onClick={() => void decide(d.memory_id, d.memory_key, "keep_both")}
-              >
-                Keep both
-              </Button>
-              <RowMenu
-                name={d.memory_key}
-                items={[
-                  {
-                    label: `Keep this one, delete ${cluster.canonical_key}`,
-                    disabled: busy,
-                    danger: true,
-                    onSelect: () => void decide(d.memory_id, d.memory_key, "keep_duplicate"),
-                  },
-                  {
-                    label: `Keep ${cluster.canonical_key}, delete this one`,
-                    disabled: busy,
-                    danger: true,
-                    onSelect: () => void decide(d.memory_id, d.memory_key, "keep_canonical"),
-                  },
-                ]}
-              />
-            </li>
+            <DuplicateRow key={d.memory_id} scope={scope} cluster={cluster} duplicate={d} busy={busy} decide={decide} />
           ))}
         </ul>
       </Panel>
     </li>
+  );
+}
+
+/** One duplicate of a pair: its key, which opens its text beside the canonical's, its agent,
+ *  and the decisions on the pair. */
+function DuplicateRow({
+  scope,
+  cluster,
+  duplicate: d,
+  busy,
+  decide,
+}: {
+  scope: Scope;
+  cluster: MemoryDuplicateCluster;
+  duplicate: MemoryDuplicateCluster["duplicates"][number];
+  busy: boolean;
+  decide: (duplicateId: string, duplicateKey: string, decision: MemoryDuplicateDecision) => Promise<void>;
+}) {
+  const [comparing, setComparing] = useState(false);
+  const texts = useId();
+  // Retry leaves with the failure it answers: the focus waits on the row's key, not on the page.
+  const key = useRef<HTMLButtonElement>(null);
+  const refocus = () => key.current?.focus();
+  return (
+    <li>
+      <div className="flex items-center gap-2">
+        <button
+          ref={key}
+          data-copy-id={d.memory_id}
+          type="button"
+          aria-expanded={comparing}
+          aria-controls={comparing ? texts : undefined}
+          onClick={() => setComparing(!comparing)}
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 text-left font-mono text-xs text-text underline-offset-2 hover:underline pointer-coarse:min-h-11"
+        >
+          <Icon name={comparing ? "chevron-down" : "chevron-right"} size="xs" aria-hidden="true" className="shrink-0" />
+          <span className="min-w-0 truncate">{d.memory_key}</span>
+        </button>
+        <span className="text-xs text-text-muted">{d.agent}</span>
+        <Button
+          type="secondary"
+          htmlType="button"
+          disabled={busy}
+          aria-label={`Keep both: ${d.memory_key}`}
+          onClick={() => void decide(d.memory_id, d.memory_key, "keep_both")}
+        >
+          Keep both
+        </Button>
+        <RowMenu
+          name={d.memory_key}
+          items={[
+            {
+              label: `Keep this one, delete ${cluster.canonical_key}`,
+              disabled: busy,
+              danger: true,
+              onSelect: () => void decide(d.memory_id, d.memory_key, "keep_duplicate"),
+            },
+            {
+              label: `Keep ${cluster.canonical_key}, delete this one`,
+              disabled: busy,
+              danger: true,
+              onSelect: () => void decide(d.memory_id, d.memory_key, "keep_canonical"),
+            },
+          ]}
+        />
+      </div>
+      {comparing && (
+        <div id={texts} className="mt-2 grid gap-2 sm:grid-cols-2">
+          <MemoryText
+            scope={scope}
+            memoryId={cluster.canonical_id}
+            memKey={cluster.canonical_key}
+            label="Canonical"
+            refocus={refocus}
+          />
+          <MemoryText scope={scope} memoryId={d.memory_id} memKey={d.memory_key} label="Duplicate" refocus={refocus} />
+        </div>
+      )}
+    </li>
+  );
+}
+
+/** The most characters of a memory's text the comparison shows. */
+const COMPARED_CHARS = 600;
+
+/** One memory of a pair as a person compares it, read by id when the comparison opens: the
+ *  list answers keys only. A high row shows as read by key, as on a conflict's card. An id
+ *  that reads nothing, or a row of another namespace, is not this pair's to show: the read
+ *  answers nothing too when more than one namespace the caller reads holds the id. */
+function MemoryText({
+  scope,
+  memoryId,
+  memKey,
+  label,
+  refocus,
+}: {
+  scope: Scope;
+  memoryId: string;
+  memKey: string;
+  label: string;
+  refocus: () => void;
+}) {
+  const { row, error, retry } = useMemoryById(scope.org, memoryId);
+  return (
+    <Panel tone="surface-2" padding="sm">
+      <div className="text-xs text-text-muted">{label}</div>
+      <div className="mb-1 truncate font-mono text-xs">{memKey}</div>
+      {error ? (
+        <p className="m-0 flex flex-wrap items-center gap-2 text-sm">
+          <span role="alert">Couldn't read its text: {errorLine(error, { read: true })}</span>
+          <Button
+            type="secondary"
+            htmlType="button"
+            aria-label={`Retry reading ${memKey}`}
+            onClick={() => {
+              refocus();
+              retry();
+            }}
+          >
+            Retry
+          </Button>
+        </p>
+      ) : row === undefined ? (
+        <Loading label={`Reading ${memKey}`} layout="inline" />
+      ) : row === null || row.namespace !== scope.namespace ? (
+        <p className="m-0 text-sm text-text-muted">Its text cannot be read here.</p>
+      ) : row.sensitivity === "high" ? (
+        <p className="m-0 text-sm text-text-muted">{SENSITIVE_READ_BY_KEY}</p>
+      ) : (
+        <p className="m-0 whitespace-pre-wrap break-words text-sm">
+          {truncate(formatValue(row.value), COMPARED_CHARS)}
+        </p>
+      )}
+    </Panel>
   );
 }
 
@@ -325,27 +488,11 @@ function DocumentCluster({
   );
 }
 
-type Question = { title: string; message?: string; confirmLabel?: string; danger?: boolean };
+type Question = { title: string };
 
 /** The namespace-wide repairs. Each asks before it writes. */
 function Repairs({ scope, onDone }: { scope: Scope; onDone: () => void }) {
-  const [agents, setAgents] = useState<string[]>([]);
-  const [agentsFailed, setAgentsFailed] = useState(false);
-  const [agent, setAgent] = useState("");
   const [busy, setBusy] = useState(false);
-  useAbortableEffect(
-    (signal, live) => {
-      setAgentsFailed(false);
-      listMemoryAgents(scope, { signal })
-        .then((a) => live() && setAgents(a.filter((x) => x !== "-")))
-        .catch(() => {
-          if (!live()) return;
-          setAgents([]);
-          setAgentsFailed(true);
-        });
-    },
-    [scope.org, scope.namespace],
-  );
 
   /** `ask` answers the confirmation to show, or null after saying there is nothing to do. */
   const run = async (ask: () => Promise<Question | null>, apply: () => Promise<string>) => {
@@ -400,25 +547,6 @@ function Repairs({ scope, onDone }: { scope: Scope; onDone: () => void }) {
         return `Brought back ${n} duplicate${n === 1 ? "" : "s"}.`;
       },
     );
-  // No dry run first: it makes the same model calls and only skips the write.
-  const consolidate = () =>
-    run(
-      async () => ({
-        title: `Merge near-duplicates among ${agent}'s newest ${CONSOLIDATE_READ} memories?`,
-        message:
-          "Memories written in the last hour are left out. Each cluster found becomes one merged memory, and the memories merged into it are deleted. Each cluster costs one model call.",
-        confirmLabel: "Merge",
-        danger: true,
-      }),
-      async () => {
-        const r = await consolidateMemories(scope, agent);
-        if (r.clusters_found === 0) return `Read ${r.examined} of ${agent}'s memories: no near-duplicates.`;
-        const kept = r.clusters_failed;
-        const why = r.clusters_refused_lossy ? ` (${r.clusters_refused_lossy} because the merge lost a detail)` : "";
-        const failed = kept ? `; ${kept} left as ${kept === 1 ? "it was" : "they were"}${why}` : "";
-        return `Merged ${r.consolidated.length} of ${r.clusters_found} clusters${failed}.`;
-      },
-    );
 
   return (
     <Panel>
@@ -430,33 +558,7 @@ function Repairs({ scope, onDone }: { scope: Scope; onDone: () => void }) {
         <Button type="secondary" htmlType="button" disabled={busy} onClick={() => void repair()}>
           Repair orphaned duplicates
         </Button>
-        <div className="min-w-[200px]">
-          <Select
-            id="consolidate-agent"
-            label="Agent"
-            value={agent || undefined}
-            onSelect={setAgent}
-            placeholder={
-              agentsFailed
-                ? "Couldn't load the agents"
-                : agents.length === 0
-                  ? "No agent has written here"
-                  : "Pick an agent"
-            }
-            disabled={agents.length === 0}
-          >
-            {agents.map((a) => (
-              <Select.Item key={a} value={a}>
-                {a}
-              </Select.Item>
-            ))}
-          </Select>
-        </div>
-        <Button type="secondary" htmlType="button" disabled={busy || !agent} onClick={() => void consolidate()}>
-          Merge near-duplicates
-        </Button>
       </div>
-      <p className="mt-2 text-xs text-text-muted">Merging reads the agent's memories that belong to no user.</p>
     </Panel>
   );
 }

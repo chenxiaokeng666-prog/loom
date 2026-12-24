@@ -9,10 +9,12 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
+from server.code.app.anchor_reads import RepoReads
 from server.code.domain.anchor import Definition
 from server.code.domain.declaration import fingerprint_version
 from server.core import pg
 from server.core.datetimes import naive_utc_now
+from server.core.errors import LLMDisabledError
 from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.llm import customer
 from server.memory.app import code_link_judge, code_renames
@@ -26,6 +28,7 @@ from server.memory.domain import code_change
 from server.memory.domain.code_change import REVISE
 from server.memory.store import code_links as store
 from server.memory.store.code_links import LinkRow
+from server.settings import settings
 
 
 async def revised_namespaces(links: list[LinkRow]) -> set[tuple[str, str]]:
@@ -54,7 +57,7 @@ async def apply_policies(
     org: str,
     cns: str,
     head: str,
-    files: link_pass.RepoReads,
+    files: RepoReads,
     budget: link_pass.Budget,
     result: link_pass.PassResult,
 ) -> None:
@@ -103,7 +106,7 @@ async def apply_policies(
                 # planned over every link made from the memory as it is, waiting names too
                 made = [a for a in links[mid] + pending[mid] if a["inputs_hash"] == want]
                 try:
-                    written = await code_renames.revise(org, row, made, files)
+                    written = await code_renames.revise(org, row, made, files, result)
                 except Exception as e:  # failed or held: its memory stays due, behind the rest
                     rows += _behind(mine)
                     if isinstance(e, customer.HOLDS):
@@ -187,7 +190,7 @@ async def _revise(
     links: list[LinkRow],
     policy: str,
     head: str,
-    files: link_pass.RepoReads,
+    files: RepoReads,
     budget: link_pass.Budget,
     result: link_pass.PassResult,
 ) -> _Revised | None:
@@ -213,8 +216,9 @@ async def _revise(
     version = fingerprint_version()
     for a in changed:
         key = (a["path"], a["qualified_name"])
-        if budget.judgements <= 0 or a["fingerprint_version"] != version:
-            # past the budget, or hashed under other rules: due until it is re-hashed
+        if budget.judgements <= 0 or a["fingerprint_version"] != version or settings.llm_disabled():
+            # past the budget, hashed under other rules, or under a `none` applied
+            # mid-pass: due, with no backoff stamp
             out.due.add(key)
             continue
         texts = await _texts(files, claim, a, head)
@@ -226,8 +230,8 @@ async def _revise(
             return _Revised()
         try:
             link = await _judge(claim, a, texts, head, budget, writer=str(row.get("actor") or ""))
-        except customer.HOLDS:
-            out.due.add(key)  # held, not failed: due with no backoff stamp
+        except customer.HOLDS + (LLMDisabledError,):
+            out.due.add(key)  # held, or refused under `none`, not failed: no backoff stamp
             continue
         except Exception as e:  # noqa: BLE001 — a failed judgement leaves its link due
             result.errors.append(f"judge {org}/{row['mid']}: {e}")
@@ -268,7 +272,7 @@ class _Texts:
     now: Definition
 
 
-async def _texts(files: link_pass.RepoReads, claim: str, link: LinkRow, head: str) -> _Texts | None:
+async def _texts(files: RepoReads, claim: str, link: LinkRow, head: str) -> _Texts | None:
     """The texts the judge would read for `link`; None when it is not judged: a method
     its renamed class carried (its text cannot show what changed in the class), either
     side gone, the same text on both, or text past the judge's reach."""

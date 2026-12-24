@@ -10,7 +10,9 @@ from typing import Any
 
 import pytest
 
-from server.knowledge.app.search import ChunkHit, HybridSearchQuery, fuse_rrf, lexical_search
+from server.knowledge.app.search import ChunkHit, HybridSearchQuery, lexical_search
+from server.knowledge.store.lexical import TOKEN_GUARD
+from tests.unit.fusion_fake import fuse
 
 
 @pytest.fixture(autouse=True)
@@ -26,12 +28,17 @@ def _no_keyed_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
 class StubCH:
     def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.settings: list[dict[str, Any]] = []
         self.rows = rows or []
 
     async def query_all(
-        self, sql: str, params: dict[str, Any] | None = None
+        self,
+        sql: str,
+        params: dict[str, Any] | None = None,
+        settings: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         self.calls.append((" ".join(sql.split()), dict(params or {})))
+        self.settings.append(dict(settings or {}))
         return self.rows
 
     async def query_one(
@@ -69,24 +76,35 @@ def _q(**kw: Any) -> HybridSearchQuery:
 
 @pytest.mark.asyncio
 async def test_lexical_search_sql_shape_and_cold_corpus_short_circuit() -> None:
-    ch = StubCH(
-        rows=[
-            {
-                "namespace": "ns",
-                "source_uri": "kb://a",
-                "chunk_idx": 2,
-                "doc_version": 7,
-                "content": "Deploy then rollback",
-                "tags": [],
-                "context": "Ops",
-                "chunk_metadata": '{"section_path": ["Ops"]}',
-                "distance": 0.4,
-                "lexical": 3.2,
-            }
-        ]
-    )
+    key = {"namespace": "ns", "source_uri": "kb://a", "chunk_idx": 2, "doc_version": 7}
+
+    class Leg(StubCH):
+        """Answers the ranking with one key and the row read with its columns."""
+
+        async def query_all(
+            self,
+            sql: str,
+            params: dict[str, Any] | None = None,
+            settings: dict[str, Any] | None = None,
+        ) -> list[dict[str, Any]]:
+            await super().query_all(sql, params, settings)
+            if "lexical_bits" in sql:
+                return [{**key, "lexical": 3.2, "lexical_bits": 1}]
+            return [
+                {
+                    **key,
+                    "revision": 0,
+                    "content": "Deploy then rollback",
+                    "tags": [],
+                    "context": "Ops",
+                    "chunk_metadata": '{"section_path": ["Ops"]}',
+                    "distance": 0.4,
+                }
+            ]
+
+    ch = Leg()
     hits = await lexical_search(_q(), ch=ch)
-    sql, params = ch.calls[0]
+    (sql, params), (row_sql, row_params) = ch.calls
     # token-based tf, as df is; the context and the text are split once and dl is
     # their word count
     assert sql.startswith(
@@ -96,24 +114,32 @@ async def test_lexical_search_sql_shape_and_cold_corpus_short_circuit() -> None:
     assert "arrayMap(tok -> countEqual(words, tok), {toks:Array(String)})" in sql
     assert "* length(words) / {avgdl:Float32}" in sql and "length(content)" not in sql
     assert "PREWHERE" not in sql
-    # the text index predicates: a token in the context or the text makes a candidate
-    assert (
-        "(hasAnyTokens(content_lc, {toks:Array(String)})"
-        " OR hasAnyTokens(context_lc, {toks:Array(String)}))" in sql
-    )
-    assert "content != ''" in sql  # an empty chunk is not scored on its context alone
-    assert "query_plan_direct_read_from_text_index = 0" in sql
+    # a candidate holds a query token among the words the score counts; the token guard
+    # lets the text indexes skip what holds none, and direct read stays off
+    assert "hasAny(words, {toks:Array(String)})" in sql and TOKEN_GUARD in sql
+    assert params["itoks"] == ["deploy", "rollback"]
+    assert ch.settings[0] == {"query_plan_direct_read_from_text_index": 0}
+    assert "content_lc != ''" in sql  # an empty chunk is not scored on its context alone
     assert "positionCaseInsensitive" not in sql and "countSubstrings" not in sql
-    assert "ORDER BY lexical DESC, distance ASC" in sql and "doc_superseded_at IS NULL" in sql
+    # ranked by score, then key; the distance is read with the page's rows
+    assert "ORDER BY lexical DESC, namespace, source_uri, chunk_idx, doc_version" in sql
+    assert "cosineDistance" not in sql and "doc_superseded_at IS NULL" in sql
     assert params["toks"] == ["deploy", "rollback"] and params["idfs"] == [1.5, 2.5]
-    assert params["avgdl"] == 120.0
+    assert params["avgdl"] == 120.0 and params["window"] == 10
+    # the row read: the hit's columns and the distance, at the ranked key, under the
+    # same filters
+    assert "cosineDistance(embedding, {q:Array(Float32)}) AS distance" in row_sql
+    assert "doc_superseded_at IS NULL" in row_sql
+    assert "(namespace, source_uri, chunk_idx, doc_version) IN {keys:" in row_sql
+    assert row_params["keys"] == [("ns", "kb://a", 2, 7)]
     assert hits[0].lexical_score == 3.2 and hits[0].score == 3.2 and hits[0].section == "Ops"
     assert hits[0].context == "Ops"  # the stored context rides the hit, for a reranker
     assert hits[0].distance == 0.4  # the lexical leg carries the cosine too
+    assert (hits[0].source_uri, hits[0].chunk_idx, hits[0].doc_version) == ("kb://a", 2, 7)
     # cold namespace / no tokens: no query issued
-    assert await lexical_search(_q(avgdl=0.0), ch=StubCH()) == []
-    assert await lexical_search(_q(tokens=[]), ch=StubCH()) == []
-    assert await lexical_search(_q(idfs=[1.0]), ch=StubCH()) == []  # misaligned idfs
+    for cold in (_q(avgdl=0.0), _q(tokens=[]), _q(idfs=[1.0])):  # the last: misaligned idfs
+        ch = StubCH()
+        assert await lexical_search(cold, ch=ch) == [] and ch.calls == []
 
 
 def _hit(uri: str, idx: int, *, distance: float, lex: float = 0.0) -> ChunkHit:
@@ -129,6 +155,10 @@ def _hit(uri: str, idx: int, *, distance: float, lex: float = 0.0) -> ChunkHit:
     )
 
 
+def _fuse(sem: list[ChunkHit], lex: list[ChunkHit], *, top_k: int) -> list[ChunkHit]:
+    return fuse(semantic=sem, lexical=lex, top_k=top_k)
+
+
 def test_fuse_rrf_rewards_agreement_and_tolerates_single_leg_hits() -> None:
     sem = [_hit("a", 0, distance=0.10), _hit("b", 0, distance=0.20), _hit("c", 0, distance=0.30)]
     lex = [
@@ -136,7 +166,7 @@ def test_fuse_rrf_rewards_agreement_and_tolerates_single_leg_hits() -> None:
         _hit("d", 0, distance=0.90, lex=4.0),
         _hit("a", 0, distance=0.10, lex=1.0),
     ]
-    fused = fuse_rrf(sem, lex, top_k=10)
+    fused = _fuse(sem, lex, top_k=10)
     order = [h.source_uri for h in fused]
     # b: sem rank 2 + lex rank 1 beats a: sem rank 1 + lex rank 3
     assert order[:2] == ["b", "a"]
@@ -147,11 +177,11 @@ def test_fuse_rrf_rewards_agreement_and_tolerates_single_leg_hits() -> None:
     assert math.isclose(by["d"].score, 1 / 62)  # lexical-only hit keeps one term
     assert by["b"].lexical_score == 5.0 and by["b"].distance == 0.20
     # a lexical hit with zero BM25 contributes no lexical term
-    fused = fuse_rrf(sem, [_hit("c", 0, distance=0.30, lex=0.0)], top_k=10)
+    fused = _fuse(sem, [_hit("c", 0, distance=0.30, lex=0.0)], top_k=10)
     assert math.isclose({h.source_uri: h for h in fused}["c"].score, 1 / 63)
-    assert len(fuse_rrf(sem, lex, top_k=2)) == 2
+    assert len(_fuse(sem, lex, top_k=2)) == 2
     # deterministic: same inputs, same order
-    assert [h.source_uri for h in fuse_rrf(sem, lex, top_k=10)] == order
+    assert [h.source_uri for h in _fuse(sem, lex, top_k=10)] == order
 
 
 def test_handler_modes_and_cold_namespace_fallback(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -52,11 +52,10 @@ TRACE = """Crash in CHECK TABLE.
 def _cfg(monkeypatch):
     qi.reset_for_tests()
     src.reset_cache_for_tests()
-    monkeypatch.setattr(settings, "tracker_org", ORG)
     monkeypatch.setattr(
         settings,
         "tracker_sources_json",
-        tracker_sources_json(f'{{"{REPO}": "{NS}"}}', restricted=""),
+        tracker_sources_json(f'{{"{REPO}": "{NS}"}}', restricted="", org=ORG),
     )
     monkeypatch.setattr(settings, "tracker_credentials_json", tracker_credentials_json())
     monkeypatch.setattr(settings, "tracker_live_serve", True)
@@ -323,7 +322,8 @@ async def test_candidate_statement_carries_the_trunk_predicate_window_number_tok
     sql, params, budget = up.calls[-1]
     assert "FROM qa_intelligence.github_prs FINAL" in sql and "PREWHERE" not in sql
     assert (
-        "is_private = 0 AND is_merged = 1 AND is_backport_pr = 0" in sql
+        "is_private = 0 AND splitByChar('#', source_id)[1] IN {scope_repos:Array(String)} AND is_merged = 1 AND is_backport_pr = 0"
+        in sql
         and "is_cherrypick_pr = 0" in sql
     )
     assert "merged_at >= {since:DateTime64(3)} AND merged_at < {until:DateTime64(3)}" in sql
@@ -408,7 +408,7 @@ async def test_issue_page_and_pr_vocabulary_statements(monkeypatch) -> None:
     assert "FROM qa_intelligence.github_issues FINAL" in sql and "is_private = 0 AND" in sql
     assert "created_at >= {since:DateTime64(3)}" in sql and "number < {before:UInt32}" in sql
     assert " state," not in sql  # the issue table has no `state` column
-    assert params == {"repos": [REPO], "since": T0, "limit": 400, "before": 100}
+    assert params == {"scope_repos": [REPO], "since": T0, "limit": 400, "before": 100}
     assert "ORDER BY number DESC" in sql and budget == pytest.approx(6.0)
     assert issues == [
         {
@@ -429,7 +429,10 @@ async def test_issue_page_and_pr_vocabulary_statements(monkeypatch) -> None:
     await s.pr_token_stats(ORG, NS)
     vocab = [c for c in up.calls if "HAVING df >= 3" in c[0]][-1]
     assert "FROM qa_intelligence.github_prs FINAL" in vocab[0]
-    assert "is_private = 0 AND is_merged = 1 AND is_backport_pr = 0" in vocab[0]
+    assert (
+        "is_private = 0 AND splitByChar('#', source_id)[1] IN {scope_repos:Array(String)} AND is_merged = 1 AND is_backport_pr = 0"
+        in vocab[0]
+    )
     assert "tokens(lower(" in vocab[0] and vocab[2] == pytest.approx(6.0)
 
 
@@ -675,6 +678,7 @@ async def test_pass_notes_a_namespace_outage_skips_restricted_and_runs_the_next(
         tracker_sources_json(
             f'{{"{REPO}": "{NS}", "ClickHouse/other": "tracker-other", "ClickHouse/p": "tracker-p"}}',
             restricted="tracker-p",
+            org=ORG,
         ),
     )
     monkeypatch.setattr(settings, "tracker_credentials_json", tracker_credentials_json())
@@ -853,7 +857,7 @@ def code_wired(monkeypatch):
     async def _as_of(repo, org, ns):
         return {"commit": "head", "status": "fresh"}
 
-    monkeypatch.setattr(hb, "index_as_of", _as_of)
+    monkeypatch.setattr("server.code.app.common.index_as_of", _as_of)
     import server.code.app.search_fanout as fanout
 
     async def _authorize(org, namespaces, *, op="code.search"):
@@ -918,6 +922,10 @@ class _TrackerSrc:
             }
             for n in nums
         }
+
+    async def items_by_ref(self, org, ns, refs):
+        rows = await self.items_by_number(org, ns, [int(r.rpartition("#")[2]) for r in refs])
+        return {f"{REPO}#{n}": row for n, row in rows.items()}
 
     async def fix_prs_of_issue(self, org, ns, number):
         return list(self.fixes)
@@ -1036,10 +1044,12 @@ async def test_bisect_names_the_fix_candidate_and_scans_its_files_when_no_frame_
     assert out.paths == ["src/Storages/MergeTree/MergeTreeData.cpp"]
     assert out.fix_candidate["paths_used"] == out.paths and holder["src"].change_calls == [119348]
     assert holder["src"].scan["paths"] == out.paths and "fix_candidate" in out.model_dump()
-    # a caused_by edge: the graph names the culprit, no candidate is read
+    # a caused_by edge carries no provenance: it names no culprit, and the fix candidate
+    # is still read (the edge's number is an issue here, so it marks nothing either)
     holder["src"] = _TrackerSrc(
         edges=[
             {
+                "src_ref": f"{REPO}#115506",
                 "rel_type": "caused_by",
                 "direction": "out",
                 "dst_kind": "github_pr",
@@ -1050,8 +1060,9 @@ async def test_bisect_names_the_fix_candidate_and_scans_its_files_when_no_frame_
     out = await hbi.handle_code_bisect_candidates(
         CodeBisectCandidatesInput(org=ORG, namespace=CODE_NS, issue_number=115506, marks=False)
     )
-    assert out.named_by_graph == [100] and out.fix_candidate is None
-    assert "fix_candidate" not in out.model_dump()  # byte for byte the candidate-free payload
+    assert out.named_by_graph == [] and out.verdict != "graph_named"
+    assert out.fix_candidate is not None and out.fix_candidate["pr_number"] == 119348
+    assert all(c.get("named_by") != "caused_by_lead" for c in out.candidates)
 
 
 @pytest.mark.asyncio

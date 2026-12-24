@@ -5,6 +5,10 @@ descriptions."""
 from __future__ import annotations
 
 import asyncio
+import json
+import shutil
+import subprocess
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -103,6 +107,88 @@ def test_past_prs_rank_by_title_match_then_newest_and_skip_the_excluded() -> Non
     got = [p["pr_number"] for p in tp.past_prs("add a new tracker op", prs)]
     assert got == [12, 10], "no title match -> not a template; a PR shows once"
     assert [p["pr_number"] for p in tp.past_prs("add a new tracker op", prs, exclude_pr=12)] == [10]
+
+
+_ISSUE = (
+    "Query.change_aliases raises an AssertionError\n"
+    "Description\n\n"
+    + "Reproduced on two versions; the tracker op docs feature a new column. " * 30
+    + "\nThe hash comes from get_session_auth_hash."
+)
+
+
+def test_a_pasted_issue_is_titled_by_its_first_line() -> None:
+    assert tp.task_title(_ISSUE) == "Query.change_aliases raises an AssertionError"
+    assert tp.task_title("\n  add a new tracker op \n") == "add a new tracker op"
+    assert tp.task_title("### Describe the bug\nIt fails.") == "Describe the bug"
+    assert tp.task_title("#3246: a long task is refused") == "#3246: a long task is refused"
+    head = tp.render(_ISSUE, [], [], [], [], [], [], 0).splitlines()[0]
+    assert head == "# Task briefing: Query.change_aliases raises an AssertionError"
+
+
+def test_the_plugin_reads_the_files_a_briefing_gives_lines_of() -> None:
+    """The coding-agent plugins name those of them that differ in the checkout."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    text = tp.render(
+        "change the page",
+        [
+            {"path": "app/(web)/page.tsx", "start_line": 3, "end_line": 9, "symbol": "Page"},
+            {"path": "my app/run.py", "start_line": 1, "end_line": 4},
+        ],
+        [{"path": "docs/page.md"}],
+        [{"path": "app/style.css", "prs": 3, "of": 4, "anchor": "app/(web)/page.tsx"}],
+        [_pr(7, "feat: a page", ["app/old.ts"])],
+        ["tests/page.test.ts"],
+        [
+            {"to": "Page", "from": "Router::open", "path": "app/(web)/router.ts", "line": 12},
+            {"to": "Page", "from": "run", "path": "my app/run.py", "line": 2},
+        ],
+        0,
+    )
+    lib = Path(__file__).resolve().parents[2] / "integrations/claude-code-plugin/lib"
+    script = (
+        f"import({json.dumps((lib / 'code-answer.mjs').as_uri())}).then((m) => console.log("
+        "JSON.stringify(m.briefingPaths(JSON.parse(require('fs').readFileSync(0, 'utf8'))))))"
+    )
+    answer = json.dumps({"source": "task", "context": text})
+    read = subprocess.run(
+        [node, "-e", script],
+        input=answer,
+        capture_output=True,
+        encoding="utf-8",
+        check=True,
+        timeout=60,
+    )
+    assert json.loads(read.stdout) == ["app/(web)/page.tsx", "my app/run.py", "app/(web)/router.ts"]
+
+
+def test_a_long_task_is_matched_by_its_title_or_not_at_all() -> None:
+    body = " The new tracker column is lost." * 20
+    assert tp.title_match_text("Saving drops a column\n" + body) == "Saving drops a column"
+    assert tp.title_match_text("### Describe the bug\n" + body) == ""
+    assert tp.title_match_text("Traceback (most recent call last):\n" + body) == ""
+    assert tp.title_match_text("add a new tracker op") == "add a new tracker op"
+
+
+def test_a_pasted_issue_matches_merged_prs_by_its_title_alone() -> None:
+    """The body shares a word with most titles; only the title says what the change is."""
+    repo = _PackRepo({"a.py": [_pr(7, "feat(tracker): a new column", ["a.py"])]}, {})
+    text, _ = asyncio.run(
+        tp.build_task_pack(
+            repo, "o", "n", task=_ISSUE, hits=[{"path": "a.py", "start_line": 1}], token_budget=0
+        )
+    )
+    assert "#7" not in text
+    # A task the old 500-character cap took is matched whole, as it was.
+    short = "### Describe the bug\nA new tracker column is not saved."
+    text, _ = asyncio.run(
+        tp.build_task_pack(
+            repo, "o", "n", task=short, hits=[{"path": "a.py", "start_line": 1}], token_budget=0
+        )
+    )
+    assert "#7" in text
 
 
 def test_pr_file_list_puts_source_first_and_counts_the_decision_doc() -> None:
@@ -269,6 +355,34 @@ def test_context_pack_with_a_task_answers_a_briefing(monkeypatch: pytest.MonkeyP
     assert seen[0].query == "add a new tracker op" and seen[0].bodies == "none"
 
 
+def test_context_pack_searches_a_whole_pasted_issue(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A name past the issue's opening still reaches the search; the trace names the
+    task by its title."""
+    from server.code.api.models_context import CodeContextPackInput
+    from server.code.api.models_search import QUERY_MAX_CHARS
+    from server.code.app import context as hc
+    from server.code.app.search import handler as hs
+
+    _code_settings(monkeypatch)
+    seen: list[Any] = []
+    traces: list[dict[str, Any]] = []
+
+    async def search(inp):
+        seen.append(inp)
+        return _Found([{"path": "server/x.py", "start_line": 1, "end_line": 2}])
+
+    async def build(repo, org, ns, *, task, hits, token_budget, exclude_pr=0):
+        return "# Task briefing", ["server/x.py"]
+
+    monkeypatch.setattr(hs, "handle_code_search", search)
+    monkeypatch.setattr(tp, "build_task_pack", build)
+    monkeypatch.setattr(hc, "schedule_code_trace", lambda **k: traces.append(k))
+    asyncio.run(hc.handle_code_context_pack(CodeContextPackInput(task=_ISSUE)))
+    assert "get_session_auth_hash" in seen[0].query
+    assert traces[0]["query"] == "task:Query.change_aliases raises an AssertionError"
+    assert len(CodeContextPackInput(task="x" * (QUERY_MAX_CHARS + 1)).task) == QUERY_MAX_CHARS
+
+
 def test_context_pack_task_with_no_hits_falls_back_to_the_map(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -404,7 +518,7 @@ def test_enclosing_resolves_a_document_line_to_its_section(monkeypatch: pytest.M
     async def go():
         with (
             patch.object(h, "CodeRepo", return_value=fake),
-            patch.object(h, "index_as_of", new=as_of),
+            patch("server.code.app.common.index_as_of", new=as_of),
         ):
             return await h.handle_code_enclosing(
                 CodeEnclosingInput(

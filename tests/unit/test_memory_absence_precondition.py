@@ -14,7 +14,7 @@ from server.core.errors import ValidationError
 from server.memory.api.models_crud import MemorySetInput
 from server.memory.app import set_commit, write
 from server.memory.app.set_commit import _SetWrite
-from server.memory.store.pg_memory import HeadMoved, heads_unchanged, identity_key
+from server.memory.store.pg_memory import HeadMoved, identity_key, write_recheck
 from tests.unit.test_memory_key_write_lock import FakeKeeper, _locks
 
 _NOW = datetime(2030, 1, 1)
@@ -37,6 +37,7 @@ def _state(existing: Any = None, **kwargs: Any) -> _SetWrite:
         retyped_from="",
         existing=existing,
         expires_at=None,
+        head=existing,
     )
 
 
@@ -73,6 +74,7 @@ def observed(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
         return None
 
     monkeypatch.setattr(memory_repo, "get_by_key", get_by_key)
+    monkeypatch.setattr(memory_repo, "get_by_key_for_write", get_by_key)
     monkeypatch.setattr(write, "naive_utc_now", lambda: _NOW)
     return reads
 
@@ -96,16 +98,51 @@ async def test_absent_set_rejects_a_live_observed_head(observed: list[Any]) -> N
     assert observed == []
 
 
+async def test_absent_set_over_a_high_head_is_refused_without_its_hash(
+    observed: list[Any],
+) -> None:
+    # A refusal leaves no audit row: the hash of a `high` row comes from a read by key.
+    row = _row().model_copy(update={"sensitivity": "high"})
+    with pytest.raises(HTTPException) as exc:
+        await write._set_check_if_match(_state(row))
+    assert exc.value.status_code == 409
+    assert exc.value.detail["code"] == "PRECONDITION_FAILED"
+    assert exc.value.detail["current_sha256"] == ""
+    assert write.served_sha256(row) not in exc.value.detail["message"]
+    assert observed == []
+
+
+async def test_a_stale_hash_over_a_high_head_is_refused_without_its_hash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row = _row().model_copy(update={"sensitivity": "high"})
+
+    async def get_by_key(*args: Any, **kwargs: Any) -> Any:
+        return row
+
+    monkeypatch.setattr(memory_repo, "get_by_key", get_by_key)
+    monkeypatch.setattr(memory_repo, "get_by_key_for_write", get_by_key)
+    w = _state()
+    w.input.if_match_sha256 = "0" * 64
+    with pytest.raises(HTTPException) as exc:
+        await write._set_check_if_match(w)
+    assert exc.value.status_code == 409
+    assert exc.value.detail["code"] == "PRECONDITION_FAILED"
+    assert exc.value.detail["current_sha256"] == ""
+    assert write.served_sha256(row) not in exc.value.detail["message"]
+    assert w.existing is None
+
+
 async def test_absent_set_keeps_expired_physical_head_for_admission(observed: list[Any]) -> None:
     row = _row(expired=True)
     w = _state(row)
     await write._set_check_if_match(w)
     assert w.existing is row
     assert observed == []
-    recheck = heads_unchanged({identity_key(vars(row)): w.existing}, exact=True)
-    recheck(identity_key(vars(row)), vars(row))
+    recheck = write_recheck(w.head, vars(row), compare=True)
+    recheck(vars(row))
     with pytest.raises(HeadMoved):
-        recheck(identity_key(vars(row)), vars(_row(expired=True, version=2)))
+        recheck(vars(_row(expired=True, version=2)))
 
 
 async def test_absent_set_treats_expiry_boundary_as_absent(observed: list[Any]) -> None:
@@ -150,8 +187,8 @@ async def test_absent_write_keeps_expired_row_guards(
     async def resolve(inp: Any) -> Any:
         return inp, inp.memory_type, ""
 
-    async def fetch(inp: Any) -> Any:
-        return None, row
+    async def fetch(inp: Any, ch: Any) -> Any:
+        return None, row, None
 
     monkeypatch.setattr(write, "get_client", lambda: object())
     monkeypatch.setattr(write, "_set_resolve_type", resolve)

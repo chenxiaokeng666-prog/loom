@@ -1,0 +1,786 @@
+"""What the decision cascade does to one key once `lineage.decide` gave its verdict
+(docs/architecture/decision-lineage.md, "Acting"): retire, keep, judge, revive, release
+or drop it, and for a privacy removal the two phases of its delete, a provider's terms
+first purging the rows any writer derived from the decision ("Terms causes"). Called by
+`decision_cascade.cascade_namespace` for one batch of keys of one namespace.
+
+Every edge write passes the edges as the batch read them, versions included, and lands
+only while the stored edge is still at that version: a write that answers fewer edges
+than it was given leaves the key, and the next pass decides on what is stored. A retire
+tombstones with no content refusal, so a document restored later can be mined again."""
+
+from __future__ import annotations
+
+import logging
+from collections import Counter, defaultdict
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Final
+
+from server.core import governance_journal
+from server.core.ch import decision_reads, sequential_reads
+from server.core.datetimes import as_aware_utc, to_naive_utc, to_naive_utc_second
+from server.core.vectors.index.domain import PURGE_DUE_BY
+from server.knowledge.app.removal_audit import address_sha256
+from server.knowledge.domain.removals import PRIVACY_CAUSES, TERMS_CAUSES
+from server.memory.api.models_lifecycle import MemoryDemoteInput
+from server.memory.app import decision_lineage, decision_purge, promote, webhooks
+from server.memory.domain.delete_marks import (
+    cascade_privacy_trace,
+    cascade_trace,
+    is_cascade_privacy,
+)
+from server.memory.domain.lineage import (
+    CASCADE_ACTOR,
+    EXTRACTOR_AGENT,
+    MARKABLE_STATES,
+    EdgeView,
+    HeadView,
+    LineageEdge,
+    MemoryKey,
+    Verdict,
+    decide,
+    earlier_edges,
+    is_pr_address,
+    own_edges,
+    privacy_marked,
+)
+from server.memory.domain.promotion_source import promotion_keys
+from server.memory.domain.provenance import pipeline_actor
+from server.memory.domain.upstream import Edge, counted
+from server.memory.domain.webhook_events import memory_change
+from server.memory.store import (
+    MemoryRow,
+    memory_rows_by_identity_keys,
+    operator_edges,
+    version_over,
+)
+from server.memory.store import decision_sources as store
+from server.memory.store import shared as shared_repo
+from server.memory.store.decision_purge import EXTRACTOR, SHARED, Held, key_of, writer_of
+from server.memory.store.pg_memory import AdmissionContendedError
+from server.memory.store.rows import IdentityKey
+from server.observability import metrics
+from server.workers import pass_context
+
+log = logging.getLogger(__name__)
+
+DocRef = tuple[str, str]
+# not a setting: the derived purge groups a cascade pass runs, each at most `GROUP_KEYS` keys
+# of one writer, so at most this many times `GROUP_KEYS` rows; the rows past it keep their
+# decisions for the next pass
+DERIVED_GROUPS_PER_PASS: Final = 50
+
+
+@dataclass(slots=True)
+class Batch:
+    """One batch of one namespace's keys as the cascade read it. `edges`: each key's
+    edges that are not deleted, in address order; `live`: whether each cited document is
+    live where its last write is; `causes`: (cause, record time) of each gone edge."""
+
+    org: str
+    namespace: str
+    pass_id: str
+    heads: Mapping[str, MemoryRow]
+    edges: Mapping[str, list[LineageEdge]]
+    live: Callable[[DocRef], bool]
+    causes: Mapping[tuple[str, str, str], tuple[str, datetime | None]]
+    counts: Counter[str]
+    subjects: list[dict[str, Any]] = field(default_factory=list)
+
+    def key(self, memory_key: str) -> MemoryKey:
+        return (self.namespace, EXTRACTOR_AGENT, "-", "-", memory_key)
+
+    def cause_of(self, memory_key: str, e: LineageEdge) -> str:
+        if self.live(e.address):
+            return ""
+        return self.causes.get((memory_key, *e.address), ("", None))[0]
+
+    def own(self, memory_key: str) -> list[LineageEdge]:
+        head = self.heads.get(memory_key)
+        return own_edges(head.memory_id if head is not None else None, self.edges[memory_key])
+
+    def earlier(self, memory_key: str) -> list[LineageEdge]:
+        head = self.heads.get(memory_key)
+        return earlier_edges(head.memory_id if head is not None else None, self.edges[memory_key])
+
+    def audit(self, memory_key: str, action: str, reason: str, cause: str, ref: DocRef) -> None:
+        head = self.heads.get(memory_key)
+        edges = self.edges[memory_key]
+        self.subjects.append(
+            {
+                "memory_id": head.memory_id if head is not None else edges[0].memory_id,
+                "action": action,
+                "reason": reason,
+                "cause": cause,
+                "address_sha256": address_sha256(ref[1]),
+                "doc_namespace": ref[0],
+                "pass_id": self.pass_id,
+            }
+        )
+        metrics.record_decision_cascade(action, 1)
+
+    def first_gone(self, memory_key: str) -> DocRef:
+        """The first gone own document, else the first document: what an audit row
+        names."""
+        own = self.own(memory_key) or self.edges[memory_key]
+        return next((e.address for e in own if not self.live(e.address)), own[0].address)
+
+
+def verdict_of(
+    batch: Batch, memory_key: str, authors: Mapping[str, str], others: set[str], now: datetime
+) -> Verdict | None:
+    """The key's verdict; None for a served head whose author was not read (the frozen
+    rule is never guessed)."""
+    head = batch.heads.get(memory_key)
+    edges = batch.edges[memory_key]
+    views = [
+        EdgeView(
+            state=e.state,
+            cause=e.cause,
+            kept_by=e.kept_by,
+            changed_at=as_aware_utc(e.changed_at),
+            judged_version=e.judged_version,
+            doc_live=batch.live(e.address),
+            doc_cause=batch.cause_of(memory_key, e),
+            memory_id=e.memory_id,
+        )
+        for e in edges
+    ]
+    view = None
+    frozen = ""
+    if head is not None:
+        view = HeadView(
+            served=decision_lineage.served(head),
+            tombstoned=head.tombstoned_at is not None,
+            rejected=head.tombstoned_at is None and head.status == "rejected",
+            trace=head.source_trace or "",
+            version=int(head.version),
+            memory_id=str(head.memory_id),
+            other_writer=memory_key in others,
+        )
+        if view.served:
+            author = authors.get(memory_key)
+            if author is None:
+                return None
+            kept = next((e for e in batch.own(memory_key) if e.state == "kept"), None)
+            frozen = decision_lineage.frozen_by(head, kept, content_author=author)
+    return decide(head=view, frozen=frozen, edges=views, now=now)
+
+
+async def act(batch: Batch, memory_key: str, verdict: Verdict) -> bool:
+    """Run a verdict other than `delete`; False leaves the key for the next pass (a write
+    contended or failed, or an edge rewritten since the read)."""
+    try:
+        return await _ACTS[verdict.action](batch, memory_key, verdict)
+    except AdmissionContendedError:
+        return False  # judged again next pass
+    except Exception as e:  # noqa: BLE001 — one key's failure must not stop the batch
+        log.warning("decision_cascade: %s of %s failed: %s", verdict.action, memory_key, e)
+        pass_context.note_failure(e, verdict.action)
+        return False
+
+
+async def _tombstone(head: MemoryRow, trace: str, *, keep_runs: bool = False) -> int:
+    """The cascade's tombstone of `head`: no content refusal, exact over the head read,
+    then what was derived from it (with `keep_runs`, all but the key's procedure runs,
+    which the caller's purge takes), then the event. Answers its version."""
+    from server.memory.app import handlers
+
+    version = version_over(head)
+    await handlers._write_tombstone_row(
+        head, version=version, trace=trace, refuse_value=False, exact=True
+    )
+    try:
+        # A head that holds a procedure loses its run ledger with it, unless `keep_runs`.
+        with governance_journal.not_journalled("decision.cascade"):
+            await handlers._retire_derived(
+                head, version=version, op="decision.cascade", keep_runs=keep_runs
+            )
+    finally:
+        await webhooks.announce([("memory.tombstoned", memory_change(head, version))])
+    return version
+
+
+async def _retire(batch: Batch, memory_key: str, verdict: Verdict) -> bool:
+    head = batch.heads[memory_key]
+    own = batch.own(memory_key)
+    if verdict.memory_write:
+        judged = await _tombstone(head, cascade_trace(verdict.cause))
+    else:
+        judged = int(head.version)  # R5: the tombstone is in; only the edges are left
+    written = await store.set_edge_state(
+        own, state="retired", cause=verdict.cause, pass_id=batch.pass_id, judged_version=judged
+    )
+    if written < len(own):
+        return False
+    batch.counts["retired"] += 1
+    batch.audit(
+        memory_key,
+        "retired",
+        f"source_removed:{verdict.cause}",
+        verdict.cause,
+        batch.first_gone(memory_key),
+    )
+    return True
+
+
+def _marking(batch: Batch, memory_key: str, e: LineageEdge) -> str:
+    """The privacy cause an earlier edge carries or its document's removal gives; ''."""
+    if e.cause in PRIVACY_CAUSES:
+        return e.cause
+    cause = batch.cause_of(memory_key, e)
+    return cause if cause in PRIVACY_CAUSES else ""
+
+
+async def _keep(batch: Batch, memory_key: str, verdict: Verdict) -> bool:
+    """R7, R8: the row stays. An own edge whose document is gone, or that carries its
+    own privacy mark, is written `kept` with the verdict's reason and cause, and each
+    earlier edge the mark names with its own cause; under a privacy cause their quotes
+    and check flags are emptied. An own edge whose document is live follows it: `kept`
+    or `retired` goes `live` (R11), any other stays. So a mark that reaches the row only
+    through an earlier edge writes no own edge at a live document, and the key settles;
+    an own edge at a gone document takes the mark's privacy cause and loses its quotes."""
+    version = int(batch.heads[memory_key].version)
+    kept: dict[str, list[LineageEdge]] = defaultdict(list)
+    back: list[LineageEdge] = []
+    for e in batch.own(memory_key):
+        if batch.live(e.address) and not privacy_marked(e):
+            if e.state in ("kept", "retired"):
+                back.append(e)
+        elif _unlike(e, verdict.kept_by, verdict.cause, version):
+            kept[verdict.cause].append(e)
+    for e in batch.earlier(memory_key):
+        cause = _marking(batch, memory_key, e)
+        if cause and _unlike(e, verdict.kept_by, cause, version):
+            kept[cause].append(e)
+    for cause, edges in sorted(kept.items()):
+        written = await store.set_edge_state(
+            edges,
+            state="kept",
+            cause=cause,
+            kept_by=verdict.kept_by,
+            pass_id=batch.pass_id,
+            judged_version=version,
+            scrub_text=cause in PRIVACY_CAUSES,
+        )
+        if written < len(edges):
+            return False
+    if not await _turn_live(batch, back, version):
+        return False
+    turned = [
+        e for es in kept.values() for e in es if (e.state, e.kept_by) != ("kept", verdict.kept_by)
+    ]
+    if turned:
+        batch.counts["kept"] += 1
+        batch.audit(
+            memory_key,
+            "restored" if verdict.kept_by == "restored" else "kept",
+            f"source_removed:{verdict.cause}",
+            verdict.cause,
+            next(
+                (e.address for e in turned if not batch.live(e.address)),
+                batch.first_gone(memory_key),
+            ),
+        )
+    return True
+
+
+def _unlike(e: LineageEdge, kept_by: str, cause: str, version: int) -> bool:
+    """The edge is not yet `kept` for this reason and cause, judged at this version."""
+    return (e.state, e.kept_by, e.cause, e.judged_version) != ("kept", kept_by, cause, version)
+
+
+async def _judge(batch: Batch, memory_key: str, verdict: Verdict) -> bool:
+    """R0, R6: record the head version judged on own live, kept and retired edges, so no
+    arm selects the key until the row moves."""
+    version = int(batch.heads[memory_key].version)
+    groups: dict[tuple[str, str, str], list[LineageEdge]] = defaultdict(list)
+    for e in batch.own(memory_key):
+        if e.state in ("live", "kept", "retired") and e.judged_version != version:
+            groups[(e.state, e.cause, e.kept_by)].append(e)
+    for (state, cause, kept_by), edges in sorted(groups.items()):
+        written = await store.set_edge_state(
+            edges,
+            state=state,
+            cause=cause,
+            kept_by=kept_by,
+            pass_id=batch.pass_id,
+            judged_version=version,
+        )
+        if written < len(edges):
+            return False
+    batch.counts["judged"] += 1
+    return True
+
+
+async def _revive(batch: Batch, memory_key: str, verdict: Verdict) -> bool:
+    """R3: the documents are back within the window, so the row is restored. A row whose
+    text was refused or redacted since, or past the window, stays tombstoned with its
+    edges `retired`, as for another writer's record (R3r)."""
+    out = await decision_lineage.restore_row(batch.org, batch.namespace, memory_key)
+    if out is None or out.expired or out.redacted:
+        return True
+    if not out.restored:
+        return False
+    retired = [e for e in batch.own(memory_key) if e.state == "retired"]
+    turned = await _turn_live(batch, retired, int(out.version or 0))
+    batch.counts["restored"] += 1
+    batch.audit(
+        memory_key, "restored", "source_restored", verdict.cause, batch.own(memory_key)[0].address
+    )
+    return turned
+
+
+async def _release(batch: Batch, memory_key: str, verdict: Verdict) -> bool:
+    """R6, R11: the documents are live again, so kept and retired own edges are live."""
+    edges = [e for e in batch.own(memory_key) if e.state in ("kept", "retired")]
+    return await _turn_live(batch, edges, int(batch.heads[memory_key].version))
+
+
+async def _turn_live(batch: Batch, edges: list[LineageEdge], version: int) -> bool:
+    """Write the edges `live`, with no reason or cause, judged at `version`; False when
+    one was rewritten since the read."""
+    if not edges:
+        return True
+    written = await store.set_edge_state(
+        edges, state="live", pass_id=batch.pass_id, judged_version=version
+    )
+    return written == len(edges)
+
+
+async def _drop(batch: Batch, memory_key: str, verdict: Verdict) -> bool:
+    """R2, R4: the row is gone or another hand deleted it; its own live edges go, each
+    only up to the version read. Under R4 a PR's edge stays while its address reads live:
+    it is how read-back tells a person's delete of a decision the PR states
+    (`lineage.deleted_by_principal`), and no arm selects a tombstoned row by it."""
+    own = batch.own(memory_key)
+    if memory_key in batch.heads:
+        own = [e for e in own if not (is_pr_address(e.source_uri) and batch.live(e.address))]
+    await store.drop_edges(batch.org, own)
+    return True
+
+
+async def _nothing(batch: Batch, memory_key: str, verdict: Verdict) -> bool:
+    return True
+
+
+_ACTS: Mapping[str, Callable[[Batch, str, Verdict], Awaitable[bool]]] = {
+    "retire": _retire,
+    "keep": _keep,
+    "judge": _judge,
+    "revive": _revive,
+    "release": _release,
+    "drop": _drop,
+    "none": _nothing,
+}
+
+
+async def retire_for_privacy(batch: Batch, deletes: Sequence[tuple[str, Verdict]]) -> set[str]:
+    """Phase 1 of each delete, never gated: stamp the key's unmarked live, retired and
+    refused edges, own and earlier, with the privacy cause (state, `changed_at` and
+    `judged_version` kept), then tombstone a standing head, so the decision leaves every
+    read at once. Answers the keys done; no audit row yet. `privacy_retired` counts a key
+    only when this pass wrote its mark or its tombstone, not one waiting on its purge."""
+    done: set[str] = set()
+    for memory_key, verdict in deletes:
+        try:
+            marked = await _mark(batch, memory_key, verdict.cause)
+            if marked is None:
+                continue  # an edge rewritten since the read: decided again next pass
+            wrote = marked > 0
+            head = batch.heads.get(memory_key)
+            if head is not None and head.tombstoned_at is None:
+                await _tombstone(head, cascade_privacy_trace(verdict.cause))
+                wrote = True
+            done.add(memory_key)
+            if wrote:
+                batch.counts["privacy_retired"] += 1
+        except AdmissionContendedError:
+            continue  # left with its mark
+        except Exception as e:  # noqa: BLE001 — one key's failure must not stop the batch
+            log.warning("decision_cascade: privacy retire of %s failed: %s", memory_key, e)
+            pass_context.note_failure(e, "privacy_retire")
+    return done
+
+
+async def _mark(batch: Batch, memory_key: str, cause: str) -> int | None:
+    """Stamp the key's markable edges that carry no privacy cause with `cause`. Answers
+    the edges stamped, 0 when every one already carried one; None when a write landed
+    on fewer edges than it was given."""
+    groups: dict[tuple[str, str], list[LineageEdge]] = defaultdict(list)
+    for e in batch.edges[memory_key]:
+        if e.state in MARKABLE_STATES and e.cause not in PRIVACY_CAUSES:
+            groups[(e.state, e.kept_by)].append(e)
+    stamped = 0
+    for (state, kept_by), edges in sorted(groups.items()):
+        written = await store.set_edge_state(
+            edges, state=state, cause=cause, kept_by=kept_by, pass_id=batch.pass_id
+        )
+        if written < len(edges):
+            return None
+        stamped += written
+    return stamped
+
+
+def due_by(batch: Batch, memory_keys: Iterable[str], now: datetime) -> datetime:
+    """`PURGE_DUE_BY` after the oldest removal behind the keys: the privacy record that
+    gave a key its cause, else its phase-1 tombstone (now for one written this pass),
+    else now."""
+    stamps: list[datetime] = []
+    for memory_key in memory_keys:
+        recorded = [
+            at
+            for e in batch.edges[memory_key]
+            if (at := batch.causes.get((memory_key, *e.address), ("", None))[1]) is not None
+        ]
+        head = batch.heads.get(memory_key)
+        if recorded:
+            stamps.append(min(as_aware_utc(at) for at in recorded))
+        elif (
+            head is not None
+            and head.tombstoned_at is not None
+            and (is_cascade_privacy(head.source_trace))
+        ):
+            stamps.append(as_aware_utc(head.tombstoned_at))
+        else:
+            stamps.append(now)
+    return min(stamps, default=now) + PURGE_DUE_BY
+
+
+def _derived_since(edge: Edge, head: MemoryRow) -> bool:
+    """The edge was declared no earlier than the head was created, at second precision
+    (an edge's write time is whole seconds): a decision key is logical, so an edge declared
+    before was derived from an earlier decision at the key."""
+    declared = edge.declared or edge.written_at
+    return to_naive_utc_second(declared) >= to_naive_utc_second(head.created_at)
+
+
+async def purge_derived_of(
+    batch: Batch,
+    memory_keys: Sequence[str],
+    *,
+    cause: str,
+    due_by: datetime,
+    purging: Collection[str],
+) -> set[str]:
+    """The keys of `memory_keys` whose derived rows are all gone. A derived row is a row,
+    of any identity, at the `from_key` of a counted `derived_from` edge into one of them
+    declared no earlier than its head was created, written since that head was (the
+    namespace's promoted row included): it is taken out of every read, then purged, and
+    the other rows at its key stay with what serves them. It is audited on the pass whose
+    purge deleted its head; a later pass that finds it again by its history while that
+    history's mutation runs purges it again, unaudited. One hop: an edge into a derived
+    row is not followed, nor a `depends_on` edge or a run reflection's. The extractor's
+    row at a key of `purging` is its own decision's, and one whose own edges carry a
+    provider's terms mark is left to its own cascade, which purges what was derived from
+    it first: the decisions it derives from wait for it, unless it would wait on them in
+    turn (`_waiting_on`). A key is answered once no derived row is found at its edges or
+    every one found reads clean after the purge, and at once, with no read, when the
+    batch did not read its head: its derived rows went before its own purge started (a
+    retry), or another removal took the head, which leaves what was derived from it. A
+    row that did not leave reads (none does once the pass is asked to stop), failed, is
+    past the pass's budget of groups, or has rows left keeps its decisions for the next
+    pass. The reads that decide what goes are sequential, with the condition cache off."""
+    headed = [k for k in memory_keys if k in batch.heads]
+    if not headed:
+        return set(memory_keys)
+    with sequential_reads(), decision_reads():
+        edges = await operator_edges.edges_into(batch.org, batch.namespace, headed)
+    into, since = _followed(batch, edges)
+    if not into:
+        return set(memory_keys)
+    held = await decision_purge.derived_identities(batch.org, batch.namespace, sorted(since))
+    # The extractor's row at a key this call purges is that decision's own.
+    found = {
+        i: h for i, h in held.items() if not (writer_of(i) == EXTRACTOR and key_of(i) in purging)
+    }
+    derived = [
+        i for i, h in sorted(found.items()) if to_naive_utc(h.written_at) >= since[key_of(i)]
+    ]
+    marked = await _terms_marked(batch, [key_of(i) for i in derived if writer_of(i) == EXTRACTOR])
+    waiting = marked - await _waiting_on(batch, marked, memory_keys)
+    derived = [i for i in derived if not (writer_of(i) == EXTRACTOR and key_of(i) in marked)]
+    taken = _within_budget(batch, derived)
+    promoted = await shared_repo.promotion_heads(
+        batch.org, batch.namespace, [key_of(i) for i in taken if writer_of(i) == SHARED]
+    )
+    # Read before the purge, which may take a promoted row's source too.
+    sources = await _promotion_sources(batch, promoted)
+    ready, with_head = await _leave_reads(batch, taken, promoted, cause)
+    gone: set[IdentityKey] = set()
+    if ready:
+        purged = await decision_purge.purge_derived(
+            batch.org,
+            batch.namespace,
+            ready,
+            kept=found.keys() - set(ready),
+            cause=cause,
+            pass_id=batch.pass_id,
+            due_by=due_by,
+        )
+        gone = purged.confirmed
+        _audit_derived(batch, purged.deleted & with_head, into, held, sources, cause)
+    left = {key_of(i) for i in derived if i not in gone} | waiting
+    return {k for k in memory_keys if not into.get(k, set()) & left}
+
+
+def _followed(
+    batch: Batch, edges: Iterable[Edge]
+) -> tuple[dict[str, set[str]], dict[str, datetime]]:
+    """The edges followed (`purge_derived_of`): each decision key's `from_key`s, and each
+    `from_key`'s earliest head creation of a decision it derives from, in whole seconds
+    (naive UTC), since which a row there is derived."""
+    into: dict[str, set[str]] = defaultdict(set)
+    since: dict[str, datetime] = {}
+    for e in edges:
+        head = batch.heads[e.to_key]
+        if e.relation == "derived_from" and counted(e) and _derived_since(e, head):
+            into[e.to_key].add(e.from_key)
+            created = to_naive_utc_second(head.created_at)
+            since[e.from_key] = min(created, since.get(e.from_key, created))
+    return into, since
+
+
+async def _terms_marked(batch: Batch, keys: Collection[str]) -> set[str]:
+    """Of these extractor keys, those whose own edges carry a provider's terms mark a
+    delete has yet to act on (`privacy_marked`): their own cascade purges them, after what
+    was derived from them. A keep clears the mark."""
+    if not keys:
+        return set()
+    with sequential_reads(), decision_reads():
+        stored = await store.edges_of_decisions(
+            batch.org, [batch.key(k) for k in sorted(set(keys))]
+        )
+    return {
+        key[4]
+        for key, edges in stored.items()
+        if any(privacy_marked(e) and e.cause in TERMS_CAUSES for e in edges)
+    }
+
+
+async def _waiting_on(batch: Batch, marked: set[str], memory_keys: Collection[str]) -> set[str]:
+    """Of the `marked` decisions, those that would wait in turn on a key of `memory_keys`:
+    one that key derives from, along counted `derived_from` edges through decisions a
+    provider's terms mark. Such decisions would each wait for another for good, so none
+    holds the others back: each is its own cascade's, as two decisions of one call are.
+    One read of the edges and one of the marks per hop; none when no decision is marked."""
+    cyclic: set[str] = set()
+    seen = set(memory_keys)
+    frontier = set(seen)
+    while frontier and marked - cyclic:
+        with sequential_reads(), decision_reads():
+            edges = await operator_edges.counted_edges(batch.org, batch.namespace, sorted(frontier))
+        reached = {e.to_key for e in edges if e.relation == "derived_from" and counted(e)} - seen
+        seen |= reached
+        cyclic |= reached & marked
+        frontier = await _terms_marked(batch, reached)
+    return cyclic
+
+
+def _within_budget(batch: Batch, identities: Sequence[IdentityKey]) -> list[IdentityKey]:
+    """The rows of the purge groups (`decision_purge.groups_of`) the pass's budget still
+    holds, in identity order: a writer with many keys runs several groups, so the last
+    writer taken may give only its first keys. The pass's counts keep what it spent."""
+    room = max(0, DERIVED_GROUPS_PER_PASS - batch.counts["derived_groups"])
+    chosen = decision_purge.groups_of(identities)[:room]
+    batch.counts["derived_groups"] += len(chosen)
+    return [(batch.org, batch.namespace, *writer, k) for writer, keys in chosen for k in keys]
+
+
+async def _promotion_sources(
+    batch: Batch, promoted: Mapping[str, Mapping[str, Any]]
+) -> dict[str, str]:
+    """The `memory_id` of the row each promoted row, by key, was promoted from (its first
+    entry); a key whose source row was not read is left out."""
+    candidates = {
+        key: promotion_keys(list(row.get("promoted_from") or [])[:1], batch.org, batch.namespace)
+        or []
+        for key, row in promoted.items()
+    }
+    every = sorted({c for cs in candidates.values() for c in cs})
+    if not every:
+        return {}
+    found = await memory_rows_by_identity_keys(every, sequential=True, include_tombstoned=True)
+    return {
+        key: str(source.memory_id)
+        for key, cs in candidates.items()
+        if (source := next((found[c] for c in cs if c in found), None)) is not None
+    }
+
+
+async def _leave_reads(
+    batch: Batch,
+    identities: Sequence[IdentityKey],
+    promoted: Mapping[str, Mapping[str, Any]],
+    cause: str,
+) -> tuple[list[IdentityKey], set[IdentityKey]]:
+    """Take each row out of every read before its purge: a live memory head by the
+    cascade's tombstone, a live promoted row (`promoted`, by key) by a demote under the
+    cascade's actor, which writes the tombstone versions of the shared row and its vector.
+    The tombstone leaves the key's procedure runs to the purge, which takes the
+    procedure's own and keeps those of a row kept at the key. The head read decides the
+    tombstone: sequential, with the condition cache off. Answers the rows out of every
+    read, and those of them that still have a head or a promoted row, a tombstone
+    included, for the purge to delete; the others, and every row after the pass is asked
+    to stop, wait for the next pass."""
+    own = [i for i in identities if writer_of(i) != SHARED]
+    with decision_reads():
+        heads = await memory_rows_by_identity_keys(own, sequential=True, include_tombstoned=True)
+    out: list[IdentityKey] = []
+    headed: set[IdentityKey] = set()
+    for ident in identities:
+        if pass_context.stop_requested():
+            break
+        if writer_of(ident) == SHARED:
+            row = promoted.get(key_of(ident))
+            has_head = row is not None
+            if row is not None and row.get("tombstoned_at") is None:
+                if not await _quietly(_demote(batch, key_of(ident), cause), "derived_demote"):
+                    continue
+        else:
+            head = heads.get(ident)
+            has_head = head is not None
+            if head is not None and head.tombstoned_at is None:
+                step = _tombstone(head, cascade_privacy_trace(cause), keep_runs=True)
+                if not await _quietly(step, "derived_tombstone"):
+                    continue
+        out.append(ident)
+        if has_head:
+            headed.add(ident)
+    return out, headed
+
+
+def _audit_derived(
+    batch: Batch,
+    gone: Collection[IdentityKey],
+    into: Mapping[str, set[str]],
+    held: Mapping[IdentityKey, Held],
+    sources: Mapping[str, str],
+    cause: str,
+) -> None:
+    """One audit subject per row whose head the pass's purge deleted, naming the first
+    decision, in key order, it was derived from: its `memory_id`, or for a promoted row
+    that of the row it was promoted from (by key in `sources`; its own id is no memory
+    row's), left out when none was read."""
+    of_key: dict[str, str] = {}
+    for memory_key, from_keys in sorted(into.items()):
+        for from_key in from_keys:
+            of_key.setdefault(from_key, memory_key)
+    for ident in sorted(gone):
+        ref = batch.first_gone(of_key[key_of(ident)])
+        subject = {
+            "action": "deleted",
+            "reason": f"derived_from:{cause}",
+            "cause": cause,
+            "address_sha256": address_sha256(ref[1]),
+            "doc_namespace": ref[0],
+            "pass_id": batch.pass_id,
+        }
+        if writer_of(ident) == SHARED:
+            memory_id = sources.get(key_of(ident))
+        else:
+            memory_id = held[ident].memory_id
+        if memory_id:
+            subject["memory_id"] = memory_id
+        batch.subjects.append(subject)
+    batch.counts["derived_deleted"] += len(gone)
+    metrics.record_decision_cascade("derived_deleted", len(gone))
+
+
+async def _demote(batch: Batch, memory_key: str, cause: str) -> None:
+    with pipeline_actor(CASCADE_ACTOR):
+        await promote.handle_memory_demote(
+            MemoryDemoteInput(
+                org=batch.org,
+                namespace=batch.namespace,
+                memory_key=memory_key,
+                rationale=f"derived_from:{cause}",
+            )
+        )
+
+
+async def _quietly(step: Awaitable[Any], what: str) -> bool:
+    """Run one derived row's step: False when it was contended, which the next pass tries
+    again, or failed, which is logged and noted."""
+    try:
+        await step
+    except AdmissionContendedError:
+        return False
+    except Exception as e:  # noqa: BLE001 — one derived row must not keep the others back
+        log.warning("decision_cascade: %s failed: %s", what, e)
+        pass_context.note_failure(e, what)
+        return False
+    return True
+
+
+async def act_deletes(
+    batch: Batch, ready: Sequence[tuple[str, Verdict]], now: datetime
+) -> list[str]:
+    """Phase 2: purge the keys, one call per cause; audit the confirmed ones. For a
+    provider's terms the rows derived from the keys go first (`purge_derived_of`), and a
+    key whose derived rows are not all confirmed gone waits for the next pass. Answers the
+    keys still holding edges that are not deleted (unconfirmed: a mutation still
+    running), or every key of a call that failed."""
+    by_cause: dict[str, list[str]] = defaultdict(list)
+    for memory_key, verdict in ready:
+        by_cause[verdict.cause].append(memory_key)
+    purging = {memory_key for memory_key, _verdict in ready}
+    pending: list[str] = []
+    for cause, memory_keys in sorted(by_cause.items()):
+        due = due_by(batch, memory_keys, now)
+        if cause in TERMS_CAUSES:
+            try:
+                done = await purge_derived_of(
+                    batch, memory_keys, cause=cause, due_by=due, purging=purging
+                )
+            except Exception as e:  # noqa: BLE001 — the keys keep their mark and are purged later
+                log.warning(
+                    "decision_cascade: derived purge of %d keys failed: %s", len(memory_keys), e
+                )
+                pass_context.note_failure(e, "purge_derived")
+                pending += memory_keys
+                continue
+            pending += [k for k in memory_keys if k not in done]
+            memory_keys = [k for k in memory_keys if k in done]
+            if not memory_keys:
+                continue
+        keys = [batch.key(k) for k in memory_keys]
+        try:
+            confirmed = await decision_purge.purge_decisions(
+                batch.org,
+                keys,
+                cause=cause,
+                pass_id=batch.pass_id,
+                vectors="window",
+                due_by=due,
+            )
+            left: set[str] = set()
+            if confirmed < len(keys):
+                stored = await store.edges_of_decisions(batch.org, keys)
+                left = {
+                    k[4] for k, edges in stored.items() if any(e.state != "deleted" for e in edges)
+                }
+        except Exception as e:  # noqa: BLE001 — the keys keep their mark and are purged later
+            log.warning("decision_cascade: purge of %d decisions failed: %s", len(keys), e)
+            pass_context.note_failure(e, "purge")
+            pending += memory_keys
+            continue
+        pending += [k for k in memory_keys if k in left]
+        for k in memory_keys:
+            if k not in left:
+                batch.counts["deleted"] += 1
+                batch.audit(k, "deleted", f"source_removed:{cause}", cause, batch.first_gone(k))
+    return pending
+
+
+__all__ = [
+    "Batch",
+    "act",
+    "act_deletes",
+    "due_by",
+    "purge_derived_of",
+    "retire_for_privacy",
+    "verdict_of",
+]

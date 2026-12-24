@@ -1,7 +1,7 @@
 import { lazy, Suspense } from "react";
 import { isAuthDisabled } from "../api";
 import { claudePluginEndpoint, pluginInstallLines } from "../lib/clients";
-import { DOCS_MCP_URL } from "../lib/docsLinks";
+import { docsUrl } from "../lib/docsLinks";
 import { Modal } from "./ui/Modal";
 import { ExternalLink, Loading } from "./ui";
 import { CopyButton } from "./CopyButton";
@@ -42,7 +42,7 @@ export function ConnectAgentDialog({ open, onOpenChange }: { open: boolean; onOp
             next step shows how to add it to your agent.
           </p>
           <div className="mt-1 mb-3">
-            <ExternalLink href={DOCS_MCP_URL} size="sm">
+            <ExternalLink href={docsUrl("features/integrations/mcp-clients.md")} size="sm">
               Learn more: connecting an agent
             </ExternalLink>
           </div>
@@ -74,7 +74,7 @@ export function AuthOffConnect({ instructionsId }: { instructionsId?: string }) 
 function CopyBlock({ text, label }: { text: string; label: string }) {
   return (
     <div className="relative">
-      <pre className="text-xs font-mono bg-bg border border-border rounded-sm p-2.5 pr-32 max-h-40 overflow-auto whitespace-pre-wrap break-all">
+      <pre className="text-xs font-mono bg-surface-2 border border-border rounded-sm p-2.5 pr-32 max-h-40 overflow-auto whitespace-pre-wrap break-all">
         {text}
       </pre>
       <CopyButton text={text} label={label} className="absolute top-1.5 right-1.5" />

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from typing import Any
 
@@ -48,18 +49,21 @@ def boundary(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
     return sent
 
 
+async def _search(state: agent.State, origin: str) -> list[tools.CallRecord]:
+    """One memory search, checked and sent as an answer's calls are."""
+    native = tools.Tools("org", "ns", "t", "r")
+    checked = native.prepare(
+        "c1", "loom_memory_search", {"query": "policy"}, origin=origin, wrapped=False
+    )
+    return await agent._send_checked(native, state, [checked])
+
+
 @pytest.mark.parametrize("origin", ["host_context", "model_tool"])
 def test_tool_refuses_unaffordable_embedding_before_dispatch(boundary: list, origin: str) -> None:
     async def check() -> None:
         state = agent.State()
         with pytest.raises(AssistantUpstreamError, match="cost budget"):
-            await agent._call(
-                tools.Tools("org", "ns", "t", "r"),
-                "loom_memory_search",
-                {"query": "policy"},
-                origin=origin,
-                state=state,
-            )
+            await _search(state, origin)
         assert boundary == []
         assert state.spent == 0
 
@@ -118,13 +122,7 @@ def test_allowed_work_accounts_once_and_missing_usage_holds_reservation(
 
         monkeypatch.setattr(tools.Tools, "_request", request)
         try:
-            await agent._call(
-                tools.Tools("org", "ns", "t", "r"),
-                "loom_memory_search",
-                {"query": "policy"},
-                origin="model_tool",
-                state=state,
-            )
+            await _search(state, "model_tool")
         except (ValueError, asyncio.CancelledError):
             assert failure
         assert state.spent > 0
@@ -203,13 +201,7 @@ def test_fail_open_tool_cannot_swallow_a_refused_provider_send(
 
     async def check() -> None:
         with pytest.raises(AssistantUpstreamError, match="cost budget"):
-            await agent._call(
-                tools.Tools("org", "ns", "t", "r"),
-                "loom_memory_search",
-                {"query": "policy"},
-                origin="host_context",
-                state=agent.State(),
-            )
+            await _search(agent.State(), "host_context")
 
     asyncio.run(check())
 
@@ -323,6 +315,7 @@ def test_host_plan_refuses_paid_context_before_first_model_turn(
                     "viewer",
                     [{"role": "user", "content": "our deployment policy"}],
                     state,
+                    reader_digest="reader",
                 )
             ]
         assert state.turns == 0 and state.receipts == [] and state.spent == 0
@@ -454,7 +447,7 @@ def test_builtin_llm_reranking_still_uses_priced_bounded_dispatch(
         monkeypatch.setattr(llm_client, "get_llm_client", lambda: model)
         monkeypatch.setattr(customer, "require", who)
         monkeypatch.setattr(customer, "headers", lambda _: {})
-        monkeypatch.setattr(rerank, "reads_llm_free", lambda: False)
+        monkeypatch.setattr(rerank, "no_llm_call", lambda: False)
         first = rerank.RerankCandidate("one", "ns", "one", "fact", 0.8)
         second = rerank.RerankCandidate("two", "ns", "two", "fact", 0.7)
         async with _http._build(
@@ -467,6 +460,7 @@ def test_builtin_llm_reranking_still_uses_priced_bounded_dispatch(
                     prompt_template="",
                     query="query",
                     candidates=[first, second],
+                    org="o",
                 )
         assert ordered == [second, first]
         assert len(sent) == 1 and sent[0].url.path.endswith("/responses")
@@ -478,11 +472,209 @@ def test_builtin_llm_reranking_still_uses_priced_bounded_dispatch(
     asyncio.run(check())
 
 
+_LOCAL = "http://localhost:11434/v1"
+
+
+def _hooked(answer: Any) -> httpx.AsyncClient:
+    """A model client with Loom's hooks (and so the tool budget) over `answer`."""
+    return _http._build(
+        transport=httpx.MockTransport(answer),
+        event_hooks={"request": [_http._on_request], "response": [_http._on_response]},
+    )
+
+
+_UNPRICED_BEDROCK_PROFILE = (
+    "arn:aws:bedrock:us-east-1:000000000000:inference-profile/claude-sonnet-4-6"
+)
+
+
+def test_reserve_requires_an_exact_price() -> None:
+    from server.observability import provider_budget
+
+    budget = provider_budget.Budget(1)
+    with pytest.raises(AssistantUpstreamError, match="cost budget"):
+        budget.reserve(f"bedrock:{_UNPRICED_BEDROCK_PROFILE}", 0.01)
+    assert budget.reserved == 0 and budget.sends == []
+
+    with provider_budget.limited(1) as priced:
+        priced.reserve("claude-sonnet-4-6", 0.01)
+        priced.observed("claude-sonnet-4-6", 0.01)
+    assert priced.reserved == 0.01
+
+
+async def test_unpriced_bedrock_profile_never_reaches_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.parse import quote
+
+    from server.observability import provider_budget
+
+    sent: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(_http, "refuse_off_gateway", lambda _: None)
+    url = f"https://bedrock.invalid/model/{quote(_UNPRICED_BEDROCK_PROFILE, safe='')}/converse"
+    async with _hooked(answer) as client:
+        with pytest.raises(AssistantUpstreamError, match="cost budget"):
+            with provider_budget.limited(1) as budget:
+                await client.post(url, json={"messages": [], "inferenceConfig": {"maxTokens": 12}})
+    assert sent == []
+    assert budget.reserved == 0 and budget.sends == []
+
+
+@pytest.mark.parametrize("redirect", [False, True])
+def test_a_tool_call_to_the_operators_own_model_server_costs_nothing(
+    monkeypatch: pytest.MonkeyPatch, redirect: bool
+) -> None:
+    # A tool's model call (memory.ask on the deployment's local model) under the answer's
+    # tool budget: priced by the server it goes to, never by the model its body names. A
+    # trailing-slash redirect hop is the same call.
+    from server.llm import openai as oa
+    from server.llm.local import LocalLLMClient
+    from server.observability import provider_budget
+
+    monkeypatch.setattr(settings, "local_llm_base_url", _LOCAL)
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if redirect and not request.url.path.endswith("/"):
+            return httpx.Response(308, headers={"location": str(request.url) + "/"})
+        body = {
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 7, "completion_tokens": 1},
+        }
+        return httpx.Response(200, json=body)
+
+    async def check():
+        async with _hooked(answer) as client:
+            monkeypatch.setattr(oa, "_http_client", lambda: client)
+            with cost_accumulator.isolated_op() as acc:
+                with provider_budget.limited(1) as budget:
+                    await LocalLLMClient("qwen3:8b").complete("s", "u", max_tokens=9)
+        return budget, acc
+
+    budget, acc = asyncio.run(check())
+    assert [(sent.model, sent.reserved, sent.reported) for sent in budget.sends] == [
+        (cost_accumulator.LOCAL_MODEL_PRICE, 0.0, True)
+    ]
+    assert not budget.refused and budget.cost_usd == 0
+    # One call, booked once and known: a redirect hop bills nothing.
+    assert acc.llm_calls == 1 and not acc.cost_estimated
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "other_port",
+        "workload_bearer",
+        "gateway_host",
+        # Only the Chat Completions path is the local model's.
+        "embeddings",
+        # A router serving both the local and a hosted provider: a keyed call is the
+        # hosted one, priced by its body.
+        "bearer_header",
+        "x_api_key_header",
+        "userinfo",
+    ],
+)
+def test_a_tool_call_the_local_server_may_bill_is_priced_by_its_body(
+    monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    from server.observability import provider_budget
+
+    base = "https://gateway.example/v1" if route == "gateway_host" else _LOCAL
+    monkeypatch.setattr(settings, "local_llm_base_url", base)
+    monkeypatch.setattr(settings, "inference_gateway_hosts", "gateway.example")
+    if route == "workload_bearer":
+        monkeypatch.setattr(settings, "inference_workload_token_mode", "bearer")
+    url = {
+        "other_port": "http://localhost:11435/v1",
+        "userinfo": "http://u:p@localhost:11434/v1",
+    }.get(route, base)
+    path = "/embeddings" if route == "embeddings" else "/chat/completions"
+    headers = {
+        "bearer_header": {"Authorization": "Bearer sk-test"},
+        "x_api_key_header": {"x-api-key": "sk-test"},
+    }.get(route, {})
+    body = {"model": "qwen3:8b", "messages": [{"role": "user", "content": "q"}], "max_tokens": 9}
+    if route == "embeddings":
+        body = {"model": "nomic-embed-text", "input": "q"}
+    request = httpx.Request("POST", url + path, json=body, headers=headers)
+    # qwen3:8b and nomic-embed-text have no price, so the body's price refuses them.
+    with pytest.raises(AssistantUpstreamError):
+        with provider_budget.limited(1):
+            provider_budget.sending(request)
+
+
+def test_a_compatible_embedder_at_the_local_server_is_not_free(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Only the local model's chat path is free: the compatible embedder reports no
+    # usage, so its unpriced model is refused before the send, as everywhere.
+    from server.embedding import compatible
+    from server.observability import provider_budget
+
+    monkeypatch.setattr(settings, "local_llm_base_url", _LOCAL)
+    sent: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1.0, 0.0]}]})
+
+    async def check() -> None:
+        async with _hooked(answer) as client:
+            monkeypatch.setattr(compatible, "get_model_client", lambda: client)
+            embedder = compatible.CompatibleEmbedder(
+                model="nomic-embed-text", dim=2, base_url=_LOCAL, api_key=""
+            )
+            with pytest.raises(AssistantUpstreamError):
+                with provider_budget.limited(1):
+                    await embedder._request(["q"])
+
+    asyncio.run(check())
+    assert sent == []
+
+
+def test_a_keyed_embedder_on_the_local_servers_router_pays_its_own_price(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # One router (LiteLLM-style) behind both LOOM_LOCAL_LLM_BASE_URL and
+    # LOOM_OPENAI_BASE_URL: the OpenAI embedder's keyed call is reserved at its price.
+    from server.embedding import openai as openai_embedding
+    from server.observability import provider_budget
+
+    monkeypatch.setattr(settings, "local_llm_base_url", _LOCAL)
+    monkeypatch.setattr(settings, "openai_base_url", _LOCAL)
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Authorization"] == "Bearer sk-test"
+        return httpx.Response(
+            200, json={"data": [{"embedding": [0.1] * 1536}], "usage": {"total_tokens": 3}}
+        )
+
+    async def check() -> provider_budget.Budget:
+        async with _hooked(answer) as client:
+            monkeypatch.setattr(openai_embedding, "_http_client", lambda: client)
+            embedder = openai_embedding.OpenAIEmbedder(api_key="sk-test")
+            with cost_accumulator.isolated_op(), provider_budget.limited(1) as budget:
+                await embedder._embed_one_raw("q")
+        return budget
+
+    budget = asyncio.run(check())
+    ((sent,),) = [budget.sends]
+    assert sent.model == "text-embedding-3-small" and sent.reserved > 0 and sent.reported
+    assert not budget.refused
+
+
 @pytest.mark.parametrize(
     ("path", "payload"),
     [
         ("embeddings", {"model": "fake-ngram-3072", "input": "query"}),
         ("chat/completions", {"model": "fake-echo-1", "messages": [], "max_tokens": 100}),
+        # An aliasing gateway may bill a request naming `local`; only Loom's own price is $0.
+        ("chat/completions", {"model": "local", "messages": [], "max_tokens": 100}),
     ],
 )
 def test_offline_fake_prices_cannot_authorize_http_inference(path: str, payload: dict) -> None:
@@ -618,3 +810,196 @@ def test_responses_refuses_work_without_a_text_and_output_bound(overrides: dict)
                 httpx.Request("POST", "https://provider.invalid/responses", json=payload)
             )
     assert budget.sends == []
+
+
+@pytest.mark.parametrize("hop", ["followed", "unfollowed", "retried"])
+def test_only_a_followed_redirect_releases_its_hops_reservation(hop: str) -> None:
+    # A followed hop billed nothing, so the request it leads to is the one send. A 3xx the
+    # client does not follow (Bedrock, Vertex) is a failed send and keeps its estimate, and
+    # a retry re-sends its own request, which leaves the first attempt's estimate as well.
+    from server.observability import provider_budget
+
+    body = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "q"}]}
+    body["max_completion_tokens"] = 9
+    url = "https://api.openai.com/v1/chat/completions"
+    first = httpx.Request("POST", url, json=body)
+    with cost_accumulator.isolated_op() as acc:
+        with provider_budget.limited(1) as budget:
+            provider_budget.sending(first)
+            if hop != "unfollowed":
+                # httpx builds a redirect request with the hop's extensions copied.
+                again = (
+                    httpx.Request("POST", url + "/", json=body, extensions=first.extensions)
+                    if hop == "followed"
+                    else first
+                )
+                provider_budget.sending(again)
+                provider_budget.observed("gpt-4o-mini", 1e-6)
+    sends = [(sent.reserved > 0, sent.reported) for sent in budget.sends]
+    assert (
+        sends
+        == {
+            "followed": [(True, True)],
+            "unfollowed": [(True, False)],
+            "retried": [(True, False), (True, True)],
+        }[hop]
+    )
+    assert budget.reserved == sum(sent.reserved for sent in budget.sends)
+    assert acc.cost_estimated is (hop != "followed")
+    assert not budget.refused
+
+
+class _Span:
+    def __init__(self) -> None:
+        self.attrs: dict[str, Any] = {}
+
+    def set_attribute(self, key: str, value: object) -> None:
+        self.attrs[key] = value
+
+
+def _reasoning_bodies(client: str) -> tuple[dict, dict]:
+    """A reply that reasoning starved (40 prompt tokens, 10 output) and the answer to its
+    re-send (40 and 7), in the client's API."""
+    if client == "openai":
+        starved = {
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [{"type": "reasoning"}],
+            "usage": {
+                "input_tokens": 40,
+                "output_tokens": 10,
+                "output_tokens_details": {"reasoning_tokens": 10},
+            },
+        }
+        answer = {
+            "status": "completed",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+            "usage": {"input_tokens": 40, "output_tokens": 7},
+        }
+        return starved, answer
+    if client == "anthropic":
+        starved = {
+            "stop_reason": "max_tokens",
+            "content": [{"type": "thinking", "thinking": "", "signature": "x"}],
+            "usage": {
+                "input_tokens": 40,
+                "output_tokens": 10,
+                "output_tokens_details": {"thinking_tokens": 10},
+            },
+        }
+        answer = {
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "ok"}],
+            "usage": {"input_tokens": 40, "output_tokens": 7},
+        }
+        return starved, answer
+    starved = {
+        "choices": [{"message": {"content": "<think>weigh"}, "finish_reason": "length"}],
+        "usage": {"prompt_tokens": 40, "completion_tokens": 10},
+    }
+    answer = {
+        "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 40, "completion_tokens": 7},
+    }
+    return starved, answer
+
+
+@pytest.mark.usefixtures("no_retry_wait")
+@pytest.mark.parametrize(
+    ("client", "price"),
+    [
+        ("openai", "gpt-4o-mini"),
+        ("anthropic", "claude-haiku-4-5"),
+        # The operator's own model server, at $0: a second $0 charge on one send refuses.
+        ("local", cost_accumulator.LOCAL_MODEL_PRICE),
+    ],
+)
+@pytest.mark.parametrize("then", ["answer", "refused", "retried", "starved_again"])
+def test_each_billed_reply_of_a_re_sent_call_settles_on_its_own_send(
+    monkeypatch: pytest.MonkeyPatch, client: str, price: str, then: str
+) -> None:
+    # A tool's model call under the answer's tool budget, whose reply reasoning starved:
+    # the re-send answers, is refused, or fails once and is retried, the retry's reply
+    # answering or starved again. A retry sends the re-send's request, which already has
+    # the caller's cap plus the ceiling, so a reply starved again ends the call.
+    # Each billed reply settles the send that bought it, so none is refused and a known
+    # charge leaves no reservation estimate behind.
+    from server.llm import anthropic, openai, traits
+    from server.llm.local import LocalLLMClient
+    from server.observability import genai, provider_budget
+
+    # A starved reply teaches its model a reserve; this test's alone.
+    monkeypatch.setattr(traits, "_TRAITS", {})
+    monkeypatch.setattr(settings, "local_llm_base_url", _LOCAL)
+    starved, answer = _reasoning_bodies(client)
+    replies = [httpx.Response(200, json=starved)]
+    if then == "refused":
+        replies.append(httpx.Response(400, json={"error": {"message": "bad request"}}))
+    elif then == "starved_again":
+        replies += [httpx.Response(503), httpx.Response(200, json=starved)]
+    else:
+        replies += [httpx.Response(503)] if then == "retried" else []
+        replies.append(httpx.Response(200, json=answer))
+    span = _Span()
+
+    @contextlib.contextmanager
+    def generation_span(**_: Any) -> Any:
+        yield genai._Generation(span, price)
+
+    monkeypatch.setattr(genai, "generation_span", generation_span)
+    make = {
+        "openai": lambda: openai.OpenAILLMClient("gpt-4o-mini", api_key="fixture-key"),
+        "anthropic": lambda: anthropic.AnthropicLLMClient("claude-haiku-4-5", api_key="k"),
+        "local": lambda: LocalLLMClient("qwen3:8b"),
+    }[client]
+
+    async def check() -> tuple[provider_budget.Budget, Any, Any, Any]:
+        result = None
+        async with _hooked(lambda _: replies.pop(0)) as hooked:
+            monkeypatch.setattr(anthropic, "_http_client", lambda: hooked)
+            monkeypatch.setattr(openai, "_http_client", lambda: hooked)
+            raised = pytest.raises(httpx.HTTPStatusError)
+            # The answer's own ledger, where a send with no reported usage leaves its
+            # reservation as an estimate, and the tool's.
+            with cost_accumulator.isolated_op() as answer_ledger:
+                with raised if then == "refused" else contextlib.nullcontext():
+                    with provider_budget.limited(1) as budget:
+                        with cost_accumulator.isolated_op() as tool_ledger:
+                            result = await make().complete("s", "u", max_tokens=10)
+        return budget, answer_ledger, tool_ledger, result
+
+    budget, answer_ledger, tool_ledger, result = asyncio.run(check())
+    assert replies == []
+    reported = {
+        "answer": [True, True],
+        "refused": [True, False],
+        "retried": [True, False, True],
+        "starved_again": [True, False, True],
+    }[then]
+    assert [sent.reported for sent in budget.sends] == reported
+    assert not budget.refused and budget.unreserved == 0
+    billed = [sent for sent in budget.sends if sent.reported]
+    # (prompt, output) of each billed reply, in the order the call read them.
+    usage = {
+        "answer": [(40, 10), (40, 7)],
+        "refused": [(40, 10)],
+        "retried": [(40, 10), (40, 7)],
+        "starved_again": [(40, 10), (40, 10)],
+    }[then]
+    each = [
+        cost_accumulator.turn_cost_usd(price, input_tokens=i, output_tokens=o) for i, o in usage
+    ]
+    assert [sent.actual for sent in billed] == pytest.approx(each)
+    # One ledger row per billed reply, and only a send that reported no usage (the refused
+    # or failed re-send) leaves its reservation on the answer's ledger.
+    assert tool_ledger.llm_calls == len(billed) and not tool_ledger.cost_estimated
+    assert tool_ledger.cost_usd == pytest.approx(sum(each))
+    unknown = [sent.reserved for sent in budget.sends if not sent.reported]
+    assert answer_ledger.llm_calls == len(unknown)
+    assert answer_ledger.cost_usd == pytest.approx(sum(unknown))
+    # The span counts every billed reply, also when the call failed, and costs their rows.
+    assert span.attrs["gen_ai.usage.input_tokens"] == 40 * len(billed)
+    assert span.attrs["gen_ai.usage.cost"] == pytest.approx(sum(each))
+    # And the call's result counts the tokens of every billed reply.
+    if then != "refused":
+        assert (result.tokens_in, result.tokens_out) == tuple(map(sum, zip(*usage, strict=True)))

@@ -131,6 +131,25 @@ async def test_a_graph_replay_inserts_under_the_failures_dedup_token(projection,
         }
 
 
+async def test_an_edges_replay_observes_no_pair_its_row_linked_before_the_write() -> None:
+    """A failed revision that kept the row's value names the pairs the row linked
+    already. A replay of its whole list would add an observation to each."""
+    from server.memory.app.projection_errors import EDGES_LINKED_PAIRS
+
+    written: dict[str, list[tuple[str, str]]] = {}
+
+    class _RowsCH(_GraphCH):
+        async def insert(self, table, rows, settings=None):
+            written.setdefault(table, []).extend((r["entity_a"], r["entity_b"]) for r in rows)
+
+    failure = _graph_failure("entity_edges")
+    failure.payload[EDGES_LINKED_PAIRS] = [["acme", "alice"], ["alice", "bob"]]
+    (result,) = await retry_failures([failure], ch=_RowsCH())
+    assert result.resolved and not result.abandoned
+    for table in ("loom.entity_edge_rows", "loom.entity_edges", "loom.entity_edge_memories"):
+        assert written[table] == [("acme", "bob")]
+
+
 @pytest.mark.parametrize("projection", ["entity_vectors", "entity_edges", "entity_triples"])
 async def test_a_replay_writes_nothing_for_a_row_that_no_longer_holds_its_value(
     projection, monkeypatch
@@ -184,7 +203,7 @@ async def test_a_triples_replay_retires_only_within_the_writers_scope(monkeypatc
     seen: list = []
 
     async def write_entity_triples(
-        input, results, *, ch, dedup_token, arrived_at, inserted_at, repaired, entity_map
+        input, results, *, ch, dedup_token, arrived_at, inserted_at, repaired
     ):
         seen.append(request_scope())
 
@@ -227,7 +246,7 @@ async def test_a_retry_an_admin_runs_replays_under_the_writers_scope(monkeypatch
     seen: list = []
 
     async def write_entity_triples(
-        input, results, *, ch, dedup_token, arrived_at, inserted_at, repaired, entity_map
+        input, results, *, ch, dedup_token, arrived_at, inserted_at, repaired
     ):
         seen.append(request_scope())
 
@@ -296,7 +315,7 @@ async def test_a_failed_interval_repair_replays_only_the_repair(monkeypatch) -> 
     from server.memory.app import projections
     from server.memory.app.projection_errors import TriplesRepairFailed, bulk_projection_payload
 
-    async def failing_repair(input, triples, *, ch, at):
+    async def failing_repair(input, triples, *, ch, at, rmap=None):
         raise RuntimeError("repair read timed out")
 
     monkeypatch.setattr(projections, "_repair_contradictory_triples", failing_repair)
@@ -310,7 +329,7 @@ async def test_a_failed_interval_repair_replays_only_the_repair(monkeypatch) -> 
     )
     results = [projections._BulkSetResult(**r) for r in failure.payload["results"]]
     with pytest.raises(TriplesRepairFailed) as raised:
-        await projections.write_entity_triples(write, results, ch=_GraphCH(), entity_map={})
+        await projections.write_entity_triples(write, results, ch=_GraphCH())
     inserted_at = raised.value.inserted_at
     # To the microsecond, as the rows' `seen_at` is: the replay reuses that instant.
     assert inserted_at == arrived
@@ -319,7 +338,7 @@ async def test_a_failed_interval_repair_replays_only_the_repair(monkeypatch) -> 
 
     repaired: list = []
 
-    async def repair(input, triples, *, ch, at):
+    async def repair(input, triples, *, ch, at, rmap=None):
         repaired.extend(
             (t["subject"], t["object"], t["last_seen"], t["seen_at"], at) for t in triples
         )
@@ -342,24 +361,17 @@ class _OpenCH(_GraphCH):
         return [{"subject": s, "relation": r, "object": o} for s, r, o in triples]
 
 
-async def test_a_repair_replay_resolves_names_as_the_write_did(monkeypatch) -> None:
-    # The write resolved `bob` to itself (resolution failed open) and inserted
-    # (alice, works_with, bob). If the replay resolved again and got `robert`, it
-    # would look for a triple that was never written and repair nothing.
+async def test_a_repair_replay_repairs_the_names_the_write_stored(monkeypatch) -> None:
+    # The write inserted (alice, works_with, bob) as written; its replay repairs that
+    # triple, not one named by a map.
     import json
 
     from server.memory.app import projections
     from server.memory.app.projection_errors import TriplesRepairFailed, bulk_projection_payload
 
-    answers = [{}, {"bob": "robert"}]
-
-    async def resolver(input, texts, *, ch):
-        return answers.pop(0) if answers else {"bob": "robert"}
-
-    async def failing_repair(input, triples, *, ch, at):
+    async def failing_repair(input, triples, *, ch, at, rmap=None):
         raise RuntimeError("repair read timed out")
 
-    monkeypatch.setattr(projections, "resolve_projection_entity_map", resolver)
     monkeypatch.setattr(projections, "_repair_contradictory_triples", failing_repair)
     failure = _graph_failure("entity_triples")
     write = projections.MemoryBulkSetInput(
@@ -374,7 +386,7 @@ async def test_a_repair_replay_resolves_names_as_the_write_did(monkeypatch) -> N
 
     repaired: list = []
 
-    async def repair(input, triples, *, ch, at):
+    async def repair(input, triples, *, ch, at, rmap=None):
         repaired.extend((t["subject"], t["object"]) for t in triples)
         return []
 
@@ -395,13 +407,13 @@ async def test_a_replay_finishes_the_closes_the_failed_repair_made(monkeypatch) 
 
     made = IntervalRepair("alice", "works_with", "carol", "bob", datetime(2026, 10, 1, 9))
 
-    async def close(input, triples, *, ch, at):
+    async def close(input, triples, *, ch, at, rmap=None):
         return [made]
 
     async def edges(input, repairs, *, ch):
         closed.extend(repairs)
 
-    async def retire(input, repairs, triple_memories, *, ch):
+    async def retire(input, repairs, triple_memories, *, ch, rmap=None):
         raise RuntimeError("retire down")
 
     closed: list = []
@@ -414,17 +426,17 @@ async def test_a_replay_finishes_the_closes_the_failed_repair_made(monkeypatch) 
     )
     results = [projections._BulkSetResult(**r) for r in failure.payload["results"]]
     with pytest.raises(TriplesRepairFailed) as raised:
-        await projections.write_entity_triples(write, results, ch=_GraphCH(), entity_map={})
+        await projections.write_entity_triples(write, results, ch=_GraphCH())
     failure.payload.update(
         json.loads(json.dumps(bulk_projection_payload(write, results, error=raised.value)))
     )
 
     retired: list = []
 
-    async def no_close(input, triples, *, ch, at):
+    async def no_close(input, triples, *, ch, at, rmap=None):
         raise AssertionError("a replay of recorded closes derives none")
 
-    async def retire_ok(input, repairs, triple_memories, *, ch):
+    async def retire_ok(input, repairs, triple_memories, *, ch, rmap=None):
         retired.extend(repairs)
 
     monkeypatch.setattr(projections, "_repair_contradictory_triples", no_close)
@@ -462,13 +474,13 @@ async def test_the_closes_a_failed_replay_made_are_finished_by_the_next(monkeypa
     failure.payload["triples_inserted_at"] = "2026-10-01T09:00:00"
     retired: list = []
 
-    async def close(input, triples, *, ch, at):
+    async def close(input, triples, *, ch, at, rmap=None):
         return [made]
 
     async def edges(input, repairs, *, ch):
         pass
 
-    async def retire(input, repairs, triple_memories, *, ch):
+    async def retire(input, repairs, triple_memories, *, ch, rmap=None):
         raise RuntimeError("retire down")
 
     monkeypatch.setattr(projections, "_repair_contradictory_triples", close)
@@ -478,10 +490,10 @@ async def test_the_closes_a_failed_replay_made_are_finished_by_the_next(monkeypa
     assert not (await retry_failures([failure], ch=ch))[0].resolved
     assert not any("status = 'resolved'" in sql for sql in ch.executed)
 
-    async def no_close(input, triples, *, ch, at):
+    async def no_close(input, triples, *, ch, at, rmap=None):
         raise AssertionError("the recorded closes are finished, not derived again")
 
-    async def retire_ok(input, repairs, triple_memories, *, ch):
+    async def retire_ok(input, repairs, triple_memories, *, ch, rmap=None):
         retired.extend(repairs)
 
     monkeypatch.setattr(projections, "_repair_contradictory_triples", no_close)
@@ -581,7 +593,9 @@ class _InsertFailsCH(_GraphCH):
 async def test_a_replayed_triples_insert_is_dated_at_the_write(monkeypatch) -> None:
     # W1 states london and its insert fails; W2 states paris later. A replay dated at
     # its own clock would key london after paris and close paris. It inserts the
-    # triples as seen when W1 arrived, and repairs them as of then.
+    # triples as seen when W1 arrived, and repairs them as of then. Their key links are
+    # seen when the replay lands them: dated at W1, one could land after a relink sweep
+    # that began later had passed the namespace, and no later sweep would read it.
     import json
     from datetime import datetime
 
@@ -596,22 +610,25 @@ async def test_a_replayed_triples_insert_is_dated_at_the_write(monkeypatch) -> N
     )
     results = [projections._BulkSetResult(**r) for r in failure.payload["results"]]
     with pytest.raises(Exception) as raised:
-        await projections.write_entity_triples(write, results, ch=_InsertFailsCH(), entity_map={})
+        await projections.write_entity_triples(write, results, ch=_InsertFailsCH())
     payload = json.loads(json.dumps(bulk_projection_payload(write, results, error=raised.value)))
     assert payload["triples_arrived_at"] == arrived.isoformat()
     # Nothing landed: the replay still inserts.
     assert "triples_inserted_at" not in payload
 
     inserted: list = []
+    linked: list = []
     repaired: list = []
 
     class _Recording(_GraphCH):
         async def insert(self, table, rows, settings=None):
             if table == "loom.entity_triples":
                 inserted.extend((r["object"], r["seen_at"], r["last_seen"]) for r in rows)
+            if table == "loom.entity_triple_memories":
+                linked.extend((r["object"], r["seen_at"]) for r in rows)
             await super().insert(table, rows, settings)
 
-    async def repair(input, triples, *, ch, at):
+    async def repair(input, triples, *, ch, at, rmap=None):
         repaired.append(at)
         return []
 
@@ -620,6 +637,7 @@ async def test_a_replayed_triples_insert_is_dated_at_the_write(monkeypatch) -> N
     failure.payload.update(payload)
     assert (await retry_failures([failure], ch=_Recording()))[0].resolved
     assert inserted == [("bob", arrived, arrived.replace(microsecond=0))]
+    assert linked == [("bob", datetime(2026, 10, 16))]
     assert repaired == [arrived]
 
 
@@ -632,24 +650,17 @@ class _KeyLinkFailsCH(_GraphCH):
         await super().insert(table, rows, settings)
 
 
-@pytest.mark.parametrize("resolved", [{}, {"bob": "robert"}])
-async def test_a_failed_triples_insert_replays_the_names_the_write_resolved(
-    monkeypatch, resolved
+@pytest.mark.parametrize("recorded_map", [None, {"bob": "robert"}])
+async def test_a_failed_triples_insert_replays_the_names_as_written(
+    monkeypatch, recorded_map
 ) -> None:
-    # The triples may have landed: the replay names them as the write did, even when
-    # the write resolved no name ({}), not as names resolve by the replay.
+    # The triples may have landed: the replay names them as the write stored them. A map
+    # an older build recorded with the failure is not read.
     import json
 
     from server.memory.app import projections
     from server.memory.app.projection_errors import bulk_projection_payload
 
-    def resolve_as(names):
-        async def resolve(input, entity_texts, *, ch):
-            return names
-
-        return resolve
-
-    monkeypatch.setattr(projections, "resolve_projection_entity_map", resolve_as(resolved))
     failure = _graph_failure("entity_triples")
     write = projections.MemoryBulkSetInput(
         org="o", namespace="n", agent="a", entries=failure.payload["entries"]
@@ -658,7 +669,9 @@ async def test_a_failed_triples_insert_replays_the_names_the_write_resolved(
     with pytest.raises(Exception) as raised:
         await projections.write_entity_triples(write, results, ch=_KeyLinkFailsCH())
     payload = json.loads(json.dumps(bulk_projection_payload(write, results, error=raised.value)))
-    assert payload["triples_entity_map"] == resolved
+    assert "triples_entity_map" not in payload
+    if recorded_map is not None:
+        payload["triples_entity_map"] = recorded_map
 
     objects: list = []
 
@@ -668,14 +681,13 @@ async def test_a_failed_triples_insert_replays_the_names_the_write_resolved(
                 objects.extend(r["object"] for r in rows)
             await super().insert(table, rows, settings)
 
-    async def repair(input, triples, *, ch, at):
+    async def repair(input, triples, *, ch, at, rmap=None):
         return []
 
     monkeypatch.setattr(projections, "_repair_contradictory_triples", repair)
-    monkeypatch.setattr(projections, "resolve_projection_entity_map", resolve_as({"bob": "bobby"}))
     failure.payload.update(payload)
     assert (await retry_failures([failure], ch=_Recording()))[0].resolved
-    assert objects == [resolved.get("bob", "bob")]
+    assert objects == ["bob"]
 
 
 async def test_an_insert_failure_recorded_without_its_arrival_replays_as_it_did(
@@ -690,7 +702,7 @@ async def test_an_insert_failure_recorded_without_its_arrival_replays_as_it_did(
     monkeypatch.setattr(projections, "naive_utc_now", lambda: now)
     repaired: list = []
 
-    async def repair(input, triples, *, ch, at):
+    async def repair(input, triples, *, ch, at, rmap=None):
         repaired.append(at)
         return []
 
@@ -1141,8 +1153,16 @@ async def test_a_restate_the_sweep_owed_is_finished_by_the_reconcile_replay(monk
         {"links": []},
         {"links": [["m", "sha", "a", "b"]], "close_ids": []},
         {"links": "m", "close_ids": []},
+        {"links": [], "close_ids": [], "kept": ["alice"], "named": {}},
+        {"links": [], "close_ids": [], "kept": {}, "named": {"m": "alice"}},
     ],
-    ids=["no-close-ids", "a-link-without-its-deleted-flag", "links-not-a-list"],
+    ids=[
+        "no-close-ids",
+        "a-link-without-its-deleted-flag",
+        "links-not-a-list",
+        "entity-lists-not-by-row",
+        "a-row-whose-entities-are-no-list",
+    ],
 )
 async def test_a_restore_payload_without_its_links_is_malformed(payload) -> None:
     """A restore replays the links and closes it records: a payload missing them is

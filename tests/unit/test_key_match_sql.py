@@ -5,8 +5,11 @@ splits it, and a key without whitespace reads as it did at the `_` split alone."
 
 from __future__ import annotations
 
+import math
+
 import pytest
 
+from server.core.label_scope import LabelScope
 from server.memory.app.search.key_match import key_match_query_stems, key_parts
 from server.memory.app.search.sql import (
     KEY_PARTS,
@@ -16,20 +19,27 @@ from server.memory.app.search.sql import (
 )
 from tests.unit.clickhouse_local import CLICKHOUSE, EMBEDDINGS, VECTOR, run
 
+# The plain label scope of the namespace the inputs name.
+_LABEL = LabelScope(targets=("n",))
+# The namespace names the key-match statements read, as the statements bind them here.
+_NAMES = "namespace = {ns:String}"
+
 pytestmark = pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
 
 
-def _row(session: str, key: str = "user_task_worktree", scope: str = "private") -> str:
+def _row(
+    session: str, key: str = "user_task_worktree", scope: str = "private", *, verified: int = 0
+) -> str:
     return (
         "INSERT INTO loom.memory_embeddings (org, namespace, agent, user_id, session_id,"
         " memory_key, memory_type, scope, content_excerpt, embedding, memory_key_embedding,"
-        " embedding_model, embedding_dim, version) VALUES ('o', 'n', 'a', 'u',"
+        " embedding_model, embedding_dim, version, verified) VALUES ('o', 'n', 'a', 'u',"
         f" '{session}', '{key}', 'semantic', '{scope}', 'the worktree', {VECTOR},"
-        f" {VECTOR}, 'm', 3072, 1)"
+        f" {VECTOR}, 'm', 3072, 1, {verified})"
     )
 
 
-_SQL = key_match_sql("e.org = {org:String} AND e.tombstoned_at IS NULL")
+_SQL = key_match_sql("e.org = {org:String} AND e.tombstoned_at IS NULL", _NAMES)
 
 
 def _params(**kw: int) -> dict[str, object]:
@@ -71,11 +81,11 @@ _SPACED = ("communication style", "user_communication_style")
 def test_a_key_with_whitespace_is_split_before_it_is_stemmed() -> None:
     setup = _setup(*(_row("s1", key) for key in _SPACED))
     params = {**_params(per_key=3, limit=10), "stems": key_match_query_stems("communication style")}
-    assert run(setup, key_match_precheck_sql(), params) == [{"any_key": 1}]
+    assert run(setup, key_match_precheck_sql(_NAMES), params) == [{"any_key": 1}]
     alone = _setup(_row("s1", "communication style"))
-    assert run(alone, key_match_precheck_sql(), params) == [{"any_key": 1}]
+    assert run(alone, key_match_precheck_sql(_NAMES), params) == [{"any_key": 1}]
     assert sorted(r["memory_key"] for r in run(setup, _SQL, params)) == sorted(_SPACED)
-    component = key_match_component_sql("e.org = {org:String} AND e.tombstoned_at IS NULL")
+    component = key_match_component_sql("e.org = {org:String} AND e.tombstoned_at IS NULL", _NAMES)
     rows = run(setup, component, {**params, "pool_keys": list(_SPACED)})
     assert sorted(r["memory_key"] for r in rows) == sorted(_SPACED)
 
@@ -130,12 +140,57 @@ def test_a_key_without_whitespace_reads_as_it_did_at_the_underscore_split(
     params = {**_params(per_key=3, limit=10), "stems": key_match_query_stems(query)}
     where = "e.org = {org:String} AND e.tombstoned_at IS NULL"
     statements = [
-        (key_match_precheck_sql(), params),
+        (key_match_precheck_sql(_NAMES), params),
         (_SQL, params),
-        (key_match_component_sql(where), {**params, "pool_keys": list(_KEYS)}),
+        (key_match_component_sql(where, _NAMES), {**params, "pool_keys": list(_KEYS)}),
     ]
     for sql, p in statements:
         before = sql.replace(KEY_PARTS, "splitByChar('_', lower(memory_key))")
         assert before != sql
         assert run([], sql, p, path=tmp_path) == run([], before, p, path=tmp_path)
     assert [r["memory_key"] for r in run([], _SQL, params, path=tmp_path)] == keys
+
+
+def test_a_key_is_weighed_by_its_stems_inverse_frequency_in_both_statements(tmp_path) -> None:
+    """Nine live keys; `path` is in one, `task` in four, `worktre` in two."""
+    run(_setup(*(_row(f"s{i % 3}", key) for i, key in enumerate(_KEYS))), "SELECT 1", path=tmp_path)
+    params = {**_params(per_key=1, limit=10), "stems": key_match_query_stems("task worktree path")}
+    path, task, worktre = math.log(1 + 9 / 1), math.log(1 + 9 / 4), math.log(1 + 9 / 2)
+    expected = {
+        "worktree_path": pytest.approx((path + worktre) / (path + task + worktre)),
+        "user_task_worktree": pytest.approx((task + worktre) / (path + task + worktre)),
+    }
+    wide = {r["memory_key"]: r["strength"] for r in run([], _SQL, params, path=tmp_path)}
+    component = key_match_component_sql("e.org = {org:String} AND e.tombstoned_at IS NULL", _NAMES)
+    pooled = run([], component, {**params, "pool_keys": list(_KEYS)}, path=tmp_path)
+    assert wide == expected
+    assert {r["memory_key"]: r["strength"] for r in pooled} == expected
+
+
+def test_both_statements_run_the_arms_own_where_under_reviewed_only() -> None:
+    """The arm's where-builder names columns of the alias `e`, and the component statement
+    reads a column list: a column the builder names and the list leaves out fails here."""
+    from server.memory.api.models_search import MemorySearchInput
+    from server.memory.app.search.sql import _key_match_where
+
+    setup = _setup(_row("s1", verified=1), _row("s2", "worktree_task_user"))
+    params = {**_params(per_key=3, limit=10), "model": "m"}
+    request = MemorySearchInput(org="o", namespace="n", query="q", reviewed_only=True)
+    where = " AND ".join(_key_match_where(request, params, _LABEL))
+    assert "e.verified = 1" in where
+    pool = {**params, "pool_keys": ["user_task_worktree", "worktree_task_user"]}
+    assert [r["memory_key"] for r in run(setup, key_match_sql(where, _NAMES), params)] == [
+        "user_task_worktree"
+    ]
+    assert [r["memory_key"] for r in run(setup, key_match_component_sql(where, _NAMES), pool)] == [
+        "user_task_worktree"
+    ]
+    # without the field both keys are scored: the predicate did the narrowing
+    plain = " AND ".join(
+        _key_match_where(request.model_copy(update={"reviewed_only": False}), params, _LABEL)
+    )
+    both = ["user_task_worktree", "worktree_task_user"]
+    assert [r["memory_key"] for r in run(setup, key_match_sql(plain, _NAMES), params)] == both
+    assert [
+        r["memory_key"] for r in run(setup, key_match_component_sql(plain, _NAMES), pool)
+    ] == both

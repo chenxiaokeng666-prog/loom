@@ -5,16 +5,22 @@
     make schema-check     # python -m scripts.ops.dump_schema --check (CI)
 
 Run it against a fresh ClickHouse of the release CI runs, the latest (see
-`dev/ci_start_clickhouse.sh`), after `loom migrate`: the dump is what that
-server prints, so another release, a server without the `Quantized` codec, or
-a database that holds rebuild twins dumps differently. `--check` names the
-release it dumped from, so a new release that prints DDL differently is told
-from a schema change.
+`dev/ci_start_clickhouse.sh`), after `loom migrate` under the ClickHouse
+authority: the dump is what that server prints, so another release, a server
+without the `Quantized` codec, a database that holds rebuild twins, or one
+migrated under the Postgres authority (whose `partition_layout.UNPARTITIONED`
+tables have no `PARTITION BY`) dumps differently. `--check` names the release
+it dumped from, so a new release that prints DDL differently is told from a
+schema change.
 
 It connects with the `LOOM_CH_*` settings `loom migrate` uses. The dump is
 built in full before anything is written: a failed dump leaves the file as it
 was, and `--check` never writes. Internal tables (`_migrations`, leading `_`
-or `.` names) and `vector_similarity` indexes added by hand are left out.
+or `.` names) and `vector_similarity` indexes added by hand are left out; the
+ones the migrations declare, on the index tables (`vector_index_ddl.INDEX_TABLES`),
+are dumped. A database migrated at a vector width other than the default
+`LOOM_EMBEDDING_DIM` is refused: the file records the default width, and a `.env`
+made from `.env.example` sets another.
 """
 
 from __future__ import annotations
@@ -33,6 +39,7 @@ if (_ROOT := str(Path(__file__).resolve().parents[2])) not in sys.path:  # run a
 
 from scripts.codegen.common import ROOT, GeneratedFile
 from server.core.ch_names import SCHEMA, TELEMETRY, logical, physical, unqualify
+from server.core.schema.vector_index_ddl import is_declared_index
 
 # The dump names the aliases the migrations are written against, whatever
 # LOOM_CH_DATABASE and LOOM_CH_TELEMETRY_DATABASE call them on the server.
@@ -40,6 +47,8 @@ DATABASE = SCHEMA
 DATABASES = (SCHEMA, TELEMETRY)
 TARGET = GeneratedFile(ROOT / "schemas" / "schema.sql", "make schema-dump")
 DIFF_LINES = 40
+# The width a coded vector column or a declared vector index prints.
+_WIDTH_RE = re.compile(r"(?:Quantized\('\w+'|vector_similarity\('\w+', '\w+'), (\d+)")
 
 
 def list_objects(client: Any) -> tuple[list[str], list[str], list[str]]:
@@ -65,11 +74,21 @@ _VECTOR_INDEX_RE = re.compile(
 )
 
 
+_CREATED_TABLE_RE = re.compile(r"^CREATE\s+TABLE\s+(?:`?\w+`?\.)?`?(\w+)`?", re.IGNORECASE)
+
+
 def strip_runtime_indexes(ddl: str) -> str:
-    """`ddl` without `vector_similarity` index lines, and without the comma a
-    removed last item leaves. No migration declares one; a deployment that adds
-    one by hand still dumps the migrated schema."""
-    lines = [ln for ln in ddl.splitlines() if not _VECTOR_INDEX_RE.match(ln)]
+    """`ddl` without the `vector_similarity` index lines no migration declares,
+    and without the comma a removed last item leaves: a deployment that adds
+    one by hand still dumps the migrated schema. The index a migration declares
+    (`server/core/schema/vector_index_ddl.py`) stays."""
+    created = _CREATED_TABLE_RE.match(ddl)
+    table = created.group(1) if created else ""
+    lines = [
+        ln
+        for ln in ddl.splitlines()
+        if not _VECTOR_INDEX_RE.match(ln) or is_declared_index(table, ln)
+    ]
     out: list[str] = []
     for i, ln in enumerate(lines):
         nxt = lines[i + 1].lstrip() if i + 1 < len(lines) else ""
@@ -168,6 +187,18 @@ def diff_head(target: GeneratedFile, fresh: str, limit: int = DIFF_LINES) -> str
     return "".join(itertools.islice(lines, limit))
 
 
+def default_width() -> int:
+    """The catalog's `embedding_dim`, the width the file records."""
+    from server.settings.catalog import ProviderSettings
+
+    return int(ProviderSettings.model_fields["embedding_dim"].default)
+
+
+def other_widths(text: str, default: int) -> list[int]:
+    """The vector widths the dump prints other than `default`."""
+    return sorted({int(w) for w in _WIDTH_RE.findall(text)} - {default})
+
+
 def build() -> tuple[str, str]:
     """The dump, and the ClickHouse release that printed it."""
     from server.core.schema.migrate import client
@@ -191,6 +222,15 @@ def main(argv: list[str] | None = None) -> int:
         text, version = build()
     except Exception as e:  # noqa: BLE001 - any failure is a failed dump, reported as one
         print(f"schema dump failed: {e}", file=sys.stderr)
+        return 1
+    default = default_width()
+    if widths := other_widths(text, default):
+        print(
+            f"schema dump refused: the database's vectors are"
+            f" {', '.join(map(str, widths))} wide, not {default}:"
+            f" migrate a fresh ClickHouse with LOOM_EMBEDDING_DIM={default}",
+            file=sys.stderr,
+        )
         return 1
     if not args.check and target.is_current(text):
         print(f"{target.display} is current")

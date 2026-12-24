@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import pytest
@@ -56,8 +56,15 @@ def store(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         }
 
     async def source_reasons(
-        org: str, namespace: str, defs: list[Any], *, strong: bool, max_value_chars: int
+        org: str,
+        namespace: str,
+        defs: list[Any],
+        *,
+        strong: bool,
+        max_value_chars: int,
+        reviewed: dict[str, bool] | None,
     ) -> dict[str, Any]:
+        assert reviewed is None  # a search without `reviewed_only` asks for no review fact
         assert strong is False  # the search path reads without sequential consistency
         state["checked"].append(sorted(d.memory_key for d in defs))
         return {d.memory_key: state["lapsed"].get(d.memory_key) for d in defs}
@@ -84,7 +91,7 @@ async def test_a_governed_hit_carries_and_notes_the_shared_copy_it_serves(
     row = {**_row("definition/arr", "ARR"), "version": 41}
     store["rows"] = [row]
     notes: Notes = {}
-    token = read_receipts._notes.set(notes)
+    token = read_receipts._notes.set(read_receipts._Bag(notes))
     try:
         leg = await term_leg._read("o", "n", "what is ARR", set(), None, "m")
     finally:
@@ -108,7 +115,7 @@ async def test_a_later_page_notes_the_copy_its_check_read(store: dict[str, Any])
     [parked] = (await term_leg._read("o", "n", "what is ARR", set(), None, "m")).hits
     row["version"] = 43  # promoted again with the same text
     notes: Notes = {}
-    token = read_receipts._notes.set(notes)
+    token = read_receipts._notes.set(read_receipts._Bag(notes))
     try:
         [served] = await term_leg.refresh_parked("o", "n", "what is ARR", [parked], whole=False)
     finally:
@@ -158,6 +165,18 @@ async def test_a_name_two_hold_goes_to_the_latest_promotion(store: dict[str, Any
     assert await _keys("annual revenue") == ("complete", ["definition/old"])
 
 
+async def test_named_definitions_list_the_names_each_keeps(store: dict[str, Any]) -> None:
+    """Fails when a definition is listed with a name a later promotion took from it, so
+    knowledge.search's glossary would search it."""
+    store["rows"] = [
+        _row("definition/new", "ARR", age_days=1),
+        _row("definition/old", "Annual revenue", ["ARR", "AR rate"], age_days=5),
+    ]
+    named = await term_leg.named_definitions("o", "n", "annual revenue")
+    assert [d.memory_key for d in named.definitions] == ["definition/old"]
+    assert named.names == {"definition/old": ["Annual revenue", "AR rate"]}
+
+
 async def test_a_copy_not_promoted_from_its_namespace_wide_row_is_not_served(
     store: dict[str, Any],
 ) -> None:
@@ -185,13 +204,15 @@ def _input(**over: Any) -> MemorySearchInput:
         {"memory_type": "decision"},
         {"tags": ["x"]},
         {"category": "c"},
-        {"as_of": NOW},
         {"min_body_chars": 10},
         {"recent_first": 2},
         {"anchor_first": 1},
         {"legs": ["sessions"]},
         {"page": "p1"},
         {"query": "what is \ud800"},
+        # A governed hit is a shared copy, which no date check can date.
+        {"since": datetime(2026, 11, 2, tzinfo=UTC)},
+        {"until": datetime(2026, 11, 9, tzinfo=UTC)},
     ],
 )
 def test_a_field_asking_for_other_rows_turns_the_leg_off(over: dict[str, Any]) -> None:
@@ -314,20 +335,16 @@ def test_loom_search_keeps_governed_hits_first_through_its_floors() -> None:
 
 
 def test_governed_hits_count_within_the_tracker_verdicts_memory_cap() -> None:
-    from server.memory.app.loom_search.answer_first import _restore_governed
+    from server.memory.app.loom_search.answer_first import HELD_BACK, _restore_governed
     from server.tracker.domain.defect_answer import VERDICT_MEMORY_MAX
 
     governed = [{"memory_key": f"definition/{i}", "governed": True} for i in range(2)]
     rest = [{"memory_key": f"r{i}"} for i in range(VERDICT_MEMORY_MAX)]
-    payload = {
-        "tracker": {"verdict": "duplicate"},
-        "memory": {"results": rest},
-        "withheld": {"reason": "tracker_verdict_leads"},
-    }
+    payload = {"tracker": {"verdict": "duplicate"}, "memory": {"results": rest}}
     _restore_governed(payload, governed)
     keys = [h["memory_key"] for h in payload["memory"]["results"]]
     assert keys[:2] == ["definition/0", "definition/1"] and len(keys) == VERDICT_MEMORY_MAX
-    assert payload["withheld"]["memory"] == 2
+    assert payload[HELD_BACK] == {"memory": {"tracker_verdict_leads": 2}}
 
 
 def test_a_merged_decision_never_goes_above_a_governed_hit() -> None:
@@ -577,7 +594,7 @@ async def test_a_parked_governed_hit_stays_governed_and_reads_no_tags(
     _, tail = term_leg.merge(
         [_hit("a", 0.5)], [_governed("definition/x"), _governed("definition/y")], [], "n", 1
     )
-    page = [search_pages.unparked(search_pages._parked(h)) for h in tail]
+    page = [search_pages.unparked(search_pages.parked_row(h)) for h in tail]
     assert [(h.memory_key, h.governed) for h in page if h] == [
         ("definition/y", True),
         ("a", None),
@@ -588,7 +605,7 @@ async def test_a_parked_governed_hit_stays_governed_and_reads_no_tags(
 
 
 def test_the_verdict_cap_holds_when_the_verdict_cut_nothing() -> None:
-    from server.memory.app.loom_search.answer_first import _restore_governed
+    from server.memory.app.loom_search.answer_first import HELD_BACK, _restore_governed
     from server.tracker.domain.defect_answer import VERDICT_MEMORY_MAX
 
     governed = [{"memory_key": f"definition/{i}", "governed": True} for i in range(2)]
@@ -596,7 +613,7 @@ def test_the_verdict_cap_holds_when_the_verdict_cut_nothing() -> None:
     payload: dict[str, Any] = {"tracker": {"verdict": "new"}, "memory": {"results": rest}}
     _restore_governed(payload, governed)
     assert len(payload["memory"]["results"]) == VERDICT_MEMORY_MAX
-    assert payload["withheld"] == {"memory": 1, "reason": "tracker_verdict_leads"}
+    assert payload[HELD_BACK] == {"memory": {"tracker_verdict_leads": 1}}
 
 
 async def test_whole_bodies_serve_a_long_definition_whole(store: dict[str, Any]) -> None:
@@ -735,7 +752,7 @@ async def test_a_parked_definition_must_still_be_governed_for_its_query(
     async def clear(*args: Any) -> list[bool]:
         return [False] * len(args[-1])
 
-    monkeypatch.setattr(output, "_stale_flags", clear)
+    monkeypatch.setattr(output.pg_validation, "stale_flags", clear)
     monkeypatch.setattr(output, "withheld_definition_flags", clear)
     hits, next_offset, dropped = await output._parked_slice(_input(top_k=1), page, 0, {"n"})
     assert [h.memory_key for h in hits] == ([] if lapse else ["definition/arr"])
@@ -791,7 +808,7 @@ async def test_governed_pages_apply_the_requested_bodies_and_budget(
         return await task
 
     monkeypatch.setattr(search_pages, "load_page", load)
-    monkeypatch.setattr(output, "_stale_flags", clear)
+    monkeypatch.setattr(output.pg_validation, "stale_flags", clear)
     monkeypatch.setattr(output, "withheld_definition_flags", clear)
     monkeypatch.setattr(term_leg, "outcome", finish_read)
     for budget in (200, 4000):
@@ -944,13 +961,14 @@ async def test_parked_oversized_source_is_not_hydrated_by_the_shared_label_check
     governed_first: bool,
 ) -> None:
     from server.memory.app import definitions, search_pages
-    from server.memory.app.search import output
+    from server.memory.app.search import guidance, output
     from server.memory.store import reads
 
     store["rows"] = [_row("definition/arr", "ARR")]
     leg = await term_leg._read("o", "n", "what is ARR", set(), None, "m")
     ordinary = _hit("definition/ordinary", 0.5)
     ordinary.namespace = "n"
+    ordinary.version = 1
     ordinary._row_identity = ("_shared", "-", "-")
     tail = [leg.hits[0], ordinary] if governed_first else [ordinary, leg.hits[0]]
     page = json.loads(
@@ -994,11 +1012,17 @@ async def test_parked_oversized_source_is_not_hydrated_by_the_shared_label_check
     async def fresh(*args: Any) -> list[bool]:
         return [False] * len(args[-1])
 
+    async def shared_heads(
+        org: str, keys: list[tuple[str, str]]
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        return {key: {"version": 1} for key in keys}
+
+    monkeypatch.setattr(guidance, "shared_guidance_heads", shared_heads)
     monkeypatch.setattr(reads.pg, "enabled", lambda: True)
     monkeypatch.setattr(reads.pg_memory, "heads_for_identity", heads)
     monkeypatch.setattr(reads, "_hydrate", hydrate)
     monkeypatch.setattr(term_leg, "source_reasons", definitions.source_reasons)
-    monkeypatch.setattr(output, "_stale_flags", fresh)
+    monkeypatch.setattr(output.pg_validation, "stale_flags", fresh)
     hits, next_offset, dropped = await output._parked_slice(_input(top_k=2), page, 0, {"n"})
     assert "definition/arr" not in hydrated
     assert "definition/ordinary" in hydrated

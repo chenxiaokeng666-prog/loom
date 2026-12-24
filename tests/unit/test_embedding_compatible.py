@@ -139,3 +139,55 @@ def test_environment_factory_selects_compatible_endpoint(monkeypatch):
     assert isinstance(result, compatible.CompatibleEmbedder)
     assert result.dim == 2
     assert result._send_dimensions is True
+
+
+@pytest.mark.asyncio
+async def test_a_served_compatible_endpoint_needs_no_key_and_sends_no_authorization(monkeypatch):
+    """The endpoint is the operator's: with LOOM_EMBEDDING_API_KEY unset the served
+    embedder is the endpoint's own, not a fake and not a refusal, and its requests carry
+    no Authorization header."""
+    from server.embedding import embedder as served
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "embedding_provider", "compatible")
+    monkeypatch.setattr(settings, "embedding_model", "vendor/custom-embedding")
+    monkeypatch.setattr(settings, "embedding_base_url", "https://embedding.example/v1")
+    monkeypatch.setattr(settings, "embedding_dim", 2)
+    monkeypatch.delenv("LOOM_EMBEDDING_API_KEY", raising=False)
+    monkeypatch.setattr(served.gateway, "keyless", lambda: False)
+    served.reset()
+    seen = []
+
+    async def handler(request):
+        seen.append(request.headers.get("authorization"))
+        return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1, 0]}]})
+
+    try:
+        assert served.no_semantic_embedder() is False
+        result = served.get_embedder()
+        assert isinstance(result, compatible.CompatibleEmbedder)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            monkeypatch.setattr(compatible, "get_model_client", lambda: client)
+            assert await result.embed_many(["first"]) == [[1, 0]]
+    finally:
+        served.reset()
+    assert seen == [None]
+
+
+@pytest.mark.asyncio
+async def test_reports_the_usage_block_a_response_carries(monkeypatch):
+    reported = []
+    monkeypatch.setattr(compatible, "report_embed", lambda m, t: reported.append((m, t)))
+    usage = [{"prompt_tokens": 7, "total_tokens": 7}, None]
+
+    async def handler(request):
+        body = {"data": [{"index": 0, "embedding": [1, 0]}]}
+        if (block := usage.pop(0)) is not None:
+            body["usage"] = block
+        return httpx.Response(200, json=body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        monkeypatch.setattr(compatible, "get_model_client", lambda: client)
+        await embedder().embed_many(["first"])
+        await embedder().embed_many(["second"])  # no usage block: nothing to report
+    assert reported == [("vendor/custom-embedding", 7)]

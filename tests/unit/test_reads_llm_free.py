@@ -282,9 +282,10 @@ async def test_a_read_runs_only_the_reranker_its_request_names(
 async def test_a_code_search_named_llm_reranker_keeps_the_fused_order(
     llm_attempts, monkeypatch
 ) -> None:
-    # Memory search drops builtin:openai before reranking; code search reaches rerank()
-    # with a request-named one, so the gate there is what keeps it from the model.
-    from server.memory.app.rerank import RerankCandidate, rerank
+    # Memory search drops builtin:openai before reranking; code search reaches
+    # rerank_outcome() with a request-named one, so the gate there is what keeps it from
+    # the model.
+    from server.memory.app.rerank import RerankCandidate, rerank_outcome
 
     candidates = [
         RerankCandidate(
@@ -297,10 +298,11 @@ async def test_a_code_search_named_llm_reranker_keeps_the_fused_order(
         for i in range(2)
     ]
     with _serving(_op("code.search"), monkeypatch):
-        out = await rerank(
-            endpoint="builtin:openai", prompt_template="", query="q", candidates=candidates
+        out = await rerank_outcome(
+            endpoint="builtin:openai", prompt_template="", query="q", candidates=candidates, org="o"
         )
-    assert out is candidates and llm_attempts == []
+    assert (out.state, out.reason) == ("skipped", "not_configured")
+    assert out.ordered is candidates and llm_attempts == []
 
 
 def test_a_code_search_runs_no_default_reranker(monkeypatch) -> None:
@@ -340,6 +342,12 @@ async def test_a_read_embeds_its_query_once(search_env, monkeypatch) -> None:
     query = "how many siblings do I have"
     await _run(search_env, query=query)
     assert len(set(embedded)) > 1  # off the setting: the query and its phrases
+    # A pack's read is LLM-free without the setting: it embeds no phrase.
+    embedded.clear()
+    await handle_context_pack(
+        ContextPackInput(org="o", namespace="ns", agent="a", query=query, mode="task")
+    )
+    assert embedded and not [t for t in embedded if t.startswith("has a ")]
     for name, call in (
         ("memory.search", lambda: _run(search_env, query=query)),
         (
@@ -355,16 +363,16 @@ async def test_a_read_embeds_its_query_once(search_env, monkeypatch) -> None:
         assert set(embedded) == {query}, name
 
 
-def test_the_other_planes_read_the_mark(monkeypatch) -> None:
+async def test_the_other_planes_read_the_mark(monkeypatch) -> None:
     from server.code.app.search_legs import llm_legs_off
     from server.memory.api.models_search import MemorySearchInput
-    from server.memory.app.search.query_spelling import _lookup_key
+    from server.memory.app.search.query_spelling import _lookup_for
 
     search = MemorySearchInput(org="o", namespace="ns", query="DataLakeCatalog sizes")
-    assert llm_legs_off("auto") is False and _lookup_key(search, "m") is not None
+    assert llm_legs_off("auto") is False and await _lookup_for(search, "m") is not None
     with _serving(_op("code.search"), monkeypatch):
         assert llm_legs_off("auto") is True  # HyDE and model-named concept expansion
-        assert _lookup_key(search, "m") is None  # no spelling-fix embedding
+        assert await _lookup_for(search, "m") is None  # no spelling-fix embedding
 
 
 async def test_the_tracker_and_bisect_model_steps_keep_their_deterministic_answer(
@@ -396,7 +404,7 @@ async def test_the_tracker_and_bisect_model_steps_keep_their_deterministic_answe
         assert await dupcheck._rerank_call(SimpleNamespace(title="t", body="b"), [{"k": 1}]) is None
         out = await dupcheck_answer.judge_uncertain(src, draft, run, related, object())
         assert out is related and judged == []
-        ranked, info = await bisect_fusion.rerank_stage(pool, text="crash", force=True)
+        ranked, info = await bisect_fusion.rerank_stage(pool, text="crash", force=True, carried=())
         assert ranked is pool and info == {}
 
 
@@ -408,7 +416,12 @@ def test_a_marked_code_search_has_its_own_memo_entry(monkeypatch) -> None:
 
     def key() -> str:
         return search_memo.key_for(
-            search, embedding_model="m", rerank="", token_budget=1000, recent_dirs=[]
+            search,
+            embedding_model="m",
+            rerank="",
+            token_budget=1000,
+            recent_dirs=[],
+            thresholds=(0.3, 0.2, 0.6),
         )
 
     unmarked = key()
@@ -464,7 +477,7 @@ async def test_both_transports_record_search_quality_inside_the_reads_mark(monke
             rl_ns="ns",
             rl_org="o",
         )
-        mcp_outcome._record_success_telemetry(mcp_call, object(), 1)  # never raises
+        mcp_outcome._record_success_telemetry(mcp_call, object())  # never raises
         assert marks == [on, on]
 
 
@@ -496,7 +509,7 @@ async def test_off_the_setting_the_model_steps_that_need_results_reach_the_model
         from server.tracker.domain.bisect import Candidate
 
         pool = [Candidate(pr_number=1, title="t", author="a", merged_at="", minor_version="")]
-        await bisect_fusion.rerank_stage(pool, text="crash", force=True)
+        await bisect_fusion.rerank_stage(pool, text="crash", force=True, carried=())
     assert asked == ["client", "client"]
 
     from server.tracker.app import dup_judge

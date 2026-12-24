@@ -16,25 +16,48 @@ import itertools
 import json
 import logging
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable
-from dataclasses import asdict, dataclass, field
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Iterator
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 import httpx
+import pydantic
 
-from server.assistant.api.models import AssistantCitation
-from server.assistant.app import agent, citations, evidence, service
+from server.assistant.api.models import (
+    NO_OPTIONS,
+    NOT_CHECKED_MAX,
+    AskOptions,
+    AssistantCitation,
+    AssistantCompletion,
+    AssistantHistoryUsed,
+    AssistantMessage,
+    AssistantNotChecked,
+)
+from server.assistant.app import (
+    agent,
+    citation_rows,
+    citations,
+    completion,
+    evidence,
+    ledger_facts,
+    outcomes,
+    service,
+    turn_keys,
+)
 from server.assistant.domain.limits import MAX_HISTORY, MAX_MESSAGE_CHARS
-from server.assistant.domain.steps import steps_of
+from server.assistant.domain.searched import coverage_union, searched
+from server.assistant.domain.steps import host_step, step_of
 from server.assistant.domain.support import UNCHECKED
-from server.auth import fail_closed, sharing
+from server.auth import fail_closed, reach, sharing
 from server.auth.answer_tokens import ANSWER_JTI_PREFIX, is_answer_token
 from server.auth.authz import CachedGate, check_authorized
+from server.auth.context import principal_of
+from server.auth.default_namespace import auth_off_subject
 from server.auth.delegation import delegate
 from server.auth.directory import directory
-from server.auth.jwt import AuthInfo, new_jti
+from server.auth.jwt import AuthInfo, mint_token, new_jti
 from server.auth.session_protection import protected_for
-from server.core import request_tail, request_work, shielded
+from server.core import request_tail, request_work, shielded, tenant_slots
 from server.core.ch import set_query_tag
 from server.core.diagnostics import private_work
 from server.core.errors import (
@@ -48,13 +71,18 @@ from server.core.errors import (
     RateLimitedError,
     ValidationError,
     classified,
+    unverified_class,
 )
+from server.core.listed_names import quoted_name
+from server.core.read_envelope import Coverage
 from server.identity.domain.read_scope import request_read_narrowed
 from server.knowledge.app import source_access
 from server.llm.customer import ModelCallsDisabled, switched_off
+from server.observability import metrics
 from server.observability.budget import operation_over_share
 from server.observability.consumer import ASSISTANT_CONSUMER
 from server.observability.run_context import set_ledger_run
+from server.observability.traffic_class import current_traffic_class
 from server.operations.base import Role
 from server.settings import settings
 
@@ -82,14 +110,49 @@ class Ticket:
     # The delegated token stays out of logs and assertion representations.
     token: str = field(repr=False)
     slot: int
-    # Caller-credential context (`asker_line`) in the native run's system message,
-    # before the supplied history.
+    # Caller-credential context (`asker_line`), which opens the native run's final user
+    # message, after the cached prefix.
     asker: str
     mirrored: bool = False
+    # Whether its token reads the namespace's mirrors: a `mirrored` answer under the
+    # caller's session protection (`answer_token`).
+    reads_mirrors: bool = False
+    # The request work bag current when the answer opened (the op's, or the chat route's
+    # row's), which its ledger facts go to (`ledger_facts.record`).
+    work: request_work.RequestWork | None = field(default=None, repr=False)
+    # The `perf_counter()` the request arrived at, which its queue time counts from: taken
+    # when the answer opens, since its stream may run in another task.
+    received: float = field(default_factory=time.perf_counter)
+    # The `perf_counter()` the answer opened at, the end of `open_answer`, which its first
+    # step's time counts from.
+    opened: float = field(default_factory=time.perf_counter)
+    # The answer's id, minted when it opens: its turn key's lease names it.
+    run_id: str = field(default_factory=agent.new_run_id)
+    # Its request's turn key (`turn_keys.claim`); a claim of no key by default.
+    turn: turn_keys.TurnClaim = field(default_factory=turn_keys.TurnClaim, repr=False)
+    # Set once a whole answer's response holds its slot until its turn key ends (`_ended`):
+    # the lease renewed through the response's tail stays inside an answer slot.
+    slot_held_by_response: bool = False
+    # Who the answer reads as: the caller's principal set digest (`principal_of`), from
+    # which its token is delegated. It keys the catalogue the process keeps for the
+    # answer's reads, so every ticket names it.
+    reader_digest: str = field(kw_only=True)
 
     def release(self) -> None:
-        """Give the answer's slot back; a second call does nothing."""
+        """Give the answer's slot back unless its response holds it
+        (`slot_held_by_response`), which gives it back with `give_back_slot`; a second
+        call does nothing."""
+        if not self.slot_held_by_response:
+            self.give_back_slot()
+
+    def give_back_slot(self) -> None:
+        """Give the answer's slot back, whoever holds it; a second call does nothing."""
         _give_back(self.org, self.namespace, self.slot)
+
+    async def end_turn(self) -> None:
+        """Release the turn key without a marker; after the answer completed, or a
+        second time, it does nothing."""
+        await turn_keys.settle(self.turn, completed=False, run_id=self.run_id)
 
 
 @dataclass
@@ -108,17 +171,43 @@ class Answer:
     support: str = UNCHECKED
     # The op and LOOM_* names it wrote that the build neither serves nor documents.
     unknown_names: list[str] = field(default_factory=list)
+    # What its searches covered, from the receipts it held when its tool loop ended.
+    searched: list[str] = field(default_factory=list)
+    coverage: Coverage | None = None
+    # The request's id, set when the answer opens, and its wait from arrival to the
+    # answer's start, set when its loop starts.
+    request_id: str = ""
+    queue_ms: int = 0
+    # Whether the answer was asked to finish from what it holds before a hard budget, and
+    # the calls it asked for after that, which were not sent.
+    wrapped_up: bool = False
+    not_checked: list[AssistantNotChecked] = field(default_factory=list)
+    # How the answer ran (`completion.build`), set once its checks pass.
+    completion: AssistantCompletion | None = None
+    # The request's options this build does not read, which its last event names.
+    ignored_args: list[str] = field(default_factory=list)
+    # What the answer did with the caller's earlier messages to fit its history budget.
+    history_used: AssistantHistoryUsed = field(default_factory=AssistantHistoryUsed)
 
 
-def admitted_messages(messages: Any) -> list[dict[str, str]]:
-    """The caller's `user` and `assistant` messages as text, in order. A `system`
-    message would override the agent's instructions and a tool message is the native runtime's
-    own, so both are dropped, as are files and images; the last message is the
-    question."""
-    if not isinstance(messages, list) or len(messages) > _MAX_MESSAGES:
+def admitted_messages(messages: Any) -> list[dict[str, Any]]:
+    """The caller's `user` and `assistant` messages as text, in order, each with its
+    `name` and `speaker` labels (`AssistantMessage`, the speaker filled by role when the
+    caller set none). A `system` message would override the agent's instructions and a
+    tool message is the native runtime's own, so both are dropped, as are files, images
+    and a message with no text, none of which `history_used` counts; the last message is
+    the question. More messages than a request carries, an earlier one over its length,
+    or labels `AssistantMessage` refuses are the caller's `history_invalid`, named by the
+    message's index in `messages`."""
+    if not isinstance(messages, list):
         raise ValidationError(f"messages must be a list of at most {_MAX_MESSAGES}")
-    kept: list[dict[str, str]] = []
-    for m in messages:
+    if len(messages) > _MAX_MESSAGES:
+        raise ValidationError(
+            f"messages must be a list of at most {_MAX_MESSAGES}", reason="history_invalid"
+        )
+    # Each kept message with its index in `messages`, which an error names.
+    kept: list[tuple[int, dict[str, Any]]] = []
+    for i, m in enumerate(messages):
         if not isinstance(m, dict) or m.get("role") not in ("user", "assistant"):
             continue
         content = m.get("content")
@@ -129,12 +218,69 @@ def admitted_messages(messages: Any) -> list[dict[str, str]]:
                 if isinstance(p, dict) and p.get("type") == "text"
             )
         if isinstance(content, str) and content.strip():
-            if len(content) > MAX_MESSAGE_CHARS:
-                raise ValidationError(f"a message is at most {MAX_MESSAGE_CHARS} characters")
-            kept.append({"role": str(m["role"]), "content": content})
-    if not kept or kept[-1]["role"] != "user":
-        raise ValidationError("the last message must be the caller's question")
-    return kept
+            labels = {k: m[k] for k in ("name", "speaker") if m.get(k) is not None}
+            kept.append((i, {"role": m["role"], "content": content, **labels}))
+    over = [i for i, m in kept if len(m["content"]) > MAX_MESSAGE_CHARS]
+    if over and over[-1] == kept[-1][0] and kept[-1][1]["role"] == "user":
+        raise ValidationError(
+            f"the question is at most {MAX_MESSAGE_CHARS} characters", reason="question_too_long"
+        )
+    if over:
+        raise ValidationError(
+            f"messages.{over[0]}: a message is at most {MAX_MESSAGE_CHARS} characters",
+            reason="history_invalid",
+        )
+    if not kept or kept[-1][1]["role"] != "user":
+        raise ValidationError("send the question as the last message, with role user and some text")
+    return [_labelled(i, m) for i, m in kept]
+
+
+def _labelled(index: int, message: dict[str, Any]) -> dict[str, Any]:
+    """`message`, at `index` in the caller's messages, as `AssistantMessage` reads it;
+    `history_invalid` names that index and the first label it refuses."""
+    try:
+        return AssistantMessage.model_validate(message).model_dump()
+    except pydantic.ValidationError as e:
+        first = e.errors()[0]
+        where = ".".join(str(part) for part in ("messages", index, *first["loc"]))
+        raise ValidationError(f"{where}: {first['msg']}", reason="history_invalid") from e
+
+
+def caller(auth: AuthInfo | None, org: str = "") -> AuthInfo:
+    """Who an answer acts for: the presented token's principal, or with auth off the
+    server's single user (`single_user`), in the asked `org` (the sign-up org where the
+    request names none, as on the chat route)."""
+    if auth is not None:
+        return auth
+    if settings.auth_actually_required():
+        raise AuthInsufficientError(
+            "the assistant answers as its caller: present a token", reason="no_read"
+        )
+    return AuthInfo(
+        subject=auth_off_subject(),
+        org=org or settings.self_signup_org,
+        namespaces=("*",),
+        roles=(Role.ADMIN,),
+        is_service_account=False,
+    )
+
+
+def single_user(auth: AuthInfo) -> bool:
+    """Whether `auth` is the auth-off single user `caller` stands in for, not a presented
+    token: every verified token has an id (`jwt.token_id_of`)."""
+    return not auth.token_id and not settings.auth_actually_required()
+
+
+def _answer_claims(auth: AuthInfo, org: str, namespace: str) -> AuthInfo:
+    """The single user's answer token as the gate reads it: `viewer` on the namespace
+    alone, in `org`, scoped so a grant above viewer never raises it (`authz`)."""
+    return replace(
+        auth,
+        org=org,
+        namespaces=(namespace,),
+        roles=(Role.VIEWER,),
+        ns_roles=((namespace, Role.VIEWER.name.lower()),),
+    )
 
 
 def refuse_org_wide(auth: AuthInfo) -> None:
@@ -153,14 +299,30 @@ def refuse_self_call(auth: AuthInfo) -> None:
         raise AssistantSelfCallError("an assistant answer's token cannot ask the assistant")
 
 
-async def authorize(auth: AuthInfo, org: str, namespace: str) -> None:
+async def authorize(auth: AuthInfo, org: str, namespace: str, *, audience_header: str = "") -> None:
     """The refusals that need no model spend read: no assistant here, a token that may
-    not ask, a caller without `viewer`. A caller's rate-limit buckets are drawn after
-    these, and the cost checks after them (`open_answer`)."""
+    not ask, an audience (one that narrows, an audience-bound token, and on the chat route
+    any `X-Loom-Audience` header; one naming the caller is served) or a bot that requires
+    one, a caller without `viewer`. A caller's rate-limit buckets are drawn after these,
+    and the cost checks after them (`open_answer`). `audience_header`: the chat route's
+    `X-Loom-Audience`, which binds no reach."""
     if not settings.assistant_enabled:
         raise AssistantUnavailableError("the native assistant is disabled", reason="not_configured")
     refuse_org_wide(auth)
     refuse_self_call(auth)
+    # An answer's tool calls do not yet keep to an audience, so none is taken, and a bot
+    # that must read content under one is not answered.
+    if (
+        reach.narrowed()
+        or auth.aud_principal
+        or audience_header.strip()
+        or auth.bot_flags.require_audience
+    ):
+        raise AuthInsufficientError(
+            "this server does not answer the assistant under an audience yet; "
+            "ops.capabilities reports assistant_audience",
+            reason="assistant_audience_unsupported",
+        )
     if request_read_narrowed(auth):
         raise AuthInsufficientError(
             "a token whose reads are narrower than its namespace cannot ask the assistant",
@@ -175,13 +337,23 @@ async def authorize(auth: AuthInfo, org: str, namespace: str) -> None:
                 reason="token_expires_soon",
                 left_s=left,
             )
+    # The single user needs no token, but the answer's tool calls present one: the gate
+    # decides that token, so an ask is admitted where its answer can read.
+    gated = _answer_claims(auth, org, namespace) if single_user(auth) else auth
     try:
-        await check_authorized(auth, Role.VIEWER, org, namespace)
+        await check_authorized(gated, Role.VIEWER, org, namespace)
     except PermissionError as e:
         if isinstance(e, LoomServerError):
             raise
         log.debug("assistant refused: %s", e)
-        raise AuthInsufficientError(f"the caller cannot read {namespace!r} in {org!r}") from e
+        message = f"the caller cannot read {quoted_name(namespace)} in {quoted_name(org)}"
+        if getattr(e, "unverified", False):
+            # A grant could not be read (`marks_unverified`): the caller may hold the read,
+            # so the refusal is the server's and worth asking again, never a missing grant.
+            raise AuthInsufficientError(
+                message, **unverified_class("AUTH_INSUFFICIENT", True)
+            ) from e
+        raise AuthInsufficientError(message, reason="no_read") from e
 
 
 async def asker_line(auth: AuthInfo, org: str, namespace: str) -> str:
@@ -190,6 +362,11 @@ async def asker_line(auth: AuthInfo, org: str, namespace: str) -> str:
     "how do I…" for this caller; it carries no subject or name, and grants nothing (the
     answer's token decides every read). Run once an answer is admitted, it never refuses
     one: a check that cannot run gives the role as unknown."""
+    if single_user(auth):
+        return (
+            "Loom, for how-to answers only: auth is off on this server, so this question "
+            "comes from its single user, who needs no token or grant for a call."
+        )
     try:
         role = await _gate_role(auth, org, namespace)
         place = _place(org, namespace)
@@ -246,30 +423,67 @@ def _place(org: str, namespace: str) -> str:
 async def _afford(org: str, namespace: str) -> None:
     """Refuse unconfigured models, a disabled org or an unreadable or spent share."""
     reason = service.configuration_error()
+    if reason in service.TOKEN_STATE_REASONS:
+        # It clears once this process next reads the token state from ClickHouse, so a
+        # client may ask again: not an operator's fix.
+        raise AssistantUnavailableError(
+            "the native assistant cannot answer",
+            reason=reason,
+            category="dependency",
+            retryable=True,
+            retry_after_s=5,
+        )
     if reason:
         raise AssistantUnavailableError("the native assistant cannot answer", reason=reason)
     if await switched_off(org):
-        raise ModelCallsDisabled(f"model calls are switched off for org {org!r}")
+        raise ModelCallsDisabled(f"model calls are switched off for org {quoted_name(org)}")
     share = float(settings.assistant_budget_share)
     try:
         over = await operation_over_share(org, namespace, operation=ASSISTANT_OP, share=share)
     except Exception as e:  # any failed read refuses: an unreadable spend is never under the cap
         log.warning("reading the assistant's spend in %s/%s failed: %s", org, namespace, e)
+        # Refused before anything is spent: asking again may succeed, on the op as well.
         raise BackendUnavailableError(
             f"the assistant's spend in {namespace!r} could not be read: ask again shortly",
             operation=ASSISTANT_OP,
+            reason="spend_unread",
+            retryable=True,
         ) from e
     if over:
         raise RateLimitedError(
             f"the assistant's share of {namespace!r}'s daily model cost cap is spent",
             retry_after_s=_CAP_RETRY_S,
+            reason="daily_cap",
         )
 
 
 async def answer_token(auth: AuthInfo, org: str, namespace: str, *, mirrored: bool = False) -> str:
     """The token one answer's tool calls read under: delegated from the caller's,
     `viewer` on the namespace alone, no longer-lived than an answer may run, and ended
-    with the caller's token, subject or sign-in session."""
+    with the caller's token, subject or sign-in session. The auth-off single user has no
+    token to delegate from: its answer's token is minted with the same role, namespace
+    and lifetime (`_answer_claims`). Either token carries the answer's traffic class, so
+    its tool calls run in the class the answer was classed in. An answer reads mirrored
+    lists as its caller does: as the person the caller's token reads as
+    (`reads_as_creator`), or, for a bot's own token, through the labels the bot's row
+    declares (`reads_as_bot`)."""
+    jti = f"{ANSWER_JTI_PREFIX}{new_jti()}"
+    claimed = current_traffic_class() or None
+    if single_user(auth):
+        claims = _answer_claims(auth, org, namespace)
+        return mint_token(
+            claims.subject,
+            claims.org,
+            list(claims.namespaces),
+            [r.name.lower() for r in claims.roles],
+            ns_roles=dict(claims.ns_roles),
+            ttl_seconds=int(settings.assistant_answer_ttl_s),
+            is_service_account=auth.is_service_account,
+            consumer=ASSISTANT_CONSUMER,
+            jti=jti,
+            session_protection=protected_for(auth),
+            traffic_class=claimed,
+        )
     delegated = await delegate(
         auth,
         org=org,
@@ -279,16 +493,18 @@ async def answer_token(auth: AuthInfo, org: str, namespace: str, *, mirrored: bo
         is_service_account=auth.is_service_account,
         ends_with_session=True,
     )
-    from server.auth.reader_identity import reader_subject
+    from server.auth.reader_identity import bot_name, reader_subject
 
     reader = reader_subject(auth)
     return delegated.mint(
         auth.subject,
         consumer=ASSISTANT_CONSUMER,
-        jti=f"{ANSWER_JTI_PREFIX}{new_jti()}",
+        jti=jti,
         reads_as_creator=bool(reader and reader == delegated.creator),
+        reads_as_bot=bool(bot_name(auth)),
         session_protection=protected_for(auth),
         answer_mirrors=mirrored and protected_for(auth),
+        traffic_class=claimed,
     )
 
 
@@ -299,28 +515,74 @@ def _take_slot(org: str, namespace: str) -> int:
         raise OverloadedError(
             f"the assistant is already answering {len(held)} questions in {namespace!r}",
             retry_after_s=5,
+            reason="answer_slots",
         )
     slot = next(_slot_ids)
     held.add(slot)
     return slot
 
 
-async def open_answer(auth: AuthInfo, org: str, namespace: str) -> Ticket:
-    """After `authorize` and the caller's rate-limit buckets: the cost refusals, the
-    answer's slot, its token and its asker line, run before anything streams, so a
-    refused request is an HTTP error and pays for no line. The stream gives the slot
-    back; so does `Ticket.release` on a refusal after this."""
+async def open_answer(
+    auth: AuthInfo, org: str, namespace: str, *, turn_key: str | None = None
+) -> Ticket:
+    """After `authorize` and the caller's rate-limit buckets: the claim of the request's
+    `turn_key` (`turn_keys.claim`), the org's vector-scan admission, the cost refusals,
+    the answer's slot, its token and its asker line, run before anything streams, so a
+    refused request is an HTTP error and pays for no line. A duplicate is refused first,
+    before anything is spent. The stream gives the slot back (a keyed whole answer's
+    response, once its turn key ended); so does `Ticket.release` on a refusal after this,
+    and `Ticket.end_turn` releases the key."""
+    # Taken before the mirror marking hides the bag (`request_work.current`).
+    work = request_work.current()
+    run_id = agent.new_run_id()
+    turn = await turn_keys.claim(auth, org, turn_key=turn_key, run_id=run_id)
+    try:
+        return await _admitted(auth, org, namespace, work, run_id=run_id, turn=turn)
+    except BaseException:
+        await turn_keys.settle(turn, completed=False, run_id=run_id)
+        raise
+
+
+async def _admitted(
+    auth: AuthInfo,
+    org: str,
+    namespace: str,
+    work: request_work.RequestWork | None,
+    *,
+    run_id: str,
+    turn: turn_keys.TurnClaim,
+) -> Ticket:
+    """`open_answer` once its turn key is claimed."""
+    # Its memory scans come from tool calls after model calls: admitted now or refused
+    # before any spend, never partway through the answer.
+    tenant_slots.admit_vector_scans(org)
     mirrored = await _mirror_admission(org, namespace)
+    # Whether the answer's token reads the mirrors: minted from this, the token never
+    # reads more than the ticket says.
+    reads_mirrors = mirrored and protected_for(auth)
     with private_work() if mirrored else contextlib.nullcontext():
         await _afford(org, namespace)
         slot = _take_slot(org, namespace)
         try:
-            token = await answer_token(auth, org, namespace, mirrored=mirrored)
+            token = await answer_token(auth, org, namespace, mirrored=reads_mirrors)
             asker = await asker_line(auth, org, namespace)
         except BaseException:
             _give_back(org, namespace, slot)
             raise
-    return Ticket(org, namespace, token, slot, asker, mirrored)
+    return Ticket(
+        org,
+        namespace,
+        token,
+        slot,
+        asker,
+        mirrored,
+        reads_mirrors,
+        work,
+        received=request_work.request_began(),
+        run_id=run_id,
+        turn=turn,
+        reader_digest=principal_of(auth),
+    )
 
 
 async def _mirror_admission(org: str, namespace: str) -> bool:
@@ -361,22 +623,45 @@ def _event(obj: str, run_id: str, **fields: Any) -> bytes:
 
 
 def _steps(answer: Answer) -> list[dict[str, Any]]:
-    receipts = answer.state.receipts if answer.state else []
-    return [asdict(step) for step in steps_of([receipt.op for receipt in receipts])]
+    """The answer's steps as its events send them: `statement` only on a step that ran one."""
+    steps = answer.state.steps if answer.state else []
+    return [{k: v for k, v in asdict(s).items() if k != "statement" or v} for s in steps]
+
+
+@dataclass
+class _Progress:
+    """A live answer's `loom.step` events, each holding every step so far. The first is
+    timed from the answer's opening (`loom.assistant.first_step_ms`); `shown` counts the
+    steps the last one held, and `writing` is set once the host's answering step is out."""
+
+    ticket: Ticket
+    answer: Answer
+    shown: int = 0
+    writing: bool = False
+
+    def event(self) -> bytes:
+        steps = _steps(self.answer)
+        if not self.shown:
+            metrics.record_assistant_first_step(request_work.ms_since(self.ticket.opened))
+        self.shown = len(steps)
+        return _event("loom.step", self.answer.run_id, steps=steps)
 
 
 async def stream(
     ticket: Ticket,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     answer: Answer,
     *,
     live: bool = False,
+    options: AskOptions = NO_OPTIONS,
 ) -> AsyncIterator[bytes]:
-    """Provisional native output, then checked citations and the terminal marker."""
+    """Provisional native output, then checked citations, the completion and the terminal
+    marker; a refusal in the checks ends the stream with its error instead, and no
+    completion. `options` are the request's (`AskOptions`)."""
     answer.mirrored = ticket.mirrored
     if ticket.mirrored:
         yield b'data: {"mirrored":true}\n\n'
-    chunks = _stream(ticket, messages, answer, live=live)
+    chunks = _stream(ticket, messages, answer, live=live, options=options)
     try:
         while True:
             with private_work() if ticket.mirrored else contextlib.nullcontext():
@@ -403,106 +688,268 @@ async def _close_owned(action: Awaitable[None], *, name: str) -> None:
 
 async def _stream(
     ticket: Ticket,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     answer: Answer,
     *,
     live: bool,
+    options: AskOptions,
 ) -> AsyncGenerator[bytes]:
-    state = agent.State()
+    state = agent.State(
+        run_id=ticket.run_id,
+        ends=asyncio.get_running_loop().time() + float(settings.assistant_answer_ttl_s),
+    )
     answer.state, answer.run_id = state, state.run_id
     set_ledger_run(state.run_id)
-    source = agent.run(ticket.org, ticket.namespace, ticket.token, ticket.asker, messages, state)
+    # The slot is taken: the wait ends and the answer starts.
+    answer.queue_ms = request_work.ms_since(ticket.received)
+    state.started = time.perf_counter()
+    source = agent.run(
+        ticket.org,
+        ticket.namespace,
+        ticket.token,
+        ticket.asker,
+        messages,
+        state,
+        reads_mirrors=ticket.reads_mirrors,
+        reader_digest=ticket.reader_digest,
+        options=options,
+    )
+    progress = _Progress(ticket, answer)
     try:
-        async with asyncio.timeout(float(settings.assistant_answer_ttl_s)):
-            async with contextlib.aclosing(source):
-                async for frame in source:
-                    if live and frame.get("object") in ("loom.context", "loom.tool"):
-                        yield _event("loom.step", state.run_id, steps=_steps(answer))
-                    for choice in frame.get("choices", []):
-                        text = (choice.get("delta") or {}).get("content")
-                        if isinstance(text, str):
-                            answer.text.append(text)
-                    if sum(map(len, answer.text)) > settings.assistant_max_output_chars:
-                        raise AssistantUpstreamError("the answer exceeded its output bound")
-                    answer.prompt_tokens, answer.completion_tokens = (
-                        state.input_tokens,
-                        state.output_tokens,
-                    )
-                    yield ("data: " + json.dumps(frame) + "\n\n").encode()
+        async with asyncio.timeout_at(state.ends):
+            try:
+                async with contextlib.aclosing(source):
+                    async for frame in source:
+                        for chunk in _relayed(frame, state, answer, progress, live=live):
+                            yield chunk
+            finally:
+                # However the loop ended: a failed answer's row says what it searched too.
+                answer.searched = searched(state.receipts)
+                answer.coverage = coverage_union(state.receipts)
+                if (used := state.history_used) is not None:
+                    answer.history_used = AssistantHistoryUsed(**asdict(used))
             answer.prompt_tokens, answer.completion_tokens = state.input_tokens, state.output_tokens
-            async with contextlib.aclosing(_ended(ticket, answer, live=live)) as ended:
-                async for chunk in ended:
-                    yield chunk
+            if live:
+                yield _event("loom.text_done", answer.run_id)
+            checked = await _checked(ticket, answer)
+        # The deadline ends with the checks: one that fired while the turn key's marker
+        # was written would fail an answer the marker says completed.
+        async with contextlib.aclosing(_ended(ticket, answer, checked, live=live)) as ended:
+            async for chunk in ended:
+                yield chunk
     except TimeoutError as e:
-        raise AssistantUpstreamError("the answer exceeded its total deadline") from e
+        raise AssistantUpstreamError(
+            "the answer exceeded its total deadline", reason="deadline"
+        ) from e
+    except httpx.HTTPStatusError as e:
+        # The provider refused or failed the request: its status is what an operator acts on
+        # (the HTTP route logs the field refused, `agent_http._note_refusal`, and later
+        # requests leave out an effort whose field it refused). A 4xx but a timeout or a
+        # rate limit refuses the request itself (a parameter, a key, a model), which the same
+        # request meets again until the configuration changes.
+        status = e.response.status_code
+        refused = status < 500 and status not in (408, 429)
+        raise AssistantUpstreamError(
+            f"the model provider answered HTTP {status}",
+            reason="provider_refused" if refused else "model_failed",
+        ) from e
+    except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+        raise AssistantUpstreamError(
+            "the model provider could not be reached", reason="model_failed"
+        ) from e
     except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, IndexError) as e:
         raise AssistantUpstreamError(
-            "the native assistant received an invalid provider response"
+            "the native assistant received an invalid provider response", reason="model_failed"
         ) from e
     finally:
         ticket.release()
+        ledger_facts.record(
+            ticket.work,
+            answer.state,
+            searched=answer.searched,
+            coverage=answer.coverage,
+            completion=answer.completion,
+            turn_key_checked=ticket.turn.checked,
+            turn_key_state=ticket.turn.state,
+        )
 
 
-async def _ended(ticket: Ticket, answer: Answer, *, live: bool) -> AsyncGenerator[bytes]:
-    """The stream's last events once the native runtime's ended: `loom.text_done` (`live` only), the
-    checks' `loom.citations`, then `[DONE]`."""
+def _relayed(
+    frame: dict[str, Any], state: agent.State, answer: Answer, progress: _Progress, *, live: bool
+) -> Iterator[bytes]:
+    """One frame of the native runtime as the client reads it: the `loom.step` it adds
+    (`live` only), then the frame, its text kept on `answer`. A repeat and a call after the
+    wrap-up did no work, so they add no step; the wrap-up adds the host's own. Calls sent
+    together keep their steps before any of their frames, so the first frame of a call
+    that did work sends them all."""
+    kind = frame.get("object")
+    if kind in ("loom.context", "loom.tool"):
+        grew = len(state.steps) > progress.shown
+        if live and grew and frame.get("outcome") in ("ok", "recoverable"):
+            yield progress.event()
+    elif kind == "loom.wrap_up":
+        state.steps.append(host_step("wrapping_up"))
+        if live:
+            yield progress.event()
+    for choice in frame.get("choices", []):
+        text = (choice.get("delta") or {}).get("content")
+        if isinstance(text, str):
+            # The host's own step, sent just before the first text that is not blank: a
+            # turn that goes on to call tools may stream blank text first, and any other
+            # text of it fails the answer.
+            if live and not progress.writing and text.strip():
+                progress.writing = True
+                state.steps.append(host_step("answering"))
+                yield progress.event()
+            answer.text.append(text)
+    if sum(map(len, answer.text)) > settings.assistant_max_output_chars:
+        raise AssistantUpstreamError("the answer exceeded its output bound", reason="output_bound")
+    answer.prompt_tokens, answer.completion_tokens = state.input_tokens, state.output_tokens
+    yield ("data: " + json.dumps(frame) + "\n\n").encode()
+
+
+async def _ended(
+    ticket: Ticket, answer: Answer, checked: bytes, *, live: bool
+) -> AsyncGenerator[bytes]:
+    """The stream's last events once the answer passed its checks: `checked` (its
+    `loom.citations`), `loom.done` with the answer's completion and the request's options
+    it did not read (`ignored_args`), then `[DONE]`. The turn key's marker is written
+    first (`turn_keys.complete`): a streamed answer's before `loom.citations` goes out, so
+    a client that leaves once it read the answer's end finds the answer completed when it
+    asks again; a whole answer's once its response was delivered."""
+    done = completion.build(answer, turn_key_checked=ticket.turn.checked)
     try:
         if live:
-            yield _event("loom.text_done", answer.run_id)
-        yield await _checked(ticket, answer)
-        yield b"data: [DONE]\n\n"
+            await turn_keys.complete(ticket.turn, run_id=answer.run_id)
+        else:
+            # Its response ends its turn key, and holds its slot as long.
+            ticket.slot_held_by_response = await turn_keys.complete(
+                ticket.turn, run_id=answer.run_id, then=ticket.give_back_slot
+            )
     finally:
-        # The checks give the slot back before their event goes out, so the next question
-        # never finds it held; this covers a caller that leaves at `loom.text_done`.
+        # The slot goes back before the answer's end goes out, so the next question never
+        # finds it held; a whole answer's response gives it back with its turn key.
         ticket.release()
+    yield checked
+    answer.completion = done
+    metrics.record_assistant_cost_status(done.cost_status)
+    log.debug(
+        "assistant answer done run=%s status=%s cost=%s",
+        answer.run_id,
+        done.cost_status,
+        done.cost_usd,
+    )
+    ignored = {"ignored_args": answer.ignored_args} if answer.ignored_args else {}
+    # No `choices`, unlike the events before it: a client may refuse any event that
+    # carries them after `loom.citations` as text arriving after the final event.
+    last = {"object": "loom.done", "id": answer.run_id, "completion": done.model_dump()}
+    yield f"data: {json.dumps({**last, **ignored})}\n\n".encode()
+    yield b"data: [DONE]\n\n"
 
 
 async def _checked(ticket: Ticket, answer: Answer) -> bytes:
     """Verify request-owned receipts inside the answer's slot, then emit citations,
-    support and accumulated tool steps. Release the slot after these checks."""
-    try:
-        text = "".join(answer.text)
-        receipts = answer.state.receipts if answer.state else []
-        answer.citations = evidence.verify(text, receipts)
-        answer.unknown_names = await citations.unknown_names(text)
-        if any(not c.verified for c in answer.citations) or answer.unknown_names:
-            raise AssistantUpstreamError("the answer contains an unverified citation or name")
-        answer.support = evidence.support(text, receipts, answer.citations)
-        steps = {"steps": _steps(answer)}
-
-    finally:
-        ticket.release()
+    support, what its searches covered (`searched`, `coverage`), whether it wrapped up and
+    what it did not check (`not_checked`), what it did with the caller's history
+    (`history_used`) and accumulated tool steps. The slot goes back once the turn key
+    ended (`_ended`), or with the stream on a failed check. A verified
+    citation carries the display fields of the item it matched, completed from its
+    document's live row (`citation_rows.fill`). A citation whose source this answer did
+    not read, or whose provider span quotes text its result does not hold, is marked with
+    the reason, and leaves the answer unsupported unless another citation verified; a name
+    the build neither serves nor documents, and that no receipt's result holds verbatim,
+    is listed and makes it unsupported. Neither withholds its text."""
+    text = "".join(answer.text)
+    receipts = answer.state.receipts if answer.state else []
+    spans = answer.state.spans if answer.state else []
+    answer.citations = evidence.verify(text, receipts, spans, run_id=answer.run_id)
+    await citation_rows.fill(ticket.org, ticket.namespace, answer.citations)
+    answer.unknown_names = await citations.unknown_names(text, receipts)
+    answer.support = evidence.support(
+        text, receipts, answer.citations, unknown_names=answer.unknown_names
+    )
+    if answer.state is not None:
+        answer.wrapped_up = answer.state.wrapped
+        answer.not_checked = _not_checked(answer.state)
+    steps = {"steps": _steps(answer)}
     return _event(
         "loom.citations",
         answer.run_id,
         citations=[c.model_dump() for c in answer.citations],
         support=answer.support,
         unknown_names=answer.unknown_names,
+        searched=answer.searched,
+        coverage=answer.coverage.model_dump(mode="json") if answer.coverage else None,
+        wrapped_up=answer.wrapped_up,
+        not_checked=[n.model_dump() for n in answer.not_checked],
+        history_used=answer.history_used.model_dump(),
         **steps,
     )
 
 
+def _not_checked(state: agent.State) -> list[AssistantNotChecked]:
+    """The calls the answer asked for after its wrap-up, which were not sent, in call
+    order, at most `NOT_CHECKED_MAX`, each labelled as its step would be. No check ran on
+    such a call's arguments, so of the source names it sent only the strings the answer's
+    catalogue lists are kept: a label holds catalogue names and fixed words, never the
+    model's text."""
+    cards = state.catalogue.cards if state.catalogue else ()
+    names = {c.get("name") for c in cards if c.get("type") == "source"}
+    listed: list[AssistantNotChecked] = []
+    for record in state.calls:
+        if record.outcome != "wrapped_up":
+            continue
+        sources = record.arguments.get("sources")
+        sent = sources if isinstance(sources, list) else []
+        named = [s for s in sent if isinstance(s, str) and s in names]
+        step = step_of(
+            record.op,
+            {**record.arguments, "sources": named},
+            None,
+            ok=True,
+            origin=record.origin,
+            duration_ms=0,
+        )
+        listed.append(AssistantNotChecked(op=record.op, label=step.label))
+        if len(listed) == NOT_CHECKED_MAX:
+            break
+    return listed
+
+
 def error_event(e: LoomServerError) -> bytes:
     """the native runtime's failure once the stream has begun, as the error event OpenAI's streams
-    send, with the `category` and `retryable` every coded error body carries and the HTTP
-    status it would have had, so a client maps it as it maps that response."""
-    detail = {**classified(e.to_detail(), e.status_code), "status": e.status_code}
+    send, with its reason, outcome and next step (`outcomes.with_outcome`), the `category`
+    and `retryable` every coded error body carries and the HTTP status it would have had,
+    so a client maps it as it maps that response."""
+    status = e.status_code
+    detail = {**classified(outcomes.with_outcome(e.to_detail(), status), status), "status": status}
     return f"data: {json.dumps({'error': detail})}\n\n".encode()
 
 
-async def ask(auth: AuthInfo, org: str, namespace: str, messages: Any) -> Answer:
-    """One whole answer, for `assistant.ask`."""
+async def ask(
+    auth: AuthInfo,
+    org: str,
+    namespace: str,
+    messages: Any,
+    *,
+    options: AskOptions = NO_OPTIONS,
+    request_id: str = "",
+) -> Answer:
+    """One whole answer, for `assistant.ask`, under the request's `options` and id."""
     kept = admitted_messages(messages)
     await authorize(auth, org, namespace)
-    ticket = await open_answer(auth, org, namespace)
-    answer = Answer(mirrored=ticket.mirrored)
+    ticket = await open_answer(auth, org, namespace, turn_key=options.turn_key)
+    answer = Answer(mirrored=ticket.mirrored, request_id=request_id)
     with request_tail.publication_group() as publication:
         try:
-            async for _ in stream(ticket, kept, answer):
+            async for _ in stream(ticket, kept, answer, options=options):
                 pass
         finally:
             # A failed charge also releases the slot; a second release does nothing.
             ticket.release()
+            # A completed answer's key is ended by `turn_keys.complete`; any other is
+            # released.
+            await ticket.end_turn()
         publication.commit()
     return answer
 

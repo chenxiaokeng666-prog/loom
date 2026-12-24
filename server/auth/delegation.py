@@ -2,10 +2,11 @@
 
 A child gets requested ∩ the parent token's ceiling ∩ the creator's live
 grants, never more; for a per-namespace child of a primary flat parent the
-ceiling on a standard namespace is the grant itself (`_primary`). The rules
-and the recheck on every request are in docs/guides/tokens-and-grants.md
-(Delegated tokens). `loom mint-token` holds the signing secret and is not a
-delegation.
+ceiling on a standard namespace is the grant itself (`is_primary`). On a
+collection the creator's grants are read as the gate's creator cap reads them
+(`_creator_role`). The rules and the recheck on every request are in
+docs/guides/tokens-and-grants.md (Delegated tokens). `loom mint-token` holds
+the signing secret and is not a delegation.
 """
 
 from __future__ import annotations
@@ -19,15 +20,21 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from server.auth import authz
+from server.auth import authz, sharing
 from server.auth import jwt as jwt_mod
-from server.auth.authz import grant_role
+from server.auth.bearer import refused_token
+from server.auth.bot_flags import NO_FLAGS, BotFlags, to_claim
 from server.auth.fail_closed import note_unreadable, unreadable
-from server.auth.jwt import AuthInfo, AuthorizationClaims, TokenError
+from server.auth.jwt import REVOKED_PRINCIPAL_NEXT, AuthInfo, AuthorizationClaims, TokenError
+from server.core import pg, pg_grants, pg_mirrors
+from server.core.errors import cut_text
 from server.core.grant_sql import GRANT_RANK_SQL, LIVE_GRANT
+from server.core.listed_names import quoted_name, quoted_scope
 from server.core.logging_config import log_value
+from server.core.pg_registry import equals_any, folded
+from server.core.ttl_cache import TtlCache
 from server.observability.metrics import record_auth_refusal
-from server.operations.base import GRANT_ROLES, Role, grant_rank
+from server.operations.base import Role, grant_rank, rank_role
 from server.settings import settings
 
 log = logging.getLogger(__name__)
@@ -36,6 +43,8 @@ log = logging.getLogger(__name__)
 DEFAULT_TTL_DAYS = 90
 # The longest parent chain a token may carry.
 MAX_CHAIN_DEPTH = 8
+# The most characters of an unknown role's entry its refusal repeats.
+_ROLE_SHOWN_CHARS = 64  # not a setting: a wire bound of the refusal
 
 
 @dataclass(frozen=True)
@@ -59,6 +68,19 @@ class Delegated:
     # recorded. `delegate` carries the parent's; the mint routes settle it
     # (`token_saves_to.saves_to_target`).
     saves_to: str = ""
+    # The parent's bot flags: a child narrows as its bot does.
+    bot_flags: BotFlags = NO_FLAGS
+    # The parent's `ceiling_bound`: a child of a strict bot's call reads within its roles.
+    ceiling_bound: bool = False
+    # A delegation token's bot and consent (`AuthorizationClaims.act`): its child reads for
+    # the same bot under the same consent, and ends with it.
+    act: str = ""
+    delegation_id: str = ""
+    # A group consent's group: a child keeps the per-request check of the person's
+    # membership.
+    delegation_group: str = ""
+    # The parent's bound audience (`aud_principal`): a child never reads for a wider one.
+    aud_principal: str = ""
 
     @property
     def ttl_days(self) -> int:
@@ -75,9 +97,12 @@ class Delegated:
         *,
         jti: str | None = None,
         consumer: str | None = None,
+        capture_origin: str | None = None,
         reads_as_creator: bool = False,
+        reads_as_bot: bool = False,
         session_protection: bool = False,
         answer_mirrors: bool = False,
+        traffic_class: str | None = None,
     ) -> str:
         return jwt_mod.mint_token(
             subject=subject,
@@ -91,15 +116,24 @@ class Delegated:
             read_scope=self.read_scope or None,
             read_user_id=self.read_user_id or None,
             consumer=consumer,
+            capture_origin=capture_origin,
             jti=jti,
             parents=self.parents,
             parent_subjects=self.parent_subjects,
             parent_iats=self.parent_iats,
             creator=self.creator,
             reads_as_creator=reads_as_creator,
+            reads_as_bot=reads_as_bot,
             session_protection=session_protection,
             answer_mirrors=answer_mirrors,
             saves_to=self.saves_to or None,
+            traffic_class=traffic_class,
+            bot_flags=to_claim(self.bot_flags),
+            ceiling_bound=self.ceiling_bound,
+            act=self.act or None,
+            delegation_id=self.delegation_id or None,
+            delegation_group=self.delegation_group,
+            aud_principal=self.aud_principal,
         )
 
     def as_auth(self, subject: str) -> AuthInfo:
@@ -120,12 +154,42 @@ class Delegated:
             parent_iats=tuple(self.parent_iats),
             creator=self.creator,
             saves_to=self.saves_to,
+            bot_flags=self.bot_flags,
+            ceiling_bound=self.ceiling_bound,
+            act=self.act,
+            delegation_id=self.delegation_id,
+            delegation_group=self.delegation_group,
+            aud_principal=self.aud_principal,
         )
 
     def writes(self, namespace: str) -> bool:
         """Whether a token minted from this may write new rows in `namespace`."""
         role = ceiling_role(self.as_auth(""), self.org, namespace, write=True)
         return namespace in self.namespaces and role is not None and role >= Role.WRITER
+
+    def writable_namespaces(self) -> frozenset[str]:
+        """The listed namespaces `writes` answers for, read in one pass: one identity,
+        and each name asked once of a set or of the `ns_roles` map. The rule is
+        `ceiling_role` at write for an identity of this claim's own org."""
+        auth = self.as_auth("")
+        listed = frozenset(self.namespaces)
+        write_claim = auth.write_namespaces
+        inside = (
+            listed if not write_claim or "*" in write_claim else listed.intersection(write_claim)
+        )
+        if auth.has_ns_roles():
+            ns_roles = self.ns_roles or {}
+            return frozenset(
+                ns
+                for ns in inside
+                if (role := authz.grant_role(ns_roles.get(ns))) is not None and role >= Role.WRITER
+            )
+        flat = max(auth.wielded_roles, default=None)
+        if flat is None or flat < Role.WRITER:
+            return frozenset()
+        # `ceiling_role` reads no claim of a primary flat token, which writes by its
+        # subject's grants.
+        return inside if auth.creator else listed
 
 
 def _refuse(message: str) -> HTTPException:
@@ -144,19 +208,18 @@ async def _refuse_a_revoked_parent(parent: AuthInfo, issued_at: int, tokens: lis
     chain = zip(parent.parent_subjects, parent.parent_iats, strict=True)
     judged = [(parent.subject, issued_at), *chain]
     judged.append((parent.creator or parent.subject, min(iat for _, iat in judged)))
-    cut = await revocation.cutoffs(sorted({s for s, _ in judged} | set(tokens)))
+    subjects = sorted({s for s, _ in judged} | set(tokens))
+    cut = await revocation.cutoffs(subjects, org=revocation.token_scope(parent.org))
     by_subject = any(s in cut and revocation.kills(cut[s], iat) for s, iat in judged)
     # The sign-in session, first-party too (a logout ends it), owed revocations included.
     ended = bool(parent.session_id) and await revocation.revoked_outright(parent.session_id)
     if by_subject or any(t in cut for t in tokens) or ended:
-        record_auth_refusal(TokenError(reason="revoked"), transport="http")
-        raise HTTPException(
-            status_code=401,
-            detail={
-                "code": "AUTH_INVALID",
-                "message": "this token or one it was made from is revoked",
-            },
+        refused = TokenError(
+            f"this token or one it was made from is revoked{REVOKED_PRINCIPAL_NEXT}",
+            reason="revoked",
         )
+        record_auth_refusal(refused, transport="http")
+        raise refused_token(refused)
 
 
 # Asks for a token that never expires: 0, in seconds and in days alike.
@@ -188,6 +251,9 @@ async def delegate(
     child_org = _child_org(parent, org)
     if parent.is_service_account and not is_service_account:
         raise _refuse("a service-account token can only mint service-account tokens")
+    if parent.act and is_service_account:
+        # A child keeps the bot and the consent, which name the person as its subject.
+        raise _refuse("a token a bot holds for a person mints no service-account token")
     parents = [*parent.parents, parent.token_id] if parent.token_id else list(parent.parents)
     if parent.session_id and (ends_with_session or not parent.first_party):
         # A third-party client's session, or a first-party one asked for: what it
@@ -224,6 +290,12 @@ async def delegate(
         parent_iats=[*parent.parent_iats, parent.issued_at],
         creator=creator,
         is_service_account=is_service_account,
+        bot_flags=parent.bot_flags,
+        ceiling_bound=parent.ceiling_bound,
+        act=parent.act,
+        delegation_id=parent.delegation_id,
+        delegation_group=parent.delegation_group,
+        aud_principal=parent.aud_principal,
     )
     # A `*` token records no target (`token_saves_to`); a child that keeps `*` (a parent
     # `_expand_wildcard` does not narrow) takes none from its parent either.
@@ -258,7 +330,9 @@ def _flat_role(
 def _child_org(parent: AuthInfo, org: str) -> str:
     """A child lives in its parent's org; an org-wide (`*`) parent names one."""
     if parent.org not in ("*", org):
-        raise _refuse(f"cannot mint a token for org {org!r} from org {parent.org!r}")
+        raise _refuse(
+            f"cannot mint a token for org {quoted_name(org)} from org {quoted_name(parent.org)}"
+        )
     return org
 
 
@@ -302,8 +376,8 @@ async def _allowed_roles(
         writes = scoped and want is not None and want >= Role.WRITER
         allowed = ceiling_role(parent, org, ns, write=writes)
         if ns != "*":
-            grant = await authz.grant_role_for(org, ns, creator)
-            if scoped and _primary(parent) and not await authz.may_be_restricted(org, ns):
+            grant = await _creator_role(org, ns, creator)
+            if scoped and is_primary(parent) and not await authz.may_be_restricted(org, ns):
                 allowed = grant
             else:
                 # A flat child keeps the parent's cap: its one role also
@@ -312,7 +386,8 @@ async def _allowed_roles(
         if allowed is None or (want is not None and want > allowed):
             if ns not in requested:
                 continue
-            raise _refuse(f"cannot delegate {want.name.lower() if want else 'access'} on {ns}")
+            asked_for = want.name.lower() if want else "access"
+            raise _refuse(f"cannot delegate {asked_for} on {quoted_name(ns)}")
         if scoped and want is None and ceiling_role(parent, org, ns, write=True) is None:
             # The parent can't write here, so neither can the child: say viewer.
             allowed = min(allowed, Role.VIEWER)
@@ -320,6 +395,28 @@ async def _allowed_roles(
     if not out:
         raise _refuse("cannot delegate access to any of the requested namespaces")
     return out
+
+
+async def _creator_role(org: str, namespace: str, creator: str) -> Role | None:
+    """The role `creator` holds on `namespace` through grants alone, no token counted. On a
+    collection, the rule the gate's creator cap reads (`authz.subject_grant_role`): its own,
+    its groups' and everyone's grants there or on a collection above, and a public grant
+    there at viewer. Elsewhere its direct grant (`authz.grant_role_for`), so a service
+    account's inheritance from its own creator does not count. A read that fails answers
+    None, noted: the namespace is refused, never admitted."""
+    if not sharing.is_collection(namespace):
+        return await authz.grant_role_for(org, namespace, creator)
+    try:
+        return await authz.subject_grant_role(org, namespace, creator)
+    except Exception as e:  # noqa: BLE001 — an unreadable grant refuses, never admits
+        log.warning(
+            "collection grants of %s on %s not read: %s",
+            log_value(creator),
+            quoted_scope(org, namespace),
+            log_value(e),
+        )
+        note_unreadable()
+        return None
 
 
 def _expand_wildcard(parent: AuthInfo, requested: dict[str, str | None]) -> dict[str, str | None]:
@@ -339,22 +436,30 @@ def _expand_wildcard(parent: AuthInfo, requested: dict[str, str | None]) -> dict
 
 
 def delegable_role(name: str | None) -> Role | None:
-    """The grant role `name` asks for (None for None). 403 for an org-wide
-    role, which is never delegated; 422 for a name that is no role."""
+    """The grant role `name` names as written (None for None), read through
+    `grant_rank` as the grant ranks are. 403 for an org-wide role in any
+    spelling, which is never delegated; 422 for any other name, a grant role
+    in another case or with white space around it included."""
     if name is None:
         return None
-    role = grant_role(name)
+    role = rank_role(grant_rank(name))
     if role is not None:
         return role
-    if name.strip().upper() in Role.__members__:
-        raise _refuse(f"{name.strip().lower()} is never delegated")
+    named = Role.__members__.get(name.strip().upper())
+    if named is not None and named > Role.ADMIN:
+        raise _refuse(f"{named.name.lower()} is never delegated")
+    # The entry is the caller's text: cut, so the refusal stays one short line.
+    shown = cut_text(name, _ROLE_SHOWN_CHARS)
     raise HTTPException(
         status_code=422,
-        detail={"code": "VALIDATION_FAILED", "message": f"unknown role {name!r}"},
+        detail={
+            "code": "VALIDATION_FAILED",
+            "message": f"unknown role {shown!r}: a role must be viewer | writer | admin",
+        },
     )
 
 
-def _primary(token: AuthInfo) -> bool:
+def is_primary(token: AuthInfo) -> bool:
     """A flat token minted from no other: Loom's own sign-in, or
     `loom mint-token` with `--roles`. Its flat role is a platform role, not
     its role on a namespace: the gate admits it to a standard namespace on
@@ -377,21 +482,32 @@ def ceiling_role(
 ) -> Role | None:
     """The most `token` itself allows on `namespace`, at most admin. A scoped
     token's `ns_roles` entry; a delegated flat token's role where its claim
-    covers the namespace (`write`: its write claim); a primary flat token's
-    role anywhere, since it reads through its subject's grants by design.
-    A write also stays inside a scoped token's `ns_write` claim when it has one."""
+    covers the namespace (`write`: and its write claim, which a child inherits
+    whole from its parent); a primary flat token's role anywhere, since it reads
+    through its subject's grants by design. A write also stays inside a scoped
+    token's `ns_write` claim when it has one."""
     if token.has_ns_roles():
         if write and token.write_namespaces and not token.can_write(org, namespace):
             return None
         return token.effective_role(org, namespace)
-    flat = max(token.roles, default=None)
+    flat = max(token.wielded_roles, default=None)
     if flat is None:
         return None
     if token.creator:
-        covered = token.can_write(org, namespace) if write else token.can_access(org, namespace)
-        if not covered:
+        if not token.can_access(org, namespace):
+            return None
+        if write and not token.can_write(org, namespace):
             return None
     return min(flat, Role.ADMIN)
+
+
+def write_ceiling(token: AuthorizationClaims, org: str, namespace: str) -> Role | None:
+    """The most `token` itself allows for a write on `namespace`: `ceiling_role` at write,
+    and the token's write claim (`ns_write`) holds the namespace when it has one, a
+    primary token's included."""
+    if token.write_namespaces and not token.can_write(org, namespace):
+        return None
+    return ceiling_role(token, org, namespace, write=True)
 
 
 @dataclass(frozen=True)
@@ -402,12 +518,13 @@ class _Account:
     best_grant: Role | None
 
 
-# (org, creator) -> (time.monotonic() of the read, the account). Only the
-# token's own org reaches it (authz checks the org first); the cap bounds it.
-_account_active: dict[tuple[str, str], tuple[float, _Account]] = {}
-_ACCOUNT_CACHE_MAX = 4096
-
-_RANK_ROLE = {grant_rank(name): grant_role(name) for name in GRANT_ROLES}
+# (org, creator) -> the account, kept jwt_revocation_cache_ttl_seconds from its read's
+# start. Only the token's own org reaches it (authz checks the org first).
+_account_active: TtlCache[tuple[str, str], _Account] = TtlCache(
+    lambda: settings.jwt_revocation_cache_ttl_seconds,
+    name="auth.account_active",
+    maxsize=10_000,
+)
 
 
 async def creator_account_active(org: str, creator: str) -> bool:
@@ -427,33 +544,19 @@ async def creator_best_grant(org: str, creator: str) -> Role | None:
 async def _creator_account(org: str, creator: str) -> _Account:
     """Cached for the revocation refresh interval; a failed read is not cached."""
     from server.auth.aliases import lowered, subject_aliases
-    from server.core.ch import get_client
 
     key = (org, creator)
-    now = time.monotonic()
     hit = _account_active.get(key)
-    if hit is not None and now - hit[0] < settings.jwt_revocation_cache_ttl_seconds:
-        return hit[1]
+    if hit is not None:
+        return hit
+    started = time.monotonic()
     try:
         subjects = await subject_aliases(org, creator)
-        row = await get_client().query_one(
-            f"""
-            SELECT o.owned AS owned, o.owned_live AS owned_live,
-                   g.granted AS granted, g.best_rank AS best_rank
-            FROM (
-                SELECT count() AS owned, countIf(active = 1) AS owned_live
-                FROM loom.namespaces FINAL
-                WHERE org = {{org:String}} AND lower(owner_email) IN {{subs:Array(String)}}
-            ) AS o
-            CROSS JOIN (
-                SELECT countIf(status = 'active') AS granted,
-                       maxIf({GRANT_RANK_SQL}, {LIVE_GRANT}) AS best_rank
-                FROM loom.namespace_grants FINAL
-                WHERE org = {{org:String}} AND lower(subject) IN {{subs:Array(String)}}
-            ) AS g
-            """,
-            params={"org": org, "subs": lowered(subjects)},
-        )
+        if pg.enabled():
+            found = await pg.fetch_rows(_PG_ACCOUNT, org, lowered(subjects))
+            row = found[0] if found else None
+        else:
+            row = await _clickhouse_account(org, lowered(subjects))
     except Exception as e:  # noqa: BLE001 — an unreadable account counts as disabled (closed)
         log.warning(
             "account lookup failed for %s/%s: %s", log_value(org), log_value(creator), log_value(e)
@@ -463,15 +566,56 @@ async def _creator_account(org: str, creator: str) -> _Account:
     account = _account_from_row(row or {})
     if unreadable():  # read with only some of the creator's spellings: not kept
         return account
-    if len(_account_active) >= _ACCOUNT_CACHE_MAX:
-        _account_active.clear()
-    _account_active[key] = (now, account)
+    _account_active.put(key, account, started=started)
     return account
+
+
+async def _clickhouse_account(org: str, subjects: list[str]) -> dict[str, Any] | None:
+    """The creator's registry rows and grants, counted in ClickHouse."""
+    from server.core.ch import get_client
+
+    with pg_mirrors.reading(pg_mirrors.orgs([org])):
+        row: dict[str, Any] | None = await get_client().query_one(
+            f"""
+                SELECT o.owned AS owned, o.owned_live AS owned_live,
+                       g.granted AS granted, g.best_rank AS best_rank
+                FROM (
+                    SELECT count() AS owned, countIf(active = 1) AS owned_live
+                    FROM loom.namespaces FINAL
+                    WHERE org = {{org:String}} AND lower(owner_email) IN {{subs:Array(String)}}
+                ) AS o
+                CROSS JOIN (
+                    SELECT countIf(status = 'active') AS granted,
+                           maxIf({GRANT_RANK_SQL}, {LIVE_GRANT}) AS best_rank
+                    FROM loom.namespace_grants FINAL
+                    WHERE org = {{org:String}} AND lower(subject) IN {{subs:Array(String)}}
+                ) AS g
+                """,
+            params={"org": org, "subs": subjects},
+        )
+    return row
+
+
+# `_clickhouse_account` on the Postgres heads.
+_PG_ACCOUNT = f"""
+SELECT o.owned, o.owned_live, g.granted, g.best_rank
+FROM (
+    SELECT count(*) AS owned, count(*) FILTER (WHERE active) AS owned_live
+    FROM loom.namespaces
+    WHERE org = $1 AND {equals_any(folded("owner_email"), "$2::text[]")}
+) AS o
+CROSS JOIN (
+    SELECT count(*) FILTER (WHERE status = 'active') AS granted,
+           coalesce(max({pg_grants.RANK}) FILTER (WHERE {LIVE_GRANT}), 0) AS best_rank
+    FROM loom.namespace_grants
+    WHERE org = $1 AND lower(subject) = ANY($2::text[])
+) AS g
+"""
 
 
 def _account_from_row(row: dict[str, Any]) -> _Account:
     counts = {k: int(row.get(k) or 0) for k in ("owned", "owned_live", "granted", "best_rank")}
-    best = _RANK_ROLE.get(counts["best_rank"])
+    best = rank_role(counts["best_rank"])
     owns_ok = counts["owned"] == 0 or counts["owned_live"] > 0
     grants_ok = counts["granted"] == 0 or best is not None
     return _Account(active=owns_ok and grants_ok, best_grant=best)
@@ -485,4 +629,6 @@ __all__ = [
     "creator_best_grant",
     "delegable_role",
     "delegate",
+    "is_primary",
+    "write_ceiling",
 ]

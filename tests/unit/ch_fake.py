@@ -13,6 +13,7 @@ rather than returning an empty result that a wrong query would also get:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import AsyncIterator, Callable, Sequence
@@ -30,6 +31,15 @@ Answer = Rows | Callable[[str, dict[str, Any]], Rows]
 
 
 SERVER_URL = "http://db.invalid:8123"
+
+
+class UnansweredDriver:
+    """A driver client whose statements are sent and never answered."""
+
+    async def command(self, sql: str, parameters: Any = None, settings: Any = None) -> Any:
+        await asyncio.Event().wait()
+
+    query = command
 
 
 def server_error(
@@ -53,6 +63,13 @@ def server_error(
     return build_http_error(
         500, header, body, show_clickhouse_errors=detail, url=SERVER_URL, retried=retried
     )
+
+
+def chdb_error(message: str, code: int = 395) -> DatabaseError:
+    """A ClickHouse engine error as clickhouse-connect's chDB backend raises it (Loom
+    Lite): the engine's `Code: <n>. DB::Exception: <message>`, with no driver prefix
+    (`chdb_backend.ChdbBackend._wrap_exception`, which needs chdb-core to import)."""
+    return DatabaseError(f"Code: {code}. DB::Exception: {message}", code=code)
 
 
 @dataclass(frozen=True)
@@ -102,9 +119,15 @@ class RecordingCH:
         self._routes.append(_Route(needle, answer, times))
         return self
 
-    def _read(self, kind: str, sql: str, params: dict[str, Any] | None) -> Rows:
+    def _read(
+        self,
+        kind: str,
+        sql: str,
+        params: dict[str, Any] | None,
+        external_data: ExternalData | None = None,
+    ) -> Rows:
         params = dict(params or {})
-        self.calls.append(Statement(kind, sql, params))
+        self.calls.append(Statement(kind, sql, params, external_data=external_data))
         for route in self._routes:
             if route.matches(sql):
                 return route.rows(sql, params)
@@ -122,9 +145,10 @@ class RecordingCH:
         params: dict[str, Any] | None = None,
         *,
         settings: dict[str, Any] | None = None,
+        external_data: ExternalData | None = None,
         **_: Any,
     ) -> Rows:
-        return self._read("query_all", sql, params)
+        return self._read("query_all", sql, params, external_data)
 
     async def query_one(
         self, sql: str, params: dict[str, Any] | None = None, **_: Any
@@ -154,11 +178,14 @@ class RecordingCH:
         params: dict[str, Any] | None = None,
         settings: dict[str, Any] | None = None,
         external_data: ExternalData | None = None,
+        form_params: bool = False,
+        dedup: bool = True,
         **_: Any,
-    ) -> None:
+    ) -> int:
         self.calls.append(
             Statement("execute", sql, dict(params or {}), external_data=external_data)
         )
+        return 0  # the real client's count for an answer without a summary
 
     async def insert(
         self,
@@ -204,8 +231,9 @@ class RecordingCH:
 
 class ConversationsCH:
     """loom.conversations for conversation.compact: answers every read with
-    `rows` (none from the embeddings reconcile), and records each insert,
-    by table, and each statement."""
+    `rows` (none from the embeddings reconcile), each turn one the request's label scope
+    admits unless the row says otherwise, and records each insert, by table, and each
+    statement."""
 
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self.rows = rows
@@ -219,7 +247,9 @@ class ConversationsCH:
         # ClickHouse answers FINAL on a plain MergeTree with code 181.
         assert "loom.conversations FINAL" not in sql, "FINAL on plain MergeTree"
         # The embeddings reconcile's re-read finds no row left to reconcile.
-        return [] if "FROM loom.conversation_embeddings FINAL" in sql else self.rows
+        if "FROM loom.conversation_embeddings FINAL" in sql:
+            return []
+        return [{"admitted": True, **r} for r in self.rows] if "AS admitted" in sql else self.rows
 
     async def query_one(self, sql: str, params: dict[str, Any] | None = None):
         return None  # the shared embedding cache reads it as a miss
@@ -230,3 +260,67 @@ class ConversationsCH:
     async def execute(self, sql: str, params: dict[str, Any] | None = None, **kw: Any) -> None:
         self.sql.append(sql)
         self.executed.append((sql, params or {}))
+
+
+def identity_has_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The identity helper's slices (`server.memory.app.identity`) long enough that a
+    loaded runner never cuts a gather against a fake: these tests check what it reads."""
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "latency_budget_multiplier", 100.0)
+
+
+def namespace_identity(joins: dict[str, str], hidden: Sequence[str] = ()) -> Any:
+    """The whole identity of a namespace whose map joins each mention of `joins` to its
+    canonical and where a `not_entity` hides each of `hidden`, as
+    `identity.namespace_mapping` answers it."""
+    from datetime import UTC, datetime
+
+    from server.memory.app.identity import EntityIdentity
+    from server.memory.domain.entity_identity import (
+        Decision,
+        Facts,
+        MapRow,
+        clusters,
+        decisions,
+    )
+
+    at = datetime(2026, 1, 1, tzinfo=UTC)
+    made = [Decision(f"hide-{n}", "not_entity", n, "", "", "human:ana", at) for n in hidden]
+    facts = Facts(forward={m: MapRow(m, c) for m, c in joins.items()}, decisions=decisions(made))
+    names = {*joins, *joins.values(), *hidden}
+    return EntityIdentity(
+        "o", "n", facts=facts, by_name=clusters(facts, names), read=frozenset(names)
+    )
+
+
+def identity_answers_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The identity helper's reads (`server.memory.app.identity`) answer no row: no map
+    row, member, decision or degree, and no identity key in the window. Each name is its
+    own entity, and a stub scripted for a read's own statements sees none of them."""
+    from server.core import namespace_write_marks
+    from server.memory.store import entity_identity
+
+    async def nothing(*_a: Any, **_kw: Any) -> Any:
+        return {}
+
+    async def no_members(*_a: Any, **_kw: Any) -> tuple[dict[str, list[str]], set[str]]:
+        return {}, set()
+
+    async def no_rows(*_a: Any, **_kw: Any) -> list[Any]:
+        return []
+
+    async def no_names(*_a: Any, **_kw: Any) -> set[str]:
+        return set()
+
+    async def no_keys(*_a: Any, **_kw: Any) -> frozenset[str]:
+        return frozenset()
+
+    monkeypatch.setattr(entity_identity, "map_rows", nothing)
+    monkeypatch.setattr(entity_identity, "namespace_joins", nothing)
+    monkeypatch.setattr(entity_identity, "namespace_decisions", no_rows)
+    monkeypatch.setattr(entity_identity, "degree", nothing)
+    monkeypatch.setattr(entity_identity, "members_of", no_members)
+    monkeypatch.setattr(entity_identity, "decisions_naming", no_rows)
+    monkeypatch.setattr(entity_identity, "hidden_names", no_names)
+    monkeypatch.setattr(namespace_write_marks, "identity_keys_within", no_keys)

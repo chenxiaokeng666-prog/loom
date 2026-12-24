@@ -1,9 +1,16 @@
-import type { Browser, Locator, Page, TestInfo } from "@playwright/test";
+import * as fs from "node:fs";
+import type { Browser, Locator, Page, Route, TestInfo } from "@playwright/test";
 
 /** A plain JSON object: not null and not an array. Same body as src/lib/guards.ts, which sits
  *  outside the e2e project; request bodies and nested values narrow through this, not a cast. */
 export function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** A routed request's JSON body, or an empty object when it has none. */
+export function posted(route: Route): Record<string, unknown> {
+  const body: unknown = route.request().postDataJSON();
+  return isRecord(body) ? body : {};
 }
 
 /** The value as a string array, or null when it is not an array of strings. */
@@ -22,6 +29,16 @@ export async function pickOption(scope: Page | Locator, name: string | RegExp, v
   await selectTrigger(scope, name).click();
   const page = "page" in scope && typeof scope.page === "function" ? scope.page() : (scope as Page);
   await page.locator(`[cui-select-item][data-value="${value}"]`).click();
+}
+
+/** Resolves once the element's own animations end. Click UI's dialog opens with a 150 ms
+ *  scale, so a size read during it is short of the drawn one. Radix makes the dialog the
+ *  top layer, the one Escape closes, a render after the focus enters it: the wait covers
+ *  that render because the animation outlasts it, which reduced motion would not. */
+export async function settled(l: Locator): Promise<void> {
+  await l.evaluate(async (el) => {
+    await Promise.allSettled(el.getAnimations().map((a) => a.finished));
+  });
 }
 
 /** The locator's bounding box; an element with no box fails the test by name
@@ -62,6 +79,19 @@ export const LOADED_ROW = "main .list-row:not(.list-row-skeleton)";
 
 /** A 44 px target's least measured size: layout can land a 44 px control at 43.99998 px. */
 export const MIN_TARGET_PX = 44 - 0.01;
+
+/** A `/v1/health` answer with one warning, so the health banner shows. */
+export const HEALTH_WARNING = {
+  status: "ok",
+  problems: [
+    {
+      code: "code_tier_failing",
+      severity: "warn",
+      message: "1 code-index tier is failing.",
+      fix: "Check the repository's token, then re-index it.",
+    },
+  ],
+};
 
 /** A walk small enough to expand — five hop-1 nodes, no hop 2 — so `facts.related` has
  *  room under the 200-node cap. */
@@ -146,6 +176,223 @@ const LIST_MINE = {
   ],
 };
 
+/** The `list_mine` rows with `role` on `NAMESPACE`, for a token with no admin claim
+ *  (`viewer: true`), whose role there comes from this row. */
+export const mineAs = (role: "viewer" | "writer") => [{ ...LIST_MINE.rows[0], role }];
+
+/** A row an upstream change names: its key, id and whole writer identity. */
+export interface UpstreamRowFixture {
+  key: string;
+  memory_id: string;
+  agent: string;
+  user_id: string;
+  session_id: string;
+}
+
+/** One changed upstream of a row, as `memory.get`'s `upstream_changes` and an
+ *  `upstream_changed` worklist entry's `upstream` carry it. */
+export interface UpstreamChangeFixture extends UpstreamRowFixture {
+  relation: "depends_on" | "derived_from";
+  change: "revised" | "superseded" | "retired" | "expired";
+  changed_at: string;
+  changed_by: string | null;
+  successor: UpstreamRowFixture | null;
+  since: string;
+  version_then: string | null;
+  version_then_at: string | null;
+  version_then_by: string | null;
+  version_now: string | null;
+  also_settles_other_writers: number;
+  keep_call: { op: "memory.link"; arguments: Record<string, unknown> } | null;
+}
+
+/** The row at `fromKey` rests on `assumption/pg`, which bob revised on 12 Dec after the row
+ *  stood behind alice's text of 3 Dec; `over` replaces any field. The keep call re-affirms
+ *  that edge, as the server builds it. */
+export function upstreamChange(fromKey: string, over: Partial<UpstreamChangeFixture> = {}): UpstreamChangeFixture {
+  const c = {
+    key: "assumption/pg",
+    memory_id: "up-pg",
+    agent: "planner",
+    user_id: "-",
+    session_id: "-",
+    relation: "depends_on" as const,
+    change: "revised" as const,
+    changed_at: "2026-12-12 14:05:00",
+    changed_by: "human:bob",
+    successor: null,
+    since: "2026-12-03 09:00:00",
+    version_then: "100",
+    version_then_at: "2026-12-03 09:00:00",
+    version_then_by: "human:alice",
+    version_now: "200",
+    also_settles_other_writers: 0,
+    ...over,
+  };
+  const keep = { namespace: NAMESPACE, from_key: fromKey, to_key: c.key, relation: c.relation, reaffirm: true };
+  return { keep_call: { op: "memory.link", arguments: keep }, ...c };
+}
+
+/** `memory.get`'s answer for the live row at `key`, written by `planner` (the writer the
+ *  upstream fixtures name), with `over` in place of any field. */
+export function memoryDetail(key: string, over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    found: true,
+    memory_id: `m-${key}`,
+    memory_key: key,
+    value: "We stay on Postgres for the event store.",
+    memory_type: "semantic",
+    confidence: 1,
+    version: 3,
+    pinned: false,
+    created_at: "2026-12-01T09:00:00Z",
+    status: "active",
+    agent: "planner",
+    user_id: "-",
+    session_id: "-",
+    actor: "human:alice",
+    content_sha256: "a".repeat(64),
+    tags: [],
+    ...over,
+  };
+}
+
+/** A decision mined from a meeting, as memory.get serves it to a person who took part: its
+ *  confirmation and the review actions it offers them. */
+export function meetingDecision(key: string, over: Record<string, unknown> = {}): Record<string, unknown> {
+  return memoryDetail(key, {
+    value: "Decided Drop the Redis session cache.",
+    memory_type: "decision",
+    agent: "loom-extractor",
+    origin: "meeting",
+    confirmation: {
+      state: "unconfirmed",
+      by: [],
+      process_checked: false,
+      stale_review: false,
+      needs_evidence: false,
+      marked_wrong: null,
+    },
+    review_actions: ["confirm"],
+    review_refusals: {},
+    review_refusal_text: {},
+    caller_participant: true,
+    caller_review: "",
+    ...over,
+  });
+}
+
+/** decision.review's answer to `call` on `decision`: a confirm by a participant stands, a
+ *  withdraw leaves the decision unconfirmed. */
+export function decisionReviewed(
+  decision: Record<string, unknown>,
+  call: Record<string, unknown>,
+): Record<string, unknown> {
+  const confirmed = call.action === "confirm";
+  const actor = "human:e2e@example.com";
+  return {
+    changed: true,
+    memory_id: decision.memory_id,
+    namespace: decision.namespace ?? NAMESPACE,
+    version: 4,
+    content_sha256: decision.content_sha256,
+    status: "active",
+    confirmation: {
+      state: confirmed ? "confirmed" : "unconfirmed",
+      by: confirmed ? [{ actor, at: "2026-12-14 08:00:00", participant: true }] : [],
+      process_checked: false,
+      stale_review: false,
+      needs_evidence: false,
+      marked_wrong: null,
+    },
+    review_id: confirmed ? "r-confirm" : "r-withdraw",
+    actor,
+    check_flags_reviewed: 0,
+    sha256_before: decision.content_sha256,
+    participant: true,
+  };
+}
+
+/** A meeting decision as decision.review_queue serves it to a person who took part: "18%"
+ *  carries a check flag, and the turns before and after the quote come with it. */
+export function queueRow(key: string, over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    memory_id: `m-${key}`,
+    namespace: NAMESPACE,
+    memory_key: key,
+    sensitivity: "",
+    content_sha256: "a".repeat(64),
+    version: 3,
+    outcome: "Roll out payments in Rusk at 18%",
+    category: "release",
+    scenario: "payments",
+    origin: "meeting",
+    confirmation: {
+      state: "unconfirmed",
+      by: [],
+      process_checked: false,
+      stale_review: false,
+      needs_evidence: false,
+      marked_wrong: null,
+    },
+    check_flags: [
+      {
+        category: "number",
+        text: "18%",
+        field: "quote",
+        quote_index: 0,
+        char_start: 25,
+        char_end: 28,
+        offset_ms: null,
+        said_at: null,
+        suggestion: "",
+        reviewed: false,
+      },
+    ],
+    item: {
+      title: "Weekly planning",
+      topic: "",
+      item_time: "2026-12-10T14:00:00Z",
+      source_uri: "zoom://weekly",
+      source_name: "zoom",
+      link: "https://zoom.us/rec/share/weekly",
+    },
+    quote: {
+      text: "we roll out in Russia at 18% next week",
+      turn_id: 2,
+      speaker: "Ben",
+      offset_start_ms: 5000,
+      offset_end_ms: 9000,
+      said_at: "2026-12-10T14:20:00Z",
+      permalink: "",
+      recording_file: 1,
+      recording_files: 1,
+      offset_text: "0:05 into the recording",
+      link: "https://zoom.us/rec/share/weekly",
+      link_kind: "recording",
+      time_precision: "turn",
+      section_window: "",
+      check_spans: [[25, 28]],
+      low_confidence_spans: [],
+      turn_before: "Ana Ruiz: Where do we start?",
+      turn_after: "Cy: Agreed.",
+    },
+    more_quotes_count: 0,
+    more_quotes: [],
+    review_actions: ["confirm"],
+    review_refusals: {},
+    review_refusal_text: {},
+    caller_participant: true,
+    caller_review: "",
+    ...over,
+  };
+}
+
+/** decision.review_queue's page of `rows`, each from a conversation the caller was in. */
+export function queuePage(rows: Record<string, unknown>[]): Record<string, unknown> {
+  return { rows, total: rows.length, participant_items: rows.length, older_total: 0, next_cursor: "", degraded: [] };
+}
+
 const TAXONOMY = {
   tags: [],
   entities: [
@@ -219,6 +466,9 @@ export interface RecordedCalls {
   trackerSources: number;
   /** How many times `knowledge.source.list` was read. */
   knowledgeSources: number;
+  /** Every `knowledge.catalog` body: the Catalogue tab, a source's Overview and its Edit
+   *  card dialog read it, and the Library's load does not. */
+  catalog: Record<string, unknown>[];
   /** Every `/v1/memory.*` path the page requested — a code/QA-only token must see none. */
   memory: string[];
   /** Every `memory.list` body — the page asks for the fields it renders and the preview
@@ -226,10 +476,14 @@ export interface RecordedCalls {
   list: Record<string, unknown>[];
   /** Every `knowledge.list` body — the Library page asks for the fields its rows read. */
   knowledge: Record<string, unknown>[];
-  /** Every `audit.list` body — the Audit log page asks for the four fields its rows read. */
+  /** Every `audit.list` body — the Audit log page asks for the six fields its rows read. */
   audit: Record<string, unknown>[];
   /** Every `namespace.browse` body — a search over a full page goes to the server. */
   browse: Record<string, unknown>[];
+  /** Every `knowledge.access.explain` body — a source's Explain access sends one per press. */
+  explain: Record<string, unknown>[];
+  /** Every `live.source.*` body, tagged with `op`. */
+  live: Record<string, unknown>[];
   other: string[];
 }
 
@@ -266,6 +520,8 @@ export interface TrackerSourceFixture {
   breaker: { state: string; consecutive_failures: number };
   freshness: Record<string, unknown>;
   namespaces: TrackerSourceNamespaceFixture[];
+  /** The last feed run; `null` for none reported. Absent as a server a release behind. */
+  feed?: { provider: string; last_run_at: string; ok: boolean; error: string } | null;
 }
 
 export const TRACKER_PUBLIC_NS = "tracker-clickhouse";
@@ -361,13 +617,27 @@ export interface CodeRepoFixture {
   my_role: "" | "viewer" | "writer" | "admin";
   source: "config" | "registry";
   searchable: boolean;
+  /** The repository's trunk code namespace, whichever branch the row is. */
+  primary_namespace?: string;
+  /** The trunk a call on the row's access reaches from: its own namespace on the trunk. */
+  trunk_namespace?: string;
+  /** How a branch stands toward its trunk's readers; "" on the trunk. */
+  inheritance?: "" | "inherits" | "from_upgrade" | "off";
+  inherits_trunk_access?: boolean | null;
+  inheritance_blocked_by?: "" | "field" | "undecided" | "classification" | "join_policy" | "unknown";
 }
 
-// `knowledge.formats` as a server answers it with the reference extractor (every format
-// available): each known format sorted by name, with the extensions and media types that
-// name it (`server/core/document_formats.py`).
+// `knowledge.formats` as a server answers it with the reference extractor and a transcriber
+// (every format available): each known format sorted by name, with the extensions and media
+// types that name it (`server/core/document_formats.py`).
 const KNOWLEDGE_FORMATS = {
   formats: [
+    {
+      format: "audio",
+      extensions: ["aac", "flac", "m4a", "mp3", "oga", "ogg", "opus", "wav", "weba"],
+      media_types: ["audio/flac", "audio/mp4", "audio/mpeg", "audio/ogg", "audio/wav", "audio/webm", "audio/x-m4a"],
+      available: true,
+    },
     {
       format: "csv",
       extensions: ["csv", "tsv"],
@@ -399,6 +669,12 @@ const KNOWLEDGE_FORMATS = {
     { format: "text", extensions: ["log", "rst", "text", "txt"], media_types: ["text/plain"], available: true },
     { format: "toml", extensions: ["toml"], media_types: ["application/toml"], available: true },
     {
+      format: "video",
+      extensions: ["m4v", "mov", "mp4", "webm"],
+      media_types: ["video/mp4", "video/quicktime", "video/webm"],
+      available: true,
+    },
+    {
       format: "xlsx",
       extensions: ["xlsx"],
       media_types: ["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
@@ -418,6 +694,24 @@ function isJoinRole(v: unknown): v is (typeof JOIN_ROLES)[number] {
 }
 
 export const CODE_REPO = "ClickHouse/ClickHouse";
+
+// The keys `code.repos` sends on every row whatever `fields` names: the server's
+// `CODE_REPOS_ALWAYS` (`server/code/app/repos.py`), held equal by a unit test.
+const CODE_REPOS_ALWAYS = [
+  "namespace",
+  "tier_health",
+  "groups",
+  "default_branch",
+  "documents",
+  "pr_decisions",
+  "inherits_trunk_access",
+  "inheritance",
+  "inheritance_blocked_by",
+  "may_turn_on_inheritance",
+  "trunk_namespace",
+  "audience_grants",
+  "audience_grants_source",
+];
 
 export function codeReposFixture(now = Date.now()): CodeRepoFixture[] {
   const indexed = new Date(now - 2 * 3600 * 1000).toISOString().slice(0, 19).replace("T", " ");
@@ -443,16 +737,557 @@ export function codeReposFixture(now = Date.now()): CodeRepoFixture[] {
     my_role: "",
     source: "config",
     searchable: true,
+    primary_namespace: "code-clickhouse",
+    trunk_namespace: "code-clickhouse",
+    inheritance: "",
+    inherits_trunk_access: null,
+    inheritance_blocked_by: "",
   });
+  // 25.8 takes the trunk's readers; 25.7's approval rule is stricter than the trunk's.
   return [
     row("code-clickhouse", "master"),
-    row("code-clickhouse-25-8", "25.8"),
-    row("code-clickhouse-25-7", "25.7", "approval"),
+    { ...row("code-clickhouse-25-8", "25.8"), inheritance: "inherits", inherits_trunk_access: true },
+    {
+      ...row("code-clickhouse-25-7", "25.7", "approval"),
+      inheritance: "off",
+      inherits_trunk_access: true,
+      inheritance_blocked_by: "join_policy",
+    },
   ];
 }
 
-/** One document source on the trunk's namespace, as `knowledge.source.list` writes it:
- *  its last turn synced and left one file unconverted. */
+/** `code.agent_use` for `codeReposFixture`'s repository: Claude Code and Cursor over the last
+ *  three weeks, Codex calling the index over MCP with no code hook reporting, data starting
+ *  inside the window, Cursor experimental with its savings and follows not measured, and one
+ *  path to improve. */
+export function agentUseFixture(now = Date.now()): Record<string, unknown> {
+  const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+  // The ISO week's Monday, UTC, `back` weeks before this one.
+  const week = (back: number) => {
+    const d = new Date(now - back * 7 * 86_400_000);
+    return day(d.getTime() - ((d.getUTCDay() + 6) % 7) * 86_400_000);
+  };
+  const ratio = (num: number, den: number) => ({ num, den });
+  const firstEvent = day(now - 18 * 86_400_000);
+  const row = (client: string, wk: string, n: number, tokens: number | null) => ({
+    repo: CODE_REPO,
+    namespaces: ["code-clickhouse", "code-clickhouse-25-8"],
+    client,
+    week: wk,
+    checked: 40 * n,
+    eligible: 4 * n,
+    answered: 3 * n,
+    ran_locally: 36 * n,
+    no_full_answer: n,
+    observed: 0,
+    ran_locally_reasons: [
+      { reason: "modified", count: 20 * n, tokens: 9000 * n },
+      { reason: "targeted_span", count: 15 * n, tokens: 4000 * n },
+      { reason: "index_base_unknown", count: n, tokens: 300 * n },
+    ],
+    no_full_answer_reasons: [{ reason: "index_timeout", count: n, tokens: 500 * n }],
+    outcomes: { followed: 2 * n, re_ran: 0, worked_around: n, none: 0 },
+    answered_of_eligible: ratio(3 * n, 4 * n),
+    answered_of_checked: ratio(3 * n, 40 * n),
+    re_ran_or_worked_around: ratio(n, 3 * n),
+    tokens_saved_net: tokens,
+    sessions: n,
+    mcp: { calls: 5 * n, sessions: n, abstained: n, followed: n, fell_back: 0, unattributed_calls: 0 },
+    new_ops: { "code.rename_plan": n, "code.diagram": 0, "code.read:prefix": n },
+  });
+  // Codex: three MCP calls in one session and no hook event, what `mcp_without_hook` reports.
+  const codex = (wk: string) => ({
+    ...row("codex", wk, 0, 0),
+    ran_locally_reasons: [],
+    no_full_answer_reasons: [],
+    sessions: 1,
+    mcp: { calls: 3, sessions: 1, abstained: 0, followed: 0, fell_back: 0, unattributed_calls: 0 },
+  });
+  const rows = [
+    row("claude-code", week(0), 3, 12000),
+    codex(week(0)),
+    row("cursor", week(0), 1, null),
+    row("claude-code", week(1), 2, 8000),
+    row("claude-code", week(2), 1, -400),
+  ];
+  return {
+    summary: `${CODE_REPO} (2 branches), 28 days: 280 reads and searches checked.`,
+    scope: "repository",
+    since: day(now - 28 * 86_400_000),
+    first_event: firstEvent,
+    rows,
+    totals: [
+      row("claude-code", day(now - 28 * 86_400_000), 6, 19600),
+      codex(day(now - 28 * 86_400_000)),
+      row("cursor", day(now - 28 * 86_400_000), 1, null),
+    ],
+    top_paths: [
+      { namespace: "code-clickhouse", path: "src/Core/Settings.cpp", answers: 4, re_ran: 0, worked_around: 2 },
+    ],
+    sessions_visible: "all",
+    empty_reason: "",
+    notes: [
+      {
+        code: "mcp_without_hook",
+        client: "codex",
+        text: "Codex calls the index over MCP, but no code hook reported: install or enable the Loom plugin; LOOM_SHUNT_REPORT=off also stops hook events.",
+        detail: { calls: "3" },
+      },
+      {
+        code: "data_starts",
+        client: "",
+        text: `Data starts at ${firstEvent}; nothing in this scope was recorded before it.`,
+        detail: { first_event: firstEvent },
+      },
+      {
+        code: "client_experimental",
+        client: "cursor",
+        text: "Cursor (Grok Build) support is experimental; checked with versions 3.34.14, 3.34.23.",
+        detail: { checked_versions: "3.34.14, 3.34.23" },
+      },
+      {
+        code: "savings_not_measured",
+        client: "cursor",
+        text: "Est. tokens saved is not measured for Cursor (Grok Build): Loom has not verified that its refusals reach the model.",
+        detail: {},
+      },
+      {
+        code: "follow_by_tool_unmeasured",
+        client: "cursor",
+        text: "Calls of the tool an answer named are not seen for Cursor (Grok Build); 'followed' is a lower bound.",
+        detail: {},
+      },
+    ],
+    method: "Est. tokens saved (net): for each answer, the local result it replaced, minus the answer's size.",
+  };
+}
+
+/** `code.agent_sessions` for `codeReposFixture`'s repository: the caller's own Claude Code
+ *  session, which answered and was followed, and another person's Cursor session on two
+ *  branches. */
+export function agentSessionsFixture(now = Date.now()): Record<string, unknown> {
+  const at = (hoursAgo: number) => new Date(now - hoursAgo * 3_600_000).toISOString().slice(0, 19).replace("T", " ");
+  return {
+    sessions: [
+      {
+        session_id: "sess-e2e",
+        client: "claude-code",
+        actor: "dev-user",
+        own: true,
+        first_ts: at(3),
+        last_ts: at(2),
+        namespaces: ["code-clickhouse"],
+        checked: 6,
+        answered: 3,
+        re_ran: 0,
+        worked_around: 1,
+        mcp_calls: 2,
+      },
+      {
+        session_id: "sess-e2e-other",
+        client: "cursor",
+        actor: "teammate",
+        own: false,
+        first_ts: at(30),
+        last_ts: at(26),
+        namespaces: ["code-clickhouse", "code-clickhouse-25-8"],
+        checked: 2,
+        answered: 1,
+        re_ran: 1,
+        worked_around: 0,
+        mcp_calls: 0,
+      },
+    ],
+    next_cursor: "",
+    visible: "all",
+    empty_reason: "",
+  };
+}
+
+/** One memory a `session.receipt` read served, with no signal on it. */
+export const servedMemory = (memory_key: string, fields: Record<string, unknown> = {}) => ({
+  namespace: "team",
+  memory_key,
+  version: "2",
+  since: "current",
+  pinned: false,
+  verified: false,
+  used: false,
+  likely_used: false,
+  misled: false,
+  ...fields,
+});
+
+/** `session.receipt` for `agentSessionsFixture`'s own session: two answers that served it
+ *  memories, one before its first code step and one between two, and what it cost. */
+export function sessionReceiptFixture(now = Date.now()): Record<string, unknown> {
+  const start = now - 3 * 3_600_000;
+  const at = (minutes: number) => new Date(start + minutes * 60_000).toISOString();
+  const cost = (usd: number, fields: Record<string, unknown> = {}) => ({
+    usd,
+    input_tokens: 0,
+    output_tokens: 0,
+    embedding_tokens: 0,
+    estimated: false,
+    unpriced_calls: 0,
+    ...fields,
+  });
+  return {
+    session_id: "sess-e2e",
+    client: "claude-code",
+    first_ts: at(-1),
+    last_ts: at(6),
+    own: true,
+    running: false,
+    empty_reason: "",
+    cost: {
+      agent_model: cost(4.12, { input_tokens: 1_200_000, output_tokens: 38_000 }),
+      loom_requests: cost(0.01, { input_tokens: 41_000, embedding_tokens: 9_000 }),
+      loom_background: cost(0.03, { input_tokens: 88_000, output_tokens: 6_000, estimated: true }),
+      total: cost(4.16, {
+        input_tokens: 1_329_000,
+        output_tokens: 44_000,
+        embedding_tokens: 9_000,
+        estimated: true,
+      }),
+      partial: ["subagents_not_counted"],
+      shared_work_note: "Consolidation and repository indexing are shared work, not part of a session.",
+    },
+    reads: [
+      {
+        ts: at(-1),
+        request_id: "req-e2e-1",
+        trigger: "session_start",
+        cause: "",
+        operation: "context.pack",
+        items: [
+          servedMemory("mergetree/parts-limit", { pinned: true, used: true }),
+          servedMemory("mergetree/settings-owner", { since: "changed" }),
+        ],
+      },
+      {
+        ts: at(6),
+        request_id: "req-e2e-2",
+        trigger: "file",
+        cause: "src/Core/Settings.cpp",
+        operation: "context.pack",
+        items: [servedMemory("core/settings-review", { misled: true })],
+      },
+    ],
+    totals: { reads: 2, memories: 3, used: 1, likely_used: 0, misled: 1, no_signal: 1 },
+    silent: { total: 5, by_reason: { same_topic: 4, not_confident: 1 } },
+    silent_known: true,
+    coverage: { receipts_on: true, kept_since: null, truncated: false, starts_before: false },
+    degraded: [],
+    next_cursor: "",
+  };
+}
+
+/** `code.session_timeline` for `agentSessionsFixture`'s own session: two code calls, a local
+ *  search the index answered and the agent followed, a read that ran locally, a shell search,
+ *  a call whose query only its author reads, and one call of the same person that named no
+ *  session. */
+export function sessionTimelineFixture(now = Date.now()): Record<string, unknown> {
+  const start = now - 3 * 3_600_000;
+  const at = (minutes: number, ms = false) => {
+    const iso = new Date(start + minutes * 60_000).toISOString().replace("T", " ");
+    return ms ? iso.slice(0, 23) : iso.slice(0, 19);
+  };
+  const step = (fields: Record<string, unknown>) => ({
+    kind: "code_call",
+    ts: at(0),
+    namespace: "code-clickhouse",
+    repo: CODE_REPO,
+    op: "",
+    query: "",
+    query_hidden: false,
+    route: "",
+    returned_paths: [],
+    returned_ids: [],
+    result_count: 0,
+    abstain: false,
+    origin: "",
+    trace_run_id: "",
+    tool: "",
+    path: "",
+    start_line: 0,
+    end_line: 0,
+    decision: "",
+    reason: "",
+    follow: "",
+    event_id: "",
+    follows: "",
+    outcome: "",
+    only_here: false,
+    redacted: false,
+    ...fields,
+  });
+  return {
+    session_id: "sess-e2e",
+    client: "claude-code",
+    actor: "dev-user",
+    own: true,
+    first_ts: at(0),
+    last_ts: at(58),
+    steps: [
+      step({
+        op: "code.search",
+        query: "MergeTreeSettings max_parts_in_total",
+        route: "lexical",
+        returned_paths: ["src/Storages/MergeTree/MergeTreeSettings.cpp"],
+        returned_ids: ["MergeTreeSettings::loadFromQuery"],
+        result_count: 4,
+        trace_run_id: "trace-e2e-1",
+      }),
+      step({
+        kind: "local",
+        ts: at(2, true),
+        op: "code.search",
+        tool: "Grep",
+        path: "src/Storages/MergeTree/MergeTreeSettings.cpp",
+        decision: "answered",
+        outcome: "followed",
+        event_id: "evt-e2e-1",
+      }),
+      step({
+        kind: "local",
+        ts: at(4, true),
+        tool: "Read",
+        path: "src/Core/Settings.cpp",
+        start_line: 120,
+        end_line: 180,
+        decision: "ran_locally",
+        reason: "targeted_span",
+        follow: "followed",
+        follows: "evt-e2e-1",
+        event_id: "evt-e2e-2",
+      }),
+      step({
+        kind: "local",
+        ts: at(9, true),
+        tool: "Bash:rg",
+        path: "src/Core/Settings.h",
+        decision: "ran_locally",
+        reason: "modified",
+        event_id: "evt-e2e-3",
+      }),
+      step({
+        ts: at(31),
+        op: "code.read",
+        query_hidden: true,
+        route: "symbol",
+        result_count: 1,
+        trace_run_id: "trace-e2e-2",
+      }),
+      step({
+        ts: at(58),
+        op: "code.callers",
+        query: "MergeTreeData::checkPartitionCanBeDropped",
+        route: "graph",
+        result_count: 0,
+        abstain: true,
+        trace_run_id: "trace-e2e-3",
+      }),
+    ],
+    next_cursor: "",
+    total_steps: 6,
+    truncated: false,
+    unattributed: [
+      step({
+        ts: at(40),
+        op: "code.outline",
+        query: "src/Interpreters/Context.h",
+        result_count: 1,
+        trace_run_id: "trace-e2e-4",
+      }),
+    ],
+    compare: null,
+    empty_reason: "",
+  };
+}
+
+/** `code.repo_group.list` for `codeReposFixture`'s branches: one group the caller reads only
+ *  part of, with the restricted 25.7 branch request-only and one member the caller cannot
+ *  see, counted. */
+export function repoGroupsFixture(): Record<string, unknown>[] {
+  return [
+    {
+      repo_group: "clickhouse-releases",
+      members: ["code-clickhouse", "code-clickhouse-25-8", "code-clickhouse-25-7"],
+      description: "The trunk and the supported release branches",
+      readable: false,
+      maintainer: false,
+      unreadable: ["code-clickhouse-25-7"],
+      hidden_members: 1,
+      not_indexed: 0,
+      version: 1,
+      updated_at: "2026-09-16T00:00:00+00:00",
+    },
+  ];
+}
+
+/** A source's upstream budget as `knowledge.source.list` answers it to a namespace admin. */
+export function sourceRateFixture(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    state: "ok",
+    declared_rps: 3,
+    learned_rps: null,
+    rate_rps: 3,
+    paused_until: "",
+    rate_limited_24h: 0,
+    ...over,
+  };
+}
+
+/** A viewer's and a namespace admin's `knowledge.catalog` page and an approved composite
+ *  read's card, as the server models write them (tests/unit/test_catalog_wire_fixture.py);
+ *  the Catalogue's unit tests read them too. */
+export function catalogPages(): {
+  viewer: Record<string, unknown>;
+  admin: Record<string, unknown>;
+  composite: Record<string, unknown>;
+} {
+  return JSON.parse(fs.readFileSync(new URL("../src/api/catalog.fixture.json", import.meta.url), "utf8"));
+}
+
+/** A composite read's declaration file: one parameter, a search and a fetch of what it
+ *  finds. */
+export const COMPOSITE_FILE = {
+  name: "blocker_fixes",
+  description: "Blocker issues matching a topic and the changes that fix them.",
+  params: [{ name: "topic", type: "string", required: true, description: "Words the blocker issues contain." }],
+  parts: [
+    { id: "blockers", kind: "search", request: { top_k: 20 }, bindings: [{ path: "query", param: "topic" }] },
+    {
+      id: "fixes",
+      kind: "fetch",
+      request: { links: { relations: ["fixed_by"], direction: "out", depth: 1 } },
+      bindings: [{ path: "items[].source_uri", part: "blockers", select: "addresses" }],
+    },
+  ],
+};
+
+const COMPOSITE_OPS: Record<string, string> = {
+  search: "search.query",
+  fetch: "knowledge.get",
+  query: "knowledge.query",
+  live: "live.query",
+};
+
+/** The digest the nth version stored here gets. */
+export const compositeDigest = (n: number) => `${n}`.repeat(12).padEnd(64, "0");
+
+export interface CompositeServer {
+  /** Every `knowledge.composite.*` body, tagged with `op`. */
+  calls: Record<string, unknown>[];
+  /** Every `knowledge.catalog` body. */
+  catalog: Record<string, unknown>[];
+}
+
+/**
+ * Answer the `knowledge.composite.*` ops and `knowledge.catalog` from a store of their own;
+ * call it after `installApi`, whose routes it takes over. A set stores a pending version
+ * (a dry run stores nothing) that supersedes the pending one; an approve makes it the
+ * serving version; a remove with a digest discards that pending version, and without one
+ * retires the name. The catalogue answers `page` with the card of each serving composite
+ * after its sources.
+ */
+export async function installComposites(page: Page, catalogPage: Record<string, unknown>): Promise<CompositeServer> {
+  const server: CompositeServer = { calls: [], catalog: [] };
+  const entries: Record<string, unknown>[] = [];
+  let stored = 0;
+  const entryOf = (body: Record<string, unknown>, digest: string): Record<string, unknown> => {
+    const ns = String(body.namespace);
+    const parts = (body.parts as Record<string, unknown>[]).map((p) => ({
+      id: p.id,
+      kind: p.kind,
+      op: COMPOSITE_OPS[String(p.kind)],
+      namespace: ns,
+      request: p.request ?? {},
+      bindings: p.bindings ?? [],
+    }));
+    const params = ((body.params ?? []) as Record<string, unknown>[]).map((p) => ({
+      required: false,
+      default: null,
+      description: "",
+      ...p,
+    }));
+    return {
+      name: body.name,
+      digest,
+      state: "pending",
+      description: body.description,
+      params,
+      parts,
+      waves: [parts.map((p) => p.id)],
+      example: { op: `${ns}/composite/${String(body.name)}`, params: { topic: "<topic>" } },
+      set_at: "2026-12-01T09:30:00Z",
+      approved_at: null,
+      lint: [{ rule: "missing_limits", action: "advise", field: "description", detail: "" }],
+    };
+  };
+  const card = (e: Record<string, unknown>) => {
+    const template = catalogPages().composite;
+    return {
+      ...template,
+      name: e.name,
+      description: e.description,
+      composite: { ...(template.composite as Record<string, unknown>), digest: e.digest, example: e.example },
+    };
+  };
+  await page.route("**/v1/knowledge.catalog", async (route) => {
+    server.catalog.push(route.request().postDataJSON() as Record<string, unknown>);
+    const serving = entries.filter((e) => e.state === "approved").map(card);
+    const sources = [...((catalogPage.sources ?? []) as Record<string, unknown>[]), ...serving];
+    return route.fulfill({ json: { ...catalogPage, sources } });
+  });
+  await page.route("**/v1/knowledge.composite.*", async (route) => {
+    const op = new URL(route.request().url()).pathname.replace(/^\/v1\//, "");
+    const body = route.request().postDataJSON() as Record<string, unknown>;
+    server.calls.push({ op, ...body });
+    const named = (state: string) => entries.findIndex((e) => e.name === body.name && e.state === state);
+    if (op === "knowledge.composite.list") {
+      const shown = body.include_pending ? entries : entries.filter((e) => e.state === "approved");
+      return route.fulfill({ json: { composites: shown, applied: [], truncated: false } });
+    }
+    if (op === "knowledge.composite.set") {
+      const parts = (body.parts as Record<string, unknown>[]).map((p) => ({
+        id: p.id,
+        kind: p.kind,
+        op: COMPOSITE_OPS[String(p.kind)],
+        valid: true,
+        errors: [],
+      }));
+      const digest = compositeDigest(body.dry_run ? stored + 1 : ++stored);
+      const entry = entryOf(body, digest);
+      const answer = { name: body.name, digest, parts, waves: entry.waves, lint: entry.lint };
+      if (body.dry_run) return route.fulfill({ json: { ...answer, state: null, stored: false } });
+      const pending = named("pending");
+      if (pending >= 0) entries.splice(pending, 1);
+      entries.push(entry);
+      return route.fulfill({ json: { ...answer, state: "pending", stored: true } });
+    }
+    if (op === "knowledge.composite.approve") {
+      const entry = entries.find((e) => e.name === body.name && e.digest === body.digest);
+      if (!entry) return route.fulfill({ status: 404, json: { detail: { code: "NOT_FOUND" } } });
+      const was = named("approved");
+      if (was >= 0) entries.splice(was, 1);
+      Object.assign(entry, { state: "approved", approved_at: "2026-12-01T10:00:00Z" });
+      return route.fulfill({ json: { name: body.name, digest: body.digest, state: "approved", changed: true } });
+    }
+    // knowledge.composite.remove
+    const removed = entries.filter(
+      (e) => e.name === body.name && (body.digest ? e.digest === body.digest && e.state === "pending" : true),
+    );
+    for (const e of removed) entries.splice(entries.indexOf(e), 1);
+    return route.fulfill({ json: { name: body.name, removed: removed.map((e) => e.digest) } });
+  });
+  return server;
+}
+
+/** One document source on the trunk's namespace, as `knowledge.source.list` writes it to a
+ *  namespace admin: its last turn synced and left one file unconverted, and its upstream
+ *  budget runs at 3 requests a second. */
 export function knowledgeSourcesFixture(): Record<string, unknown>[] {
   return [
     {
@@ -483,8 +1318,269 @@ export function knowledgeSourcesFixture(): Record<string, unknown>[] {
         skipped: 0,
         error: "",
       },
+      rate: sourceRateFixture(),
     },
   ];
+}
+
+/** A derived link from the document read: the rule, the linked item, the items its path
+ *  passed and the rule's facet values of the linked item. */
+export interface DerivedLinkFixture {
+  rule: string;
+  to: string;
+  title: string;
+  via: string[];
+  projected?: Record<string, string[]>;
+}
+
+/** What a read with `links.derived` answers: these derived links and rule warnings, or with
+ *  `"dropped"` none, `links.derived` named in `ignored_args` and no `derived_warnings`, as a
+ *  server that predates derived rules answers. */
+export type DerivedLinksOption =
+  | { links: DerivedLinkFixture[]; warnings: { rule: string; reason: string; relation: string }[] }
+  | "dropped";
+
+/** A fix and its backport through it, each with its target branch. */
+export const DERIVED_LINKS: DerivedLinksOption = {
+  links: [
+    {
+      rule: "fix_lines",
+      to: "changes/7.md",
+      title: "Batch cart price lookups",
+      via: [],
+      projected: { target_branch: ["main"] },
+    },
+    {
+      rule: "fix_lines",
+      to: "changes/8.md",
+      title: "Batch cart price lookups for release 2.3",
+      via: ["changes/7.md"],
+      projected: { target_branch: ["release-2.3"] },
+    },
+  ],
+  warnings: [],
+};
+
+/** An agent's finding in the document links fixture: its record, and the link from the
+ *  document read. */
+export const FINDING_RECORD = `record:${NAMESPACE}/finding/finding%3A3f9a`;
+export const FINDING_SUMMARY = "The retry loop drops the last page of results.";
+
+/** How `knowledge.links.confirm` answers in `routeDocumentLinks`: `ok` confirms the finding,
+ *  so every later read lists it decided; `changed` answers 409 `finding_changed`, and no
+ *  later read lists the finding, as its record names another item; `absent` leaves the op
+ *  to `installApi`'s `absentOps`, as a server a release behind. */
+export type LinksConfirm = "ok" | "changed" | "absent";
+
+export interface DocumentLinksRoute {
+  /** The `links` each `knowledge.get` sent. */
+  links: Record<string, unknown>[];
+  /** The bodies `knowledge.links.confirm` was sent. */
+  confirms: Record<string, unknown>[];
+}
+
+/** `knowledge.get` of any document: its text, and with `links` its links' graph, strong
+ *  links one hop away, the two-hop nodes when `depth` is 2, a lead when `authority` is
+ *  `all`, and with `derived` the `derivedLinks` (none by default). With `linksConfirm`, an
+ *  agent's finding on the document too, a lead until `knowledge.links.confirm` confirms it.
+ *  Routed after `installApi`. */
+export async function routeDocumentLinks(
+  page: Page,
+  {
+    derivedLinks = { links: [], warnings: [] },
+    linksConfirm,
+  }: { derivedLinks?: DerivedLinksOption; linksConfirm?: LinksConfirm } = {},
+): Promise<DocumentLinksRoute> {
+  const sent: DocumentLinksRoute = { links: [], confirms: [] };
+  let decided = false;
+  let moved = false;
+  const node = (address: string, title: string, hop: number, kind = "document") => ({
+    address,
+    title,
+    kind,
+    namespace: NAMESPACE,
+    state: "live",
+    hop,
+  });
+  const edge = (from: string, to: string, relation: string, hop: number, authority = "strong") => ({
+    from,
+    to,
+    relation,
+    direction: "in",
+    authority,
+    basis: "declared",
+    asserters: [`field:${relation}`],
+    attributes: {},
+    validity: {},
+    hop,
+  });
+  const finding = (uri: string) => ({
+    ...edge(uri, FINDING_RECORD, "suspected_cause", 1, decided ? "strong" : "lead"),
+    direction: "out",
+    basis: decided ? "decided" : "inferred",
+    asserters: decided ? ["agent:process:triage-bot", "person:human:admin@example.com"] : ["agent:process:triage-bot"],
+  });
+  await page.route("**/v1/knowledge.get", (route) => {
+    const body = posted(route);
+    const uri = String(body.source_uri);
+    const doc = {
+      found: true,
+      source_uri: uri,
+      title: "Runbook 0: lane 0 recovery",
+      content: "# Runbook",
+      revision: 1,
+      tags: [],
+    };
+    if (!isRecord(body.links)) return route.fulfill({ json: doc });
+    const links = body.links;
+    sent.links.push(links);
+    const nodes = [node(uri, doc.title, 0), node("changes/7.md", "Batch cart price lookups", 1)];
+    const edges: Record<string, unknown>[] = [edge("changes/7.md", uri, "fixed_by", 1)];
+    if (links.depth === 2) {
+      nodes.push(node("changes/8.md", "Batch cart price lookups for release 2.3", 2));
+      edges.push(edge("changes/8.md", "changes/7.md", "backported_as", 2));
+    }
+    if (links.authority === "all") {
+      nodes.push(node("notes/standup.md", "Standup notes", 1));
+      edges.push(edge("notes/standup.md", uri, "mentioned_by", 1, "lead"));
+    }
+    if (linksConfirm && !moved && (decided || links.authority === "all")) {
+      nodes.push(node(FINDING_RECORD, FINDING_SUMMARY, 1, "record"));
+      edges.push(finding(uri));
+    }
+    const graph = { nodes, edges, truncated: false };
+    if (links.derived === true) {
+      if (derivedLinks === "dropped")
+        return route.fulfill({ json: { ...doc, graph, applied: [], ignored_args: ["links.derived"] } });
+      for (const { rule, to, title, via, projected } of derivedLinks.links) {
+        const hop = via.length + 1;
+        if (!nodes.some((n) => n.address === to)) nodes.push(node(to, title, hop));
+        edges.push({
+          ...edge(uri, to, rule, hop),
+          direction: "out",
+          basis: "inferred",
+          asserters: [],
+          derived: true,
+          via,
+          ...(projected ? { projected } : {}),
+        });
+      }
+      return route.fulfill({
+        json: { ...doc, graph: { ...graph, derived_warnings: derivedLinks.warnings }, applied: [] },
+      });
+    }
+    return route.fulfill({ json: { ...doc, graph, applied: [] } });
+  });
+  if (linksConfirm && linksConfirm !== "absent")
+    await page.route("**/v1/knowledge.links.confirm", (route) => {
+      sent.confirms.push(posted(route));
+      if (linksConfirm === "changed") {
+        moved = true;
+        return route.fulfill({
+          status: 409,
+          json: {
+            detail: {
+              code: "PRECONDITION_FAILED",
+              message: "The finding now names issue://example/app/3; nothing was confirmed.",
+              reason: "finding_changed",
+              current_address: "issue://example/app/3",
+            },
+          },
+        });
+      }
+      decided = true;
+      return route.fulfill({ json: { written: true } });
+    });
+  return sent;
+}
+
+/** A Zoom source whose retention Privacy and retention… sets, with `knowledge.source.list`,
+ *  `inspect` and `set_retention` answered from one state: a dry run counts 214 transcripts,
+ *  a confirm with the source's name and the dry run's hash opens a pending change the row
+ *  shows, and `cancel_pending` takes it away. Routed after `installApi`, so it answers
+ *  those three ops. Returns the bodies `set_retention` was sent. */
+export async function routeSourceRetention(page: Page, name: string): Promise<Record<string, unknown>[]> {
+  const sent: Record<string, unknown>[] = [];
+  const hash = "a".repeat(64);
+  let pending: Record<string, unknown> | null = null;
+  const source = () => ({
+    ...knowledgeSourcesFixture()[0],
+    name,
+    kind: "recording",
+    config: { provider: "zoom", ids: ["81234567890"] },
+    items: [],
+    retention_days: 0,
+    retention_scope: "all",
+    effective_retention: null,
+    retention_unknown_time: 0,
+    retention_pending: 0,
+    pending_changes: pending ? [pending] : [],
+    retention_unreadable: false,
+    recording_links: false,
+    participants: "available",
+    missing_scope: "",
+  });
+  const answer = (over: Record<string, unknown>) => ({
+    name,
+    retention_days: 0,
+    retention_scope: "all",
+    effective_retention: null,
+    changed: false,
+    would_delete: null,
+    pending_change: null,
+    previous: null,
+    restored: "",
+    retention_unreadable: false,
+    ...over,
+  });
+  await page.route(/\/v1\/knowledge\.source\.(list|inspect|set_retention)$/, async (route) => {
+    const op = new URL(route.request().url()).pathname.split(".").pop();
+    if (op === "list") return route.fulfill({ json: { enabled: true, sources: [source()] } });
+    if (op === "inspect") return route.fulfill({ json: { ...source(), documents: [] } });
+    const body = (route.request().postDataJSON() ?? {}) as Record<string, unknown>;
+    sent.push(body);
+    if (body.cancel_pending) {
+      pending = null;
+      return route.fulfill({
+        json: answer({ changed: true, restored: "Retention goes back to none, and nothing is deleted." }),
+      });
+    }
+    if (body.dry_run)
+      return route.fulfill({
+        json: answer({
+          would_delete: {
+            documents: 214,
+            by_type: { meeting_transcript: 214 },
+            decisions_deleted: 37,
+            restorable: false,
+            decisions_kept: 5,
+            decisions_exact: true,
+            documents_on_hold: 0,
+            unknown_time: 0,
+            as_of: new Date().toISOString(),
+            expires_at: new Date(Date.now() + 600_000).toISOString(),
+            preview_sha256: hash,
+          },
+        }),
+      });
+    if (body.confirm !== name || body.preview_sha256 !== hash)
+      return route.fulfill({
+        status: 422,
+        json: { detail: { code: "CONFIRM_REQUIRED", message: "Type the source's name." } },
+      });
+    pending = {
+      id: "pc_1",
+      cause: "retention",
+      deletes_at: new Date(Date.now() + 3_600_000).toISOString(),
+      documents: 214,
+      by_type: { meeting_transcript: 214 },
+      previous: { retention_days: 0, retention_scope: "all" },
+      next: { retention_days: body.retention_days, retention_scope: "all" },
+      confirmed_by: "admin",
+    };
+    return route.fulfill({ json: answer({ changed: true, pending_change: pending }) });
+  });
+  return sent;
 }
 
 /** A token with the flat VIEWER role and no admin claim. */
@@ -613,8 +1709,8 @@ const INCIDENT_ROWS = [
     top_function: "src/Storages/MergeTree/MergeTreeData.cpp",
   },
 ];
-// The `duplicates` template's rows for 119601: 116490 and 116481 are `related_to`
-// (direction "out": the seed relates to them), not `duplicate_of` — the picture must say
+// The `duplicates` template's rows for 119601: 116490 and 116481 are `references`
+// (direction "out": the seed references them), not `duplicate_of` — the picture must say
 // so.
 const DUPLICATE_ROWS: Record<number, Record<string, unknown>[]> = {
   119601: [
@@ -629,7 +1725,7 @@ const DUPLICATE_ROWS: Record<number, Record<string, unknown>[]> = {
       closed_at: null,
       open: true,
       has_test: null,
-      rel_type: "related_to",
+      rel_type: "references",
       direction: "out",
       state_reason: "",
     },
@@ -644,7 +1740,7 @@ const DUPLICATE_ROWS: Record<number, Record<string, unknown>[]> = {
       closed_at: null,
       open: true,
       has_test: null,
-      rel_type: "related_to",
+      rel_type: "references",
       direction: "out",
       state_reason: "",
     },
@@ -861,6 +1957,9 @@ export interface InstallOptions {
   /** Answer `knowledge.source.list` with these sources and `enabled: true`, or 404 it
    *  ("absent"). Default: none, sync off. */
   knowledgeSources?: "absent" | Record<string, unknown>[];
+  /** Answer `live.source.list` with these live sources, which an add, approval or remove
+   *  changes for the next list, or 404 every `live.source.*` op ("absent"). Default: none. */
+  liveSources?: "absent" | Record<string, unknown>[];
   /** Sign in as a flat VIEWER instead of a platform admin. */
   viewer?: boolean;
   /** The token's `namespaces` claim (default: `[NAMESPACE]`). */
@@ -877,6 +1976,8 @@ export interface InstallOptions {
   savedNamespace?: string | null;
   /** Answer `code.repos` with these rows (joins flip their standing). Default: none. */
   codeRepos?: CodeRepoFixture[];
+  /** Answer `code.repo_group.list` with these groups. Default: none. */
+  repoGroups?: Record<string, unknown>[];
   /** Answer `memory.list` with this many rows, each carrying a ~600-character preview — a
    *  render-budget fixture. Default: the empty list. */
   memoryRows?: number;
@@ -912,6 +2013,18 @@ export interface InstallOptions {
    *  sections, each short enough to fit the list's preview (`value_truncated: false`), so
    *  the page has no row to read after the list. Default: the empty list. */
   profileRows?: number;
+  /** A server a release behind, per op ("knowledge.source.update"): the request fields it
+   *  names in `ignored_args`, merged into the op's answer when the request sent them. */
+  ignoring?: Partial<Record<string, string[]>>;
+  /** Ops a server a release behind does not serve: answered 404 `UNKNOWN_OP`. */
+  absentOps?: string[];
+  /** Answer `knowledge.access.explain` with this (default: the answer for an item the
+   *  namespace does not hold). */
+  accessExplain?: { reads: boolean; codes: string[] };
+  /** Answer `knowledge.catalog` with these pages, each a later page's `next.cursor` reads
+   *  (a request naming `sources` gets those cards alone), or a 500 with a request id
+   *  ("error"); `absentOps` answers it as absent. Default: one empty page. */
+  catalog?: "error" | Record<string, unknown>[];
 }
 
 /** A token that names only a code index and a tracker namespace — a QA team's or a
@@ -954,13 +2067,17 @@ export async function installApi(page: Page, options: InstallOptions = {}): Prom
     join: [],
     trackerSources: 0,
     knowledgeSources: 0,
+    catalog: [],
     memory: [],
     list: [],
     knowledge: [],
     audit: [],
     browse: [],
+    explain: [],
+    live: [],
     other: [],
   };
+  const live = options.liveSources === "absent" ? null : [...(options.liveSources ?? [])];
   // The tracker sources and the caller's standing on each namespace; a join, a withdrawal
   // or a leave flips the standing the next list returns, and list_mine grows a `kind: qa`
   // grant row for a joined namespace.
@@ -1007,10 +2124,40 @@ export async function installApi(page: Page, options: InstallOptions = {}): Prom
     } catch {
       /* not JSON */
     }
+    const op = url.pathname.replace(/^\/v1\//, "");
+    if (options.absentOps?.includes(op))
+      return route.fulfill({
+        status: 404,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "UNKNOWN_OP", message: "unknown operation" }),
+      });
+    // The fields an older server names as ignored: those of its list the request sent.
+    const ignored = (options.ignoring?.[op] ?? []).filter((field) => field in body);
     const json = (b: unknown) =>
-      route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(b) });
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(
+          ignored.length && isRecord(b)
+            ? { ...b, ignored_args: [...(Array.isArray(b.ignored_args) ? b.ignored_args : []), ...ignored] }
+            : b,
+        ),
+      });
     const ns = String(body.namespace ?? "");
     if (url.pathname.startsWith("/v1/memory.")) calls.memory.push(url.pathname);
+    if (op.startsWith("live.source.")) {
+      calls.live.push({ op, ...body });
+      if (live === null)
+        return route.fulfill({
+          status: 404,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "UNKNOWN_OP", message: "unknown operation" }),
+        });
+      const [status, answer] = liveAnswer(live, op, body);
+      return status === 200
+        ? json(answer)
+        : route.fulfill({ status, contentType: "application/json", body: JSON.stringify(answer) });
+    }
     switch (url.pathname) {
       case "/v1/whoami":
         return json(who);
@@ -1024,6 +2171,40 @@ export async function installApi(page: Page, options: InstallOptions = {}): Prom
             connect_url: `/settings/connected-accounts?kind=${kind}`,
           })),
         });
+      case "/v1/delegation.list":
+        return json({
+          org: String(body.org ?? ""),
+          scope: "own",
+          delegations: [],
+          next_cursor: "",
+          last_use_unread: false,
+        });
+      // Well-shaped empties for the four reads of Health's namespace section, which its Is it
+      // good tab opens with every other section of that tab; the default answer's bare rows
+      // would make them throw.
+      case "/v1/memory.health":
+        return json({
+          live: 0,
+          recalled_ever: 0,
+          silent: 0,
+          silent_older: 0,
+          silent_share: 0,
+          silent_after_days: Number(body.silent_after_days ?? 30),
+          staleness: { expiring_7d: 0 },
+        });
+      case "/v1/calibration.get":
+        return json({
+          source: "scalar",
+          embedder_model: "",
+          noise_floor: 0,
+          abstain_threshold: 0,
+          conflict_threshold: 0,
+          duplicate_threshold: 0,
+        });
+      case "/v1/memory.extraction_status":
+        return json({ batches: [], pending: 0, failed: 0 });
+      case "/v1/memory.user_corrections.list":
+        return json({ counting: true, shown: "own", events: [] });
       // Well-shaped empties for the two summaries the Sharing and Usage views read fields
       // of; the default answer's bare rows/entries would make them throw.
       case "/v1/me/sharing-summary":
@@ -1047,6 +2228,7 @@ export async function installApi(page: Page, options: InstallOptions = {}): Prom
             member_count: 1,
             writes_7d: 0,
             recalls_7d: 0,
+            served_7d: 0,
           })),
           agents: [],
           agent_namespaces: [],
@@ -1178,7 +2360,33 @@ export async function installApi(page: Page, options: InstallOptions = {}): Prom
       case "/v1/task.history":
         return json(taskHistoryFixture(String(body.task_id ?? "")));
       case "/v1/code.repos":
-        return json({ repos: projectRows(codeRepos, body, "namespace") });
+        return json({ repos: projectRows(codeRepos, body, CODE_REPOS_ALWAYS) });
+      case "/v1/code.index_status": {
+        const row = codeRow(ns);
+        if (!row) return route.fulfill({ status: 404, json: { detail: "Repository not found" } });
+        const { indexed_at: _indexedAt, ...repo } = row;
+        return json({
+          ...repo,
+          scip_commit: "",
+          scip_commit_py: "",
+          compiler_tiers: [],
+          pr_cursor: "",
+          last_refresh_detail: "",
+          path_prefixes: [],
+          state: {},
+          workers: {},
+        });
+      }
+      case "/v1/code.repo_group.list":
+        return json({ groups: options.repoGroups ?? [] });
+      case "/v1/code.agent_use":
+        return json(agentUseFixture());
+      case "/v1/code.agent_sessions":
+        return json(agentSessionsFixture());
+      case "/v1/code.session_timeline":
+        return json(sessionTimelineFixture());
+      case "/v1/session.receipt":
+        return json(sessionReceiptFixture());
       case "/v1/skill.list":
         // The built-in skills hold no draft: the Review queue's count of the drafts that
         // wait is zero here.
@@ -1193,10 +2401,18 @@ export async function installApi(page: Page, options: InstallOptions = {}): Prom
           total: 3,
           next_cursor: "",
         });
+      case "/v1/skill.usage":
+        // The built-in skills are no namespace's: the report names none.
+        return json({ window_days: 30, statement: "", skills: [] });
+      case "/v1/knowledge.corrections.list":
+        // What an opened report's Corrections section and the Corrections tab read: none.
+        return json({ items: [], next_cursor: "" });
       case "/v1/knowledge.suites.list":
         return json({ suites: SUITES });
       case "/v1/knowledge.suites.get":
         return json(suiteFixture(String(body.suite ?? "")));
+      case "/v1/memory.clean_up":
+        return json(cleanUpFixture(String(body.group)));
       case "/v1/memory.copy_rule.list":
         return json({ rules: COPY_RULES });
       case "/v1/memory.copy_rule.run":
@@ -1222,7 +2438,13 @@ export async function installApi(page: Page, options: InstallOptions = {}): Prom
       case "/v1/run.get":
         return json(runGetFixture(runRowsFixture(options.runRows ?? 0, ns), String(body.run_id ?? "")));
       case "/v1/run.reliance":
-        return json(RUN_RELIANCE_FIXTURE);
+        return json(runRelianceFixture(String(body.namespace ?? ns)));
+      case "/v1/run.revision_runs":
+        return json(
+          revisionRunsFixture(String(body.namespace ?? ns), String(body.kind ?? "memory"), String(body.key ?? "")),
+        );
+      case "/v1/run.compare_revisions":
+        return json(compareRevisionsFixture(body));
       case "/v1/tracker.source.list":
         calls.trackerSources++;
         if (trackerSources === null) {
@@ -1243,6 +2465,48 @@ export async function installApi(page: Page, options: InstallOptions = {}): Prom
           });
         }
         return json({ sources: options.knowledgeSources ?? [], enabled: options.knowledgeSources !== undefined });
+      case "/v1/knowledge.source.list_org":
+        return json(orgSourcesPage(body));
+      // The Catalogue's Composite reads: none, until a spec installs its own
+      // (`installComposites`).
+      case "/v1/knowledge.composite.list":
+        return json({ composites: [], applied: [], truncated: false });
+      case "/v1/knowledge.catalog": {
+        calls.catalog.push(body);
+        const pages = options.catalog ?? [];
+        if (pages === "error")
+          return route.fulfill({
+            status: 500,
+            contentType: "application/json",
+            headers: { "X-Request-Id": "req-catalog" },
+            body: JSON.stringify({ detail: { code: "INTERNAL", message: "The catalogue could not be read." } }),
+          });
+        // A page's cursor is its place: `p1` reads the second page.
+        const at = typeof body.cursor === "string" ? Number(body.cursor.slice(1)) : 0;
+        const answer: Record<string, unknown> = {
+          sources: [],
+          repository_sets: [],
+          pushed_sets: [],
+          summary: [],
+          ...pages[at],
+        };
+        const named = Array.isArray(body.sources) ? body.sources : [];
+        const cards = Array.isArray(answer.sources) ? answer.sources : [];
+        return json({
+          ...answer,
+          ...(named.length && { sources: cards.filter((c) => isRecord(c) && named.includes(c.name)) }),
+          next:
+            at + 1 < pages.length
+              ? { tool: "loom_op", op: "knowledge.catalog", arguments: { cursor: `p${at + 1}` } }
+              : null,
+        });
+      }
+      case "/v1/knowledge.access.explain":
+        calls.explain.push(body);
+        return json(options.accessExplain ?? { reads: false, codes: ["item_not_found"] });
+      case "/v1/knowledge.source.worker_accounts":
+        // No worker is set up here, so the Sources list shows no "Worker accounts" entry.
+        return json({ status: "unavailable", profiles: [] });
       case "/v1/namespace.join": {
         calls.join.push({ op: "join", ...body });
         const code = codeRow(ns);
@@ -1379,6 +2643,59 @@ export async function installApi(page: Page, options: InstallOptions = {}): Prom
           warnings: 0,
           infos: 0,
         });
+      // The audit card's stored counts: none stored, and none being stored.
+      case "/v1/namespace.findings_history":
+        return json({
+          org: "dev",
+          namespace: String(body.namespace ?? ""),
+          window_days: 30,
+          scheduled: false,
+          cadence_seconds: 86_400,
+          codes: [],
+          days: [],
+          not_shown: [],
+        });
+      // A namespace that holds no vectors: every class with its default and no scope, so
+      // the settings dialog offers no method to set.
+      case "/v1/knowledge.vector_search_status":
+        return json({
+          classes: ["documents", "memory", "code", "conversations", "entities", "tracker", "other"].map((c) => ({
+            vector_class: c,
+            default: c === "documents" ? "hnsw" : "codes_first",
+            exact_tables: [],
+            embedding_model: "m",
+            embedding_dim: 1536,
+            vector_copy: null,
+            scopes: [],
+          })),
+          can_change_defaults: false,
+          org_budget: null,
+        });
+      // A namespace no SQL user is granted: the settings dialog's SQL read access line.
+      case "/v1/insights.sql_access":
+        return json({
+          grants: [],
+          total: 0,
+          truncated: false,
+          views_unread: false,
+          restricted: false,
+          restricted_in_configuration_only: false,
+          statement: "No SQL user is granted this namespace.",
+        });
+      // No meeting or chat decision waits for review.
+      case "/v1/decision.review_queue":
+        return json(queuePage([]));
+      // No stored credential: a source's, a repository's or a registration's admin sees the
+      // section's empty state, which the default answer's bare rows would make throw.
+      case "/v1/credentials.list":
+        return json({
+          credentials: [],
+          next_cursor: null,
+          max_age_days: 0,
+          uses_note:
+            "Uses are shown only within your view (for a platform admin, a bot key's as /v1/admin/bots.list lists its roles); a credential shown with no use may be used outside it.",
+          as_of: "2026-11-01T10:00:00Z",
+        });
       default:
         break;
     }
@@ -1386,6 +2703,219 @@ export async function installApi(page: Page, options: InstallOptions = {}): Prom
     return json({ rows: [], entries: [], total: 0, today: 0, truncated: false });
   });
   return calls;
+}
+
+/** The digest `live.source.set_spec` answers for any spec here. */
+export const LIVE_DIGEST = "3f9a0c4be1d2".padEnd(64, "0");
+
+/** A live source as `live.source.list` answers a namespace admin: registered, its
+ *  checklist passing, waiting for an approved spec. */
+export function liveSourceRow(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    name: "events",
+    source_id: "src-events",
+    engine: "clickhouse",
+    credential_mode: "service",
+    generation: 1,
+    check_state: "pending",
+    serving: "pending",
+    checked_at: "2026-11-01T10:00:00Z",
+    check_ok_at: "2026-11-01T10:00:00Z",
+    check_expires_at: "2026-11-01T12:00:00Z",
+    objects: ["analytics.events"],
+    cluster_reads: false,
+    active_spec: "",
+    pending_spec: "",
+    operations: [],
+    ad_hoc_sql: false,
+    checks: [
+      { item: 1, code: "host", ok: true, sentence: "The host resolves to an address Loom may reach." },
+      { item: 7, code: "grants", ok: true, sentence: "The user holds only SELECT and SHOW access." },
+    ],
+    host: "db.example.com",
+    login: "loom_reader",
+    port: 9440,
+    secure: true,
+    database: "analytics",
+    replica_hosts: [],
+    limits: {
+      estimate_max_rows: 1_000_000_000,
+      max_execution_s: 60,
+      max_range_s: 604_800,
+      min_step_s: 15,
+      max_points_per_series: 11_000,
+      max_series: 500,
+      max_in_flight: 4,
+      permission_lag_s: 60,
+    },
+    attested_objects: [],
+    value_columns: [],
+    required_filters: {},
+    ad_hoc_sql_stored: false,
+    ad_hoc_sql_off: null,
+    pending: null,
+    breaker: "closed",
+    opened_at: null,
+    outcomes_24h: {},
+    org_cap: 32,
+    rate: null,
+    ...over,
+  };
+}
+
+const LIVE_OPERATION = {
+  id: "errors_by_service",
+  address: `${NAMESPACE}/events/errors_by_service`,
+  kind: "query",
+  title: "Errors by service",
+  description: "Error events per service in a window.",
+  tags: [],
+  params: [{ name: "start", type: "datetime", required: true }],
+  columns: [
+    { name: "service", type: "String" },
+    { name: "n", type: "UInt64" },
+  ],
+  probe_state: "ok",
+  probed_at: "2026-11-01T10:00:00Z",
+  probe_reason: "",
+};
+
+/** The answer to one `live.source.*` call over the page's live sources, which it
+ *  changes in place: (status, body). */
+function liveAnswer(rows: Record<string, unknown>[], op: string, body: Record<string, unknown>): [number, unknown] {
+  const name = String(body.name ?? "");
+  const at = rows.findIndex((r) => r.name === name);
+  const row = at >= 0 ? rows[at] : null;
+  const refused = (reason: string, message: string): [number, unknown] => [
+    422,
+    { detail: { code: "VALIDATION_ERROR", message, reason } },
+  ];
+  switch (op) {
+    case "live.source.list":
+      return [200, { sources: rows }];
+    case "live.source.add": {
+      const { org: _org, namespace: _ns, credential: _credential, ...fields } = body;
+      const added = { ...(row ?? liveSourceRow({ name, source_id: `src-${name}` })), ...fields };
+      if (row) rows[at] = added;
+      else rows.push(added);
+      return [200, added];
+    }
+    case "live.source.rotate":
+    case "live.source.check":
+      return row ? [200, row] : [404, { code: "RESOURCE_NOT_FOUND", message: `No live source named ${name}.` }];
+    case "live.source.set_spec": {
+      if (!row) return [404, { code: "RESOURCE_NOT_FOUND", message: `No live source named ${name}.` }];
+      const changes = [
+        {
+          id: "errors_by_service",
+          change: "added",
+          fields: ["audience", "sql"],
+          before: null,
+          after: { audience: [], sql: "SELECT service, count() AS n FROM analytics.events GROUP BY service" },
+          widens_audience: false,
+        },
+      ];
+      const diff = { added: ["errors_by_service"], changed: [], removed: [], changes, header: null };
+      rows[at] = {
+        ...row,
+        pending_spec: LIVE_DIGEST,
+        pending: {
+          digest: LIVE_DIGEST,
+          diff,
+          hosts_added: [],
+          set_by: "e2e@example.com",
+          set_at: "2026-11-01T10:05:00Z",
+        },
+      };
+      return [200, { name, digest: LIVE_DIGEST, state: "pending", ...diff, hosts_added: [] }];
+    }
+    case "live.source.approve": {
+      if (!row || row.pending_spec !== body.digest)
+        return refused("digest_mismatch", "The digest is not the pending spec's; read the spec again.");
+      const approved = {
+        ...row,
+        active_spec: body.digest,
+        pending_spec: "",
+        pending: null,
+        check_state: "ready",
+        serving: "ready",
+        generation: Number(row.generation ?? 1) + 1,
+        operations: [LIVE_OPERATION],
+      };
+      rows[at] = approved;
+      return [200, approved];
+    }
+    case "live.source.remove": {
+      if (!row) return [200, { removed: false, dry_run: !body.apply, name, summary: `No live source named ${name}.` }];
+      if (!body.apply)
+        return [
+          200,
+          { removed: true, dry_run: true, name, summary: `Removes ${name}, its stored credential and its operations.` },
+        ];
+      rows.splice(at, 1);
+      return [200, { removed: true, dry_run: false, name, summary: `Removed ${name}.` }];
+    }
+    default:
+      return [404, { code: "UNKNOWN_OP", message: "unknown operation" }];
+  }
+}
+
+/** A synced source's last error, past the 120 characters Health → Sources shows before Show all. */
+export const ORG_SOURCE_ERROR =
+  "The provider refused the folder listing: the credential's scope no longer covers the shared drive. Reconnect the account with read access to that drive, then sync again.";
+
+/** `knowledge.source.list_org` as the server answers an org admin: one page of a synced
+ *  source that failed and one that is current, with the totals and only the rows of the
+ *  states asked for, and a live source whose breaker opened. */
+function orgSourcesPage(body: Record<string, unknown>): Record<string, unknown> {
+  if (body.rows === "live")
+    return {
+      sources: [],
+      live: [
+        {
+          namespace: NAMESPACE,
+          name: "warehouse",
+          engine: "clickhouse",
+          breaker: "open",
+          opened_at: "2026-09-19T10:00:00Z",
+          outcomes_24h: { searched: 40, "unavailable:timeout": 6, "unavailable:breaker_open": 3 },
+          org_cap: 4,
+        },
+      ],
+      next: null,
+    };
+  const row = { namespace: NAMESPACE, kind: "gdrive", lag_bound_s: 10_800, rate: null, can_retry: true };
+  const sources = [
+    {
+      ...row,
+      name: "handbook",
+      state: "not_syncing",
+      status: "failed",
+      last_synced_at: "2026-09-19T09:00:00Z",
+      last_success_age_s: 7_200,
+      detail: ORG_SOURCE_ERROR,
+      failed_counts: { item: 3, dependency: 12, queued: 5 },
+      probe: { status: "failed", at: "2026-09-19T09:30:00Z", failures: 3, reason: "credential_refused" },
+    },
+    {
+      ...row,
+      name: "runbooks",
+      state: "current",
+      status: "ok",
+      last_synced_at: "2026-09-19T10:00:00Z",
+      last_success_age_s: 600,
+      detail: "",
+      failed_counts: { item: 0, dependency: 0, queued: 0 },
+      probe: null,
+    },
+  ];
+  const states = Array.isArray(body.states) ? body.states : null;
+  return {
+    sources: states ? sources.filter((s) => states.includes(s.state)) : sources,
+    live: [],
+    next: null,
+    totals: body.cursor ? null : { sources: 2, failing: 1 },
+  };
 }
 
 /** namespace.inventory as the server sends it, for a namespace with one user and one agent. */
@@ -1422,17 +2952,18 @@ function inventoryFor(org: string, namespace: string) {
 }
 
 /** A fixture answers what a projecting server would send. When the request carries
- *  `fields`, every row keeps only those keys (plus the operation's always-field) — so a
- *  page that reads a field its list forgot to ask for fails here, not in production (a
- *  missing field crashes the row; a key the server lacks is a 422). */
+ *  `fields`, every row keeps only those keys plus the operation's always-fields (one name,
+ *  or a list of which a row keeps the ones it holds) — so a page that reads a field its
+ *  list forgot to ask for fails here, not in production (a missing field crashes the row;
+ *  a key the server lacks is a 422). */
 function projectRows<T extends object>(
   rows: T[],
   body: Record<string, unknown>,
-  always: keyof T & string,
+  always: (keyof T & string) | string[],
 ): Partial<T>[] {
   const fields = body.fields;
   if (!Array.isArray(fields) || fields.length === 0) return rows;
-  const keep = new Set<unknown>([...fields, always]);
+  const keep = new Set<unknown>(fields.concat(always));
   return rows.map((r) => {
     const kept: Partial<T> = {};
     for (const k of keep) if (isKeyOf(r, k)) kept[k] = r[k];
@@ -1477,6 +3008,156 @@ function runRowsFixture(n: number, namespace: string): Record<string, unknown>[]
     namespace,
     org: "acme",
   }));
+}
+
+/** `run.reliance` for a run of `namespace` (RunRelianceOutput in
+ *  server/tasks/api/models_run.py): every item is held by the run's own namespace. */
+function runRelianceFixture(namespace: string): Record<string, unknown> {
+  return {
+    ...RUN_RELIANCE_FIXTURE,
+    items: RUN_RELIANCE_FIXTURE.items.map((item) => ({ namespace, ...item })),
+  };
+}
+
+/** `run.revision_runs` for one item (RunRevisionRunsOutput in
+ *  server/tasks/api/models_revision.py): two revisions of it, the newer with a readable
+ *  run, the older with runs stored where the call did not read. */
+function revisionRunsFixture(namespace: string, kind: string, key: string): Record<string, unknown> {
+  const memory = kind === "memory";
+  const revision = (version: string, over: Record<string, unknown>) => ({
+    versions: [version],
+    written_at: memory ? "2026-09-19T08:00:00.000Z" : null,
+    comparable: true,
+    revision_recorded: true,
+    first_served_at: "2026-09-19T09:00:00.000Z",
+    last_served_at: "2026-09-20T08:00:00.000Z",
+    receipts: 3,
+    unlabelled_receipts: 0,
+    runs: 1,
+    runs_readable: 1,
+    grades: { pass: 1, fail: 0, ungraded: 0 },
+    reported: memory ? 1 : null,
+    retrieved_only: memory ? 0 : null,
+    reliance_unknown: memory ? 0 : null,
+    runs_elsewhere: 0,
+    runs_ambiguous: 0,
+    reports: null,
+    resolved_reports: null,
+    flags: [],
+    runs_listed: [
+      {
+        namespace,
+        run_id: "run-0001",
+        status: "completed",
+        grade: "pass",
+        grade_source: "ci",
+        graded_at: "2026-09-20T08:05:00.000Z",
+        duration_ms: 42000,
+        reported: memory ? true : null,
+      },
+    ],
+    session_runs: 0,
+    readers: 2,
+    statement: "The record holds 3 reads of it by 2 readers. 1 run read it.",
+    ...over,
+  });
+  return {
+    found: true,
+    kind,
+    key,
+    since: "2026-08-21T00:00:00Z",
+    until: "2026-09-20T09:00:00Z",
+    revisions: [
+      revision(memory ? "1789891260000000000" : "2", {}),
+      revision(memory ? "1789804800000000000" : "1", {
+        runs: 2,
+        runs_readable: 0,
+        runs_elsewhere: 2,
+        grades: { pass: 0, fail: 0, ungraded: 0 },
+        reported: memory ? 0 : null,
+        runs_listed: [],
+        statement: "2 runs are not shown: their rows are in a namespace this call did not read.",
+      }),
+    ],
+    revisions_total: 2,
+    truncated: false,
+    statement: `The record holds reads of 2 revisions of this ${kind}.`,
+  };
+}
+
+/** `run.compare_revisions` for the two revisions of that listing (RunCompareRevisionsOutput
+ *  in server/tasks/api/models_revision.py): the baseline's runs are stored where the call
+ *  did not read, so it has no graded run and no known cost; the compared side has one run.
+ *  A memory's answer lists one suite, which holds no result set for the baseline. */
+function compareRevisionsFixture(body: Record<string, unknown>): Record<string, unknown> {
+  const kind = String(body.kind ?? "memory");
+  const memory = kind === "memory";
+  const none = { top: [], other: 0 };
+  const side = (version: unknown, over: Record<string, unknown>) => ({
+    versions: [String(version ?? "")],
+    runs: 0,
+    grades: { pass: 0, fail: 0, ungraded: 0 },
+    pass_share: null,
+    pass_share_interval: null,
+    reported: memory ? 0 : null,
+    retrieved_only: memory ? 0 : null,
+    reliance_unknown: memory ? 0 : null,
+    duration_ms_p50: null,
+    duration_ms_p90: null,
+    runs_without_duration: 0,
+    values: { agent: none, environment: none, model: none, consumer: none },
+    runs_examined: 0,
+    runs_elsewhere: 0,
+    runs_ambiguous: 0,
+    session_runs: 0,
+    cost: { agent_execution_usd: null, turns: 0, runs_with_cost: 0, runs_cost_unknown: 0 },
+    ...over,
+  });
+  const one = (value: string) => ({ top: [{ value, runs: 1 }], other: 0 });
+  return {
+    found: true,
+    kind,
+    key: String(body.key ?? ""),
+    since: "2026-08-21T00:00:00Z",
+    until: "2026-09-20T09:00:00Z",
+    baseline: side(body.baseline, { runs_examined: 2, runs_elsewhere: 2 }),
+    compared: side(body.compared, {
+      runs: 1,
+      grades: { pass: 1, fail: 0, ungraded: 0 },
+      pass_share: 1,
+      pass_share_interval: { low: 0.2065, high: 1 },
+      reported: memory ? 1 : null,
+      duration_ms_p50: 42000,
+      duration_ms_p90: 42000,
+      values: { agent: one("loom-ui"), environment: none, model: one("m-large"), consumer: none },
+      runs_examined: 1,
+      cost: { agent_execution_usd: 0.42, turns: 6, runs_with_cost: 1, runs_cost_unknown: 0 },
+    }),
+    missing: [],
+    truncated: false,
+    served_both: 0,
+    outside_task_set: 0,
+    differs: [],
+    cost_not_included: ["capture", "extraction", "curation", "embedding", "indexing", "serving"],
+    shared_preparation: "not attributed",
+    suites: memory
+      ? [
+          {
+            suite: "release-checks",
+            revision: 1,
+            baseline: null,
+            compared: { sets: 1, passed: 4, failed: 0, unavailable: 0 },
+          },
+        ]
+      : null,
+    suites_note: memory
+      ? "Result sets are matched by the content hash the read record stored, so a set recorded under another hash of the same value is not shown."
+      : "",
+    suites_truncated: false,
+    statement:
+      "Baseline: no run with a readable row. Compared: 1 run, 1 passed. 2 runs of the baseline are not shown: their rows are in a namespace this call did not read.",
+    note: "The counts describe the runs listed. A difference between the two sides is an association, not a cause: the runs differ in more than the revision they were served.",
+  };
 }
 
 /** What a run read, one row of each state: a memory recalled and reported, a document only
@@ -1534,7 +3215,6 @@ function runGetFixture(runs: Record<string, unknown>[], runId: string): Record<s
       run: null,
       recalled: -1,
       recalled_keys: [],
-      memories_written: [],
       observations: 0,
       turns: 0,
       unpriced_turns: 0,
@@ -1548,7 +3228,6 @@ function runGetFixture(runs: Record<string, unknown>[], runId: string): Record<s
     run,
     recalled: 2,
     recalled_keys: [...(run.memories_used as string[]), "runbooks/ingest-lag"],
-    memories_written: run.memories_written,
     observations: 1,
     turns: 4,
     unpriced_turns: 1,
@@ -1575,6 +3254,9 @@ function memoryRowsFixture(
     memory_type: i % 3 ? "semantic" : "episodic",
     confidence: 0.9,
     version: 1,
+    version_text: "1",
+    user_id: "-",
+    session_id: "-",
     created_at: `2026-09-19T0${i % 10}:${String(i % 60).padStart(2, "0")}:00Z`,
     expires_at: null,
     pinned: i % 17 === 0,
@@ -1642,6 +3324,7 @@ function auditRowsFixture(n: number): Record<string, unknown>[] {
     ts: `2026-09-19T${String(23 - (i % 24)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}:00Z`,
     event_type: ["memory.set", "memory.delete", "memory.pin"][i % 3],
     actor: i % 2 ? "alice@example.com" : "alert-bot",
+    namespace: "team-alerts",
     subject: JSON.stringify({
       namespace: "team-alerts",
       memory_key: `alerts/2026-09-19/${String(i).padStart(4, "0")}`,
@@ -1688,14 +3371,16 @@ function threadRowsFixture(n: number): Record<string, unknown>[] {
 }
 
 /** `conversation.search` over `threadRowsFixture(n)`: three turns of each thread, cut to
- *  `topK`. */
+ *  `topK`, each with its speaker and ref, in the caller's own sessions. */
 function conversationHitsFixture(n: number, topK: number): Record<string, unknown>[] {
   return threadRowsFixture(n)
     .flatMap((t, i) =>
       [0, 1, 2].map((k) => ({
         thread_id: t.thread_id,
         msg_id: `msg-${i}-${k}`,
-        role: k % 2 ? "assistant" : "user",
+        said: k % 2 ? "assistant" : "user",
+        ref: `session:${t.thread_id}#${k + 1}`,
+        by: "",
         content_excerpt: `The lane ${i % 5} exporter backlog grew again; replay ${k} drained it.`,
         ts: t.last_seen,
       })),
@@ -1886,7 +3571,7 @@ export const SUITES = [
 
 /** `knowledge.suites.get` for `suite`: the first listed suite with its cases, sorted by id;
  *  any other name is not found. */
-function suiteFixture(suite: string): Record<string, unknown> {
+export function suiteFixture(suite: string): Record<string, unknown> {
   const head = SUITES[0];
   if (suite !== head.suite)
     return {
@@ -1933,6 +3618,36 @@ function suiteFixture(suite: string): Record<string, unknown> {
     written_at: head.written_at,
   };
 }
+
+/** `memory.clean_up` as the server answers it for one group: two misleading memories, one
+ *  written from a conversation, and no memory in the other two groups. */
+const cleanUpFixture = (group: string) => {
+  const rows =
+    group === "misleading"
+      ? ["deploy/window", "db/port"].map((memory_key, i) => ({
+          memory_key,
+          memory_id: `00000000-0000-4000-8000-00000000000${i}`,
+          version_text: `179000000000000012${i}`,
+          agent: "claude-code",
+          user_id: "-",
+          session_id: "-",
+          reason: "Misled 3 times, used once",
+          misled: 3,
+          used: 1,
+          served_days: 0,
+          last_served_on: "2026-09-10",
+          source_ref: i === 0 ? "conversation:t-1" : "",
+        }))
+      : [];
+  return {
+    groups: [{ group, total: rows.length }],
+    rows,
+    next_cursor: null,
+    may_expire: true,
+    why_not: "",
+    receipts_since: null,
+  };
+};
 
 /** `memory.copy_rule.list` as the server answers it, ordered by id: the signed-in person's
  *  own rule, enabled, and another person's, paused. */
@@ -2036,28 +3751,32 @@ export const COPY_RULE_RUNS = [
 /** Every dashboard route, for the specs that sweep them all. */
 export const ROUTES = [
   "/memories",
+  "/clean-up",
   "/recall",
   "/copy-rules",
   "/settings",
   "/settings/connected-accounts",
   "/repositories",
+  "/repositories?session=sess-e2e",
   "/flow",
-  "/library",
+  "/documents",
   "/skills",
   "/conversations",
   "/graph",
   "/spaces",
   "/profile",
   "/runs",
+  "/runs?runs_tab=history",
   "/tasks",
   "/admin/review_queue",
   "/admin/health",
+  "/admin/health?tab=sources",
   "/admin/guardrails",
   "/admin/policies",
   "/admin/suites",
   "/admin/activity",
   "/admin/usage",
-  "/admin/agents",
+  "/admin/usage?tab=clients",
   "/admin/users",
 ];
 
@@ -2067,7 +3786,11 @@ export const ROUTES = [
 function runListFixture(all: Record<string, unknown>[], body: Record<string, unknown>): Record<string, unknown> {
   const q = String(body.q ?? "").toLowerCase();
   const used = (r: Record<string, unknown>) => (r.memories_used as string[]).length;
-  const active = (r: Record<string, unknown>) => used(r) + (r.memories_written as string[]).length > 0;
+  // An open run's lists are written at its close, so `with` keeps it, as an off-the-record one.
+  const active = (r: Record<string, unknown>) =>
+    r.status === "active" ||
+    (r.metadata as { off_record?: unknown } | undefined)?.off_record === true ||
+    used(r) + (r.memories_written as string[]).length > 0;
   const kept = all.filter(
     (r) =>
       (!body.status || r.status === body.status) &&

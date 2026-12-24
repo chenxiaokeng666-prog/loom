@@ -42,6 +42,8 @@ class _RecCH:
             self.reads.append((" ".join(sql.split()), dict(params or {})))
             return {"keys": self.keys}
         self.queries.append((" ".join(sql.split()), dict(params or {})))
+        if "agent_spend_hourly" in sql:
+            return {"n": 0}  # the spend rollup holds none of the user's rows
         return {"n": self.count}
 
     async def execute(self, sql, params=None):
@@ -166,6 +168,7 @@ async def test_user_saga_runs_the_cache_steps_after_the_tombstone_with_no_commun
     monkeypatch.setattr(h, "_do_step", fake_do_step)
     monkeypatch.setattr(eb, "all_backends", list)
     monkeypatch.setattr("server.core.namespace_write_marks.bump", _noop)
+    monkeypatch.setattr(h, "pin_person_hashes", _noop)  # no directory to read
     await h._saga_user_id("o", "alice", completed=set(), row={})
     for step in ("graph_links.delete", "llm_response_cache.delete", "ask_precedents.delete"):
         assert step in calls, step
@@ -269,7 +272,9 @@ def test_communities_leave_when_only_the_users_memories_linked_the_entity() -> N
 def test_census_user_scope_counts_the_three_tables_with_the_step_predicates() -> None:
     ch = _RecCH(count=0)
     out = asyncio.run(
-        erasure_census.residue_census("o", "user_id", "alice", ch=ch, spellings=["alice"])
+        erasure_census.residue_census(
+            "o", "user_id", "alice", ch=ch, contact_keys=[], spellings=["alice"]
+        )
     )
     by_table = {sql.split("FROM ")[1].split()[0]: sql for sql, _ in ch.queries}
     assert out["loom.llm_response_cache"] == 0
@@ -346,7 +351,7 @@ async def test_redact_handler_reports_the_cache_and_precedent_rows_it_deleted(mo
             content_sha256="d" * 64,
         )
 
-    async def _scope(org, ns, role, *, hides_answer=True):
+    async def _scope(org, ns, role, *, hides_answer=True, files_row=False):
         return True
 
     redacted: list[tuple[Any, ...]] = []
@@ -354,6 +359,12 @@ async def test_redact_handler_reports_the_cache_and_precedent_rows_it_deleted(mo
     async def _redact_versions(key, mid, version, *, head, **_):
         redacted.append((key, mid, version, head))
         return [12]  # a later copy of the version's text on the key, scrubbed with it
+
+    traced: list[tuple[Any, ...]] = []
+
+    async def _copy_traces(key, mid, first, last):
+        traced.append((key, mid, first, last))
+        return {""}
 
     deleted: list[tuple[str, str, str]] = []
 
@@ -370,7 +381,7 @@ async def test_redact_handler_reports_the_cache_and_precedent_rows_it_deleted(mo
         return 3
 
     monkeypatch.setattr(memory_repo, "find_history_target", _find)
-    monkeypatch.setattr(memory_repo, "get_by_key", _head)
+    monkeypatch.setattr(memory_repo, "get_by_key_for_write", _head)
 
     scrubbed: list[tuple[Any, ...]] = []
 
@@ -400,9 +411,13 @@ async def test_redact_handler_reports_the_cache_and_precedent_rows_it_deleted(mo
     async def _no_shared_copies(org, namespace, source):
         return []
 
+    async def _no_suggestions(org, namespace, key, memory_id, sha):
+        return 0
+
     monkeypatch.setattr(memory_repo, "profile_keys_built_from", _profiles)
     monkeypatch.setattr(memory_repo, "shared_copies", _no_shared_copies)
     monkeypatch.setattr(memory_repo, "redact_versions", _redact_versions)
+    monkeypatch.setattr(memory_repo, "copy_traces", _copy_traces)
     monkeypatch.setattr(memory_repo, "next_version", _stamp)
     announced: list[tuple[str, int]] = []
 
@@ -419,6 +434,7 @@ async def test_redact_handler_reports_the_cache_and_precedent_rows_it_deleted(mo
     monkeypatch.setattr(memory_repo, "delete_llm_response_cache_by_key", _cache)
     monkeypatch.setattr(memory_repo, "delete_ask_precedents_by_key", _prec)
     monkeypatch.setattr(memory_repo, "delete_code_answers_by_key", _code)
+    monkeypatch.setattr("server.memory.app.link_suggestions.scrub_redacted", _no_suggestions)
     inp = SimpleNamespace(
         org="o",
         memory_id=_MEMORY,
@@ -433,6 +449,7 @@ async def test_redact_handler_reports_the_cache_and_precedent_rows_it_deleted(mo
     # transaction to recheck.
     key = ("o", "n", "a", "u", "s", "user_employer")
     assert redacted == [(key, inp.memory_id, 7, (_MEMORY, 9))]
+    assert traced == [(key, inp.memory_id, 12, 12)]  # the copy's trace, for a plan item
     assert announced == [("memory.redacted", 7), ("memory.redacted", 12)]
     # The stamp that bounds the search-row purge is taken before the head is read.
     assert events[:2] == ["stamp", "read"]
@@ -457,37 +474,51 @@ def test_events_scrub_rewrites_memory_key_and_identifier_args_in_both_streams() 
     from server.observability.event_args import IDENTITY_KEYS
 
     ch = _RecCH(count=5)
-    n = asyncio.run(memory_steps.scrub_events_by_user("o", "alice", ch=ch))
+    n = asyncio.run(memory_steps.scrub_events_by_user("o", "alice", ["alice"], ch=ch))
     assert n == 10
-    assert len(ch.commands) == 2
+    *scrubs, (wait, _) = ch.commands  # then the spend rollup's wait, with no row to delete
+    assert wait == "SYSTEM WAIT VIEW loom.agent_spend_hourly_refresh"
     for table, (sql, params) in zip(
-        ("loom.agent_events", "loom.agent_events_private"), ch.commands, strict=True
+        ("loom.agent_events", "loom.agent_events_private"), scrubs, strict=True
     ):
+        # The user's own calls lose their user_id; a call answered to them keeps its caller's.
         assert sql.startswith(
-            f"ALTER TABLE {table} UPDATE user_id = '<erased>', memory_key = if(memory_key = '', '', '<erased>'), args = mapApply((k, v) -> (k, if(k IN ("
+            f"ALTER TABLE {table} UPDATE user_id = if(user_id = {{uid:String}} OR subject = {{p:String}}, '<erased>', user_id), memory_key = if(memory_key = '', '', '<erased>'), args = mapApply((k, v) -> (k, if(k IN ("
         )
         for key in (
             "memory_key",
-            "memory_keys",
             "memory_id",
             "thread_id",
             "block_key",
-            "handoff_id",
             "entity",
             "subject",
+            "out_memory_key",
+            "_sha256",
+            "recall_cause",
         ):
             assert f"'{key}'" in sql, key
-        # A gateway's end user is named by its subject too.
+        # A gateway's end user is named by its subject too, and a call answered to the
+        # user by its audience, under any of their spellings.
+        audience = (
+            "has(arrayMap(s -> concat('user:', s), {spellings:Array(String)}), lowerUTF8(audience))"
+        )
         assert (
-            "WHERE (org = {org:String} AND (user_id = {uid:String} OR subject = {p:String}))" in sql
+            "WHERE (org = {org:String} AND (user_id = {uid:String} OR subject = {p:String} "
+            f"OR {audience}))" in sql
         )
         assert "subject = if(subject = {p:String}, '<erased>', subject)" in sql
-        assert (params["uid"], params["p"]) == ("alice", "user:alice")
+        assert f"audience = if({audience}, '<erased>', audience)" in sql
+        assert (params["uid"], params["p"], params["spellings"]) == (
+            "alice",
+            "user:alice",
+            ["alice"],
+        )
     # the identity tuple never reaches args (event_args strips it); the scrub list is the rest
     assert not (set(memory_steps.ARGS_SCRUB_KEYS) & IDENTITY_KEYS)
     assert erasure_census.STEP_ONLY_TABLES["agent_events.scrub"] == (
         "loom.agent_events",
         "loom.agent_events_private",
+        "loom.agent_spend_hourly",
     )
 
 

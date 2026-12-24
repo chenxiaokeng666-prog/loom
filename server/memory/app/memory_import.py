@@ -15,10 +15,13 @@ from server.core.hashing import sha256_value
 from server.identity.app.request_scope import request_scope
 from server.memory.api.models_bulk import (
     BLACKLISTED,
+    CHECKS_REQUIRED,
     LOCKED,
     PINNED,
+    PROTECTED,
     REFUSED,
     REJECTED,
+    REVIEW_REQUIRED,
     UNCHECKED,
     MemoryBulkSetInput,
     _BulkSetEntry,
@@ -39,6 +42,7 @@ from server.memory.domain.memory_import import (
     Reason,
     category_note,
     repeat_outcome,
+    said_at,
     skip_reasons,
 )
 from server.memory.store import categories
@@ -50,9 +54,12 @@ log = logging.getLogger(__name__)
 _CHECK_OF: dict[str, Reason] = {
     BLACKLISTED: "blacklist",
     UNCHECKED: "blacklist_unchecked",
+    PROTECTED: "memory_protected",
     PINNED: "pinned",
     LOCKED: "locked",
     REJECTED: "pinned_peer",
+    CHECKS_REQUIRED: "checks_required",
+    REVIEW_REQUIRED: "review_required",
 }
 # The reason of a written entry whose verdict is not a plain write.
 _STORED_AS: dict[str, Reason] = {
@@ -96,7 +103,8 @@ async def handle_memory_import(input: MemoryImportInput) -> MemoryImportOutput:
     )
     content_shas = {key: sha256_value(input.entries[i].value) for key, i in first.items()}
     sensitivities = {key: input.entries[i].sensitivity for key, i in first.items()}
-    skip = skip_reasons(heads, content_shas, sensitivities)
+    valid_tos = {key: input.entries[i].valid_to for key, i in first.items()}
+    skip = skip_reasons(heads, content_shas, sensitivities, valid_tos)
     unknown = [key for key, reason in skip.items() if reason == "unknown"]
     if unknown:
         log.warning(
@@ -111,7 +119,15 @@ async def handle_memory_import(input: MemoryImportInput) -> MemoryImportOutput:
         if first[key] != i:
             outcome, reason = repeat_outcome(outcome, reason)
         results.append(
-            _MemoryImportResult(index=i, key=key, outcome=outcome, reason=reason, held_by=held_by)
+            _MemoryImportResult(
+                index=i,
+                key=key,
+                outcome=outcome,
+                reason=reason,
+                held_by=held_by,
+                # The hash results are recorded under, for an entry a required suite holds.
+                content_sha256=content_shas[key] if reason == "checks_required" else "",
+            )
         )
     await _categorize(input, results, category_ids, stored_links, linkable=linkable)
     return _output(input, results)
@@ -136,31 +152,37 @@ async def _write(
     if not pending:
         return answers
     # The source exports in any order, and under newest_wins the later of two statements
-    # of one attribute in a batch retires the earlier: oldest first, an undated item
-    # counting as said now.
+    # of one attribute in a batch retires the earlier: oldest first (`said_at`).
     now = naive_utc_now()
-    pending.sort(key=lambda i: input.entries[i].valid_at or now)  # stable
+    entries = input.entries
+    pending.sort(key=lambda i: said_at(entries[i].valid_at, entries[i].valid_to, now))  # stable
     bulk = await handle_memory_bulk_set(
-        _bulk_input(input, [(input.entries[i], keys[i]) for i in pending]),
+        _bulk_input(input, [(entries[i], keys[i]) for i in pending]),
         dry_run=input.dry_run,
         # Every entry is checked, whatever bulk_conflict_check_max_entries caps a bulk at.
         conflict_check_cap=len(pending),
         # A re-run must not reinforce the same rows again, so no run reinforces any.
         reinforce=False,
     )
+    proposed = set(bulk.proposed)
     for i, result in zip(pending, bulk.written, strict=True):
         key = keys[i]
-        answers[key] = _entry_outcome(key, result, bulk.identity_duplicates.get(key))
+        answers[key] = _entry_outcome(
+            key, result, bulk.identity_duplicates.get(key), proposed=key in proposed
+        )
     return answers
 
 
-def _entry_outcome(key: str, result: _BulkSetResult, held_by: str | None) -> _Answer:
+def _entry_outcome(
+    key: str, result: _BulkSetResult, held_by: str | None, *, proposed: bool = False
+) -> _Answer:
     """The answer of an entry the bulk write answered. A result with no version that no
     check refused, no merge took and no other key holds is the skip gate's or identity
-    dedup's answer for this key: the key holds the text already."""
+    dedup's answer for this key: the key holds the text already. `proposed`: the entry
+    is stored as a proposal, whatever its verdict."""
     verdict = result.conflict_verdict
     if result.version:
-        return _Answer("written", _STORED_AS.get(verdict, ""))
+        return _Answer("written", "proposed" if proposed else _STORED_AS.get(verdict, ""))
     if verdict in REFUSED:
         return _Answer("refused", _CHECK_OF[verdict])
     if verdict == "merge":
@@ -189,6 +211,7 @@ def _bulk_input(
                 value=entry.value,
                 tags=entry.tags,
                 valid_at=entry.valid_at,
+                valid_to=entry.valid_to,
                 # An item that names no source is traced by its key, `import:<digest>`.
                 source_trace=entry.source_trace or key,
                 # Copied from another system: a declared downgrade, never `asserted`.
@@ -255,4 +278,10 @@ def _output(input: MemoryImportInput, results: list[_MemoryImportResult]) -> Mem
         ),
         results=results,
         dry_run=input.dry_run,
+        valid_to_written=sum(
+            1
+            for r in results
+            if r.outcome == "written" and input.entries[r.index].valid_to is not None
+        ),
+        skipped_protected=[r.key for r in results if r.reason == PROTECTED],
     )

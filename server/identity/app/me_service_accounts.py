@@ -3,6 +3,10 @@
 A signed-in person mints, lists and revokes tokens for their tools, agents,
 scripts and CI jobs, never wider than their own grants, with no operator
 round-trip.
+
+Under the Postgres authority the tokens are rows of the Postgres table
+(`server.auth.pg_service_accounts`), updated in place; the list reads the caller's admin
+namespaces and the tokens' last use where they live, in ClickHouse.
 """
 
 from __future__ import annotations
@@ -13,25 +17,32 @@ import secrets
 import time
 from collections.abc import Mapping
 from datetime import datetime
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 
+from server.auth import pg_service_accounts
+from server.auth.context import caller_org
 from server.auth.default_namespace import auth_off_subject
 from server.auth.delegation import Delegated, ceiling_role, delegate
-from server.auth.jwt import AuthInfo
-from server.auth.public_url import public_base_url
+from server.auth.jwt import CAPTURE_ORIGINS, AuthInfo
+from server.auth.public_url import own_origin
 from server.auth.self_signup import AGENT_NAME_PREFIX
-from server.auth.service_accounts import hand_down_lineage, revoked_row
+from server.auth.service_accounts import PERSONAL_AGENT_KIND, hand_down_lineage, revoked_row
 from server.code.domain.index.repos import derived_once
+from server.core import governance_journal, pg
 from server.core.datetimes import naive_utc_now_seconds
-from server.core.errors import BackendUnavailableError
+from server.core.errors import BACKEND_NOT_NOW, BackendUnavailableError
 from server.core.grant_sql import LIVE_GRANT
+from server.core.naming import MINT_NAMESPACES_MAX, NO_NAMESPACE_NAMED, names_no_namespace
+from server.core.principals import subject_refusal
 from server.identity.app import me_callers, namespace_classification, token_grants
-from server.identity.app.caller_home import caller_org, default_namespace, star_home
+from server.identity.app.caller_home import default_namespace, star_home
 from server.identity.app.restricted_access import note_restricted_grants
 from server.identity.app.token_clients import client_configs
 from server.identity.app.token_saves_to import asked_saves_to, saves_to_target
 from server.operations.base import GRANT_ROLES, Role, grant_rank
+from server.operations.toolsets import named_toolset
 from server.settings import settings
 
 router = APIRouter()
@@ -67,6 +78,10 @@ def parse_ttl_days(ttl_raw: object) -> int | None:
     return ttl_days * 86400
 
 
+# What the caller's mint routes answer for an entry of `namespaces` of another shape.
+ENTRY_SHAPE = 'a namespaces entry is a namespace name or {"namespace": name, "role": role}'
+
+
 def _requested_roles(payload: dict[str, object]) -> dict[str, str | None]:
     """The body's namespaces in read-priority order, each with the role asked
     for there (None: the caller's live grant); 422 on a malformed one. A
@@ -76,6 +91,8 @@ def _requested_roles(payload: dict[str, object]) -> dict[str, str | None]:
         raw_namespaces = ["*"]
     if not isinstance(raw_namespaces, list) or not raw_namespaces:
         raise _invalid('namespaces must be "*" or a non-empty array')
+    if len(raw_namespaces) > MINT_NAMESPACES_MAX:
+        raise _invalid(f"namespaces holds at most {MINT_NAMESPACES_MAX} entries")
 
     default_role_raw = payload.get("role")
     if default_role_raw is not None and str(default_role_raw) not in GRANT_ROLES:
@@ -83,24 +100,28 @@ def _requested_roles(payload: dict[str, object]) -> dict[str, str | None]:
     default_role = str(default_role_raw) if default_role_raw is not None else None
 
     # Parse ordered entries (order = read priority). Each is a bare string or
-    # {namespace, role?}. Duplicate namespaces collapse to first occurrence so
-    # priority stays stable; the last-seen role wins for that namespace.
+    # {namespace, role?}, its name read as written. Duplicate namespaces collapse to
+    # first occurrence so priority stays stable; the last-seen role wins for that
+    # namespace.
     requested_role: dict[str, str | None] = {}
     for entry in raw_namespaces:
         if isinstance(entry, dict):
-            ns = str(entry.get("namespace") or "").strip()
+            # An object without a name names no namespace, as one whose name is null.
+            ns = entry.get("namespace")
+            ns = "" if ns is None else ns
             r_raw = entry.get("role")
             r = str(r_raw) if r_raw is not None else default_role
         else:
-            ns = str(entry).strip()
+            ns = entry
             r = default_role
-        if not ns:
-            continue
+        if not isinstance(ns, str):
+            raise _invalid(ENTRY_SHAPE)
+        if names_no_namespace(ns):
+            # Refused, never skipped: the role of every entry is read.
+            raise _invalid(NO_NAMESPACE_NAMED)
         if r is not None and r not in GRANT_ROLES:
             raise _invalid(f"role for {ns} must be viewer | writer | admin")
         requested_role[ns] = r
-    if not requested_role:
-        raise _invalid('namespaces must be "*" or a non-empty array')
     if "*" in requested_role and any(r is not None for r in requested_role.values()):
         # `*` reads through the caller's live grants, at the caller's role in each.
         raise _invalid('a role needs a list without "*": a "*" token has your role everywhere')
@@ -109,6 +130,19 @@ def _requested_roles(payload: dict[str, object]) -> dict[str, str | None]:
 
 def _invalid(message: str) -> HTTPException:
     return HTTPException(status_code=422, detail={"code": "VALIDATION_FAILED", "message": message})
+
+
+def _asked_toolset(raw: object) -> str:
+    """The body's `toolset` as the MCP listing names it, "" when none is asked; 422 for a
+    value that names no listing. It shapes only the setups' URL and is never stored, so
+    the token's grants are the same on every listing."""
+    if raw is None:
+        return ""
+    if not (toolset := named_toolset(raw)):
+        raise _invalid(
+            "toolset must name an MCP listing, such as context, core+context or coding+context"
+        )
+    return toolset
 
 
 async def _bound_trackers(org: str, subject: str, parent: AuthInfo, repos: list[str]) -> list[str]:
@@ -146,6 +180,8 @@ async def _name_holder(org: str, name: str) -> str | None:
     live and listed nowhere. Read under the name's claim, as of every write."""
     from server.core.ch import get_client
 
+    if pg.enabled():
+        return await pg_service_accounts.name_holder(org, name)
     row = await get_client().query_one(
         "SELECT created_by FROM loom.service_accounts FINAL WHERE org = {org:String} "
         "AND name = {name:String} AND revoked_at IS NULL "
@@ -203,6 +239,7 @@ async def save_token(
     created_by: str,
     now: datetime,
     personal: bool = False,
+    client: str = "",
 ) -> None:
     """List the token in its owner's token list (`loom.service_accounts`).
     Called under the name's claim."""
@@ -214,47 +251,55 @@ async def save_token(
     # `roles` keeps the distinct effective roles for the list view; `ns_roles`
     # the authoritative per-namespace map (JSON), when the token has one.
     roles = sorted(set(ns_roles.values()), key=grant_rank) if ns_roles else delegated.roles
-    ch = get_client()
     await hand_down_lineage(delegated.org, name)
-    # Past every row the name has held, whichever host's clock wrote it: a
-    # revoked row from a host running ahead would otherwise replace this one.
-    version = await next_version(ch, "loom.service_accounts", {"org": delegated.org, "name": name})
     lineage = {created_by, delegated.creator, *delegated.parent_subjects} - {""}
-    with identity_write():
-        await ch.insert(
-            "loom.service_accounts",
-            [
-                {
-                    "org": delegated.org,
-                    "name": name,
-                    "sa_subject": sa_subject,
-                    "namespaces": delegated.namespaces,
-                    "roles": roles,
-                    "ns_roles": json.dumps(ns_roles),
-                    "ttl_days": delegated.ttl_days,
-                    "created_by": created_by,
-                    "created_at": now,
-                    "expires_at": delegated.expires_at(now),
-                    "revoked_at": None,
-                    "revoked_by": "",
-                    "version": version,
-                    "kind": "personal_agent" if personal else "service_account",
-                    "client": "",
-                    # The gate and the namespace listings read this flag: a token
-                    # reads through its creator's live grants (server/auth/service_accounts.py).
-                    "inherit_creator_grants": True,
-                    "lineage": sorted(lineage),
-                    "saves_to": delegated.saves_to,
-                }
-            ],
+    row = {
+        "org": delegated.org,
+        "name": name,
+        "sa_subject": sa_subject,
+        "namespaces": delegated.namespaces,
+        "roles": roles,
+        "ns_roles": json.dumps(ns_roles),
+        "ttl_days": delegated.ttl_days,
+        "created_by": created_by,
+        "created_at": now,
+        "expires_at": delegated.expires_at(now),
+        "revoked_at": None,
+        "revoked_by": "",
+        "kind": PERSONAL_AGENT_KIND if personal else "service_account",
+        "client": client,
+        # The gate and the namespace listings read this flag: a token
+        # reads through its creator's live grants (server/auth/service_accounts.py).
+        "inherit_creator_grants": True,
+        "lineage": sorted(lineage),
+        "saves_to": delegated.saves_to,
+    }
+    if pg.enabled():
+        # Before governed_write records a narrowing that never commits.
+        pg_service_accounts.refuse(row)
+
+    async def write() -> None:
+        if pg.enabled():
+            with identity_write(delegated.org):
+                await pg_service_accounts.upsert(row)  # in place of the row the name held
+            return
+        ch = get_client()
+        # Past every row the name has held, whichever host's clock wrote it: a
+        # revoked row from a host running ahead would otherwise replace this one.
+        version = await next_version(
+            ch, "loom.service_accounts", {"org": delegated.org, "name": name}
         )
+        with identity_write(delegated.org):
+            await ch.insert("loom.service_accounts", [{**row, "version": version}])
+
+    await governance_journal.governed_write("loom.service_accounts", [row], write)
 
 
 async def dev_bearer(request: Request) -> AuthInfo | None:
     """A supplied bearer is checked in dev mode too; only absence returns None."""
-    from server.auth.bearer import verify_bearer_header
+    from server.auth.bearer import verify_request_bearer
 
-    return await verify_bearer_header(request.headers.get("Authorization"))
+    return await verify_request_bearer(request)
 
 
 async def dev_caller(request: Request, params: Mapping[str, object]) -> tuple[str, str]:
@@ -263,8 +308,10 @@ async def dev_caller(request: Request, params: Mapping[str, object]) -> tuple[st
     `self_signup_org`, who holds the default namespace's admin grant
     (`server.auth.default_namespace`). Every route that saves, lists or revokes
     a token reads it, so a token minted with auth off is in the list it is
-    revoked from."""
+    revoked from. It records the caller's read scope for the answer's `Server-Timing`
+    (`me_callers.remember_read_scope`) and no caller for the ledger row."""
     info = await dev_bearer(request)
+    me_callers.remember_read_scope(request, info)
     if info is not None:
         return info.subject, info.org
     subject = params.get("subject") or auth_off_subject()
@@ -274,8 +321,13 @@ async def dev_caller(request: Request, params: Mapping[str, object]) -> tuple[st
 async def dev_parent(request: Request, payload: dict[str, object]) -> AuthInfo:
     """The parent a token is delegated from in dev mode (auth off): a flat
     writer for `dev_caller`, issued now. A bearer only names the owner; its
-    scope and lifetime do not cap the token, as with token.mint."""
+    scope and lifetime do not cap the token, as with token.mint. An owner no token
+    carries (`subject_refusal`) mints nothing: 422. The list and revoke routes read
+    `dev_caller` itself, so a row saved under any owner stays in reach."""
     subject, org = await dev_caller(request, payload)
+    refused = subject_refusal(subject)
+    if refused:
+        raise _invalid(refused)
     return AuthInfo(
         subject=subject,
         org=org,
@@ -319,13 +371,62 @@ async def me_personal_tokens_create(
 
 
 def _personal_session_required() -> HTTPException:
+    """`reason: sign_in_required`: the refusal is about how the caller signed in, not a
+    role it lacks, and a client words it so."""
     return HTTPException(
         status_code=403,
         detail={
             "code": "AUTH_INSUFFICIENT",
-            "message": "connect your own agent from your signed-in dashboard session",
+            "reason": "sign_in_required",
+            "message": (
+                "sign in to the dashboard with single sign-on, or with `loom login`, to "
+                "connect your own agent: a password sign-in to the dashboard is a one-year "
+                "token with no sign-in session, and a token opened in the dashboard holds "
+                "none either"
+            ),
         },
     )
+
+
+async def _check_capture_credential(
+    origin: str, parent: AuthInfo, roles: Mapping[str, str | None], *, personal: bool
+) -> None:
+    """A captured credential writes as one integration to one namespace: issued by an
+    admin of that namespace, as a writer, never from another captured credential."""
+    if not origin:
+        return
+    if origin not in CAPTURE_ORIGINS:
+        raise _invalid("capture_origin must be claude-code or codex")
+    if parent.capture_origin:
+        raise _invalid("a captured credential cannot issue another")
+    if personal or not settings.auth_actually_required() or "*" in roles or len(roles) != 1:
+        raise _invalid("captured credentials require auth, one named namespace and the writer role")
+    namespace, role = next(iter(roles.items()))
+    if role != "writer":
+        raise _invalid("captured credentials require auth, one named namespace and the writer role")
+
+    from server.auth.authz import check_authorized
+
+    try:
+        await check_authorized(parent, Role.ADMIN, org=parent.org, namespace=namespace)
+        admin_grant = await me_callers.caller_admin_of(parent.org, namespace, parent.subject)
+    except PermissionError as exc:
+        if getattr(exc, "unverified", False):
+            from server.auth.fail_closed import refused_unverified
+
+            refused_unverified()
+            raise BackendUnavailableError(
+                "could not verify namespace administrator access"
+            ) from exc
+        admin_grant = False
+    if not admin_grant:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "AUTH_INSUFFICIENT",
+                "message": "only a namespace admin may issue a captured credential",
+            },
+        )
 
 
 async def _create_token(
@@ -347,12 +448,18 @@ async def _create_token(
                           #   {"namespace": str, "role"?: str}. Role per entry
                           #   defaults to the top-level `role`, else the
                           #   caller's live grant on that namespace.
+                          # At most 500 entries, each name as written: an empty,
+                          #   blank or padded name, or "-", is a 422.
       role: str|null      # default role for bare entries (viewer|writer|admin)
       saves_to: str|null  # a list token: where calls that name no namespace save,
                           #   a memory namespace of the list it may write (422
                           #   otherwise); null: the parent token's when it may
                           #   write there, else the first such entry. Not with "*".
       ttl_days: int|null  # default and null: 90 days; 0: never expires
+      capture_origin?: "claude-code" | "codex"  # namespace-admin-issued capture credential
+      toolset?: str       # the MCP listing the answer's setups mount (`context`,
+                          #   `coding+context`, ...); echoed as named by the listing,
+                          #   null when none is asked. Never stored, never a grant.
 
     Each namespace's role is delegated from the caller's token
     (`server.auth.delegation.delegate`): at most the caller's live grant on
@@ -378,7 +485,10 @@ async def _create_token(
 
     name = token_name(payload.get("name"), default=generated_name(naive_utc_now_seconds()))
     requested_role = _requested_roles(payload)
+    capture_origin = str(payload.get("capture_origin") or "").strip()
+    await _check_capture_credential(capture_origin, parent, requested_role, personal=personal)
     ttl_seconds = parse_ttl_days(payload.get("ttl_days"))
+    toolset = _asked_toolset(payload.get("toolset"))
     everything = "*" in requested_role
     asked = asked_saves_to(payload.get("saves_to"), everything=everything)
     # A restricted repository's bound tracker record is named beside it, read-only.
@@ -411,11 +521,21 @@ async def _create_token(
         )
         is_code = await token_grants.code_namespace_predicate(org, list(restricted_roles))
         sa_subject = new_token_subject(org, name, subject)
-        minted = delegated.mint(sa_subject, reads_as_creator=personal)
+        minted = delegated.mint(
+            sa_subject,
+            reads_as_creator=personal,
+            capture_origin=capture_origin or None,
+        )
         now = naive_utc_now_seconds()  # after the mint: the row is never older than the token's iat
         expires_at = delegated.expires_at(now)
         await save_token(
-            name, sa_subject, delegated, created_by=subject, now=now, personal=personal
+            name,
+            sa_subject,
+            delegated,
+            created_by=subject,
+            now=now,
+            personal=personal,
+            client=capture_origin,
         )
     # A restricted namespace named here is read only when the token's own subject holds a
     # direct grant: write it now, capped, revoked with the token; a name in the claim alone
@@ -436,11 +556,11 @@ async def _create_token(
         # The org the MCP transport resolves this token in: an org-wide parent's `*`
         # child lands in the self-signup org there.
         saves_to: str | None = await default_namespace(token, caller_org(token) or org)
-    except BackendUnavailableError:
+    except BACKEND_NOT_NOW:
         # The token is minted and listed: hand it over without a name rather than
         # fail, or a retry would mint a second one. Each call resolves it.
         saves_to = None
-    mcp_url = f"{public_base_url(request)}/mcp"
+    mcp_url = f"{own_origin(request)}/mcp" + (f"?toolset={toolset}" if toolset else "")
     return {
         "token": minted,
         "name": name,
@@ -459,6 +579,8 @@ async def _create_token(
         "created_at": now.isoformat(),
         "expires_at": expires_at.isoformat() if expires_at else None,
         "restricted_namespaces": restricted_granted,
+        "capture_origin": capture_origin or None,
+        "toolset": toolset or None,
         "mcp_url": mcp_url,
         "clients": client_configs(mcp_url, minted),
     }
@@ -468,8 +590,6 @@ async def _create_token(
 async def me_service_accounts_list(request: Request) -> dict[str, object]:
     """List SAs the caller can see: ones they created, or ones scoped
     to a namespace they hold admin on."""
-    from server.core.ch import get_client
-
     if settings.auth_actually_required():
         subject, org = await me_callers.require_authed_caller(request)
     else:
@@ -477,7 +597,73 @@ async def me_service_accounts_list(request: Request) -> dict[str, object]:
 
     # Every spelling of the caller, in any case, as grants match a subject.
     subs = await me_callers.lowered_aliases(org, subject)
-    rows = await get_client().query_all(
+    if pg.enabled():
+        rows = await _listed_postgres(org, subs)
+    else:
+        rows = await _listed_clickhouse(org, subs)
+
+    def _iso(v: datetime | None) -> str | None:
+        # A token never used joins no row: its last use reads as the epoch.
+        return v.isoformat() if v and v.year > 1970 else None
+
+    return {
+        "rows": [
+            {
+                "name": r["name"],
+                "sa_subject": r["sa_subject"],
+                "namespaces": r["namespaces"],
+                "roles": r["roles"],
+                "ttl_days": r["ttl_days"],
+                "created_by": r["created_by"],
+                "created_at": _iso(r.get("created_at")),
+                "expires_at": _iso(r.get("expires_at")),
+                "revoked_at": _iso(r.get("revoked_at")),
+                "revoked_by": r.get("revoked_by") or "",
+                "last_used_at": _iso(r.get("last_used_at")),
+                # Served for build N-1's dashboard, which labels a row by them.
+                "kind": r.get("kind") or "service_account",
+                "client": r.get("client") or "",
+                "ns_roles": me_callers.parse_ns_roles(r.get("ns_roles")),
+                # Where a list token saves, as minted; "": a `*` token, one with no
+                # default target, or one minted before tokens recorded it.
+                "saves_to": r.get("saves_to") or "",
+                # Made by the caller under any spelling of theirs, not by another person
+                # whose token names a namespace the caller administers.
+                "yours": str(r["created_by"]).lower() in subs,
+            }
+            for r in rows
+        ],
+    }
+
+
+# not a setting: the newest tokens the list shows, in either store
+LIST_MAX = 200
+_LAST_USED = (
+    "SELECT subject, maxMerge(last_seen) AS last_used FROM loom.subject_last_seen "
+    "WHERE org = {org:String} AND subject IN {subjects:Array(String)} GROUP BY subject"
+)
+
+
+async def _listed_postgres(org: str, subs: list[str]) -> list[dict[str, Any]]:
+    """The tokens from Postgres, read beside the grants that make the caller an admin of a
+    namespace they name, with their last use read from ClickHouse, where its table lives."""
+    from server.core.ch import get_client
+
+    ch = get_client()
+    rows = await pg_service_accounts.listed_for(org, subs, LIST_MAX)
+    used = {}
+    if rows:
+        found = await ch.query_all(
+            _LAST_USED, params={"org": org, "subjects": [str(r["sa_subject"]) for r in rows]}
+        )
+        used = {str(r["subject"]): r["last_used"] for r in found}
+    return [{**r, "last_used_at": used.get(str(r["sa_subject"]))} for r in rows]
+
+
+async def _listed_clickhouse(org: str, subs: list[str]) -> list[dict[str, Any]]:
+    from server.core.ch import get_client
+
+    return await get_client().query_all(
         """
         WITH admin_ns AS (
             SELECT namespace
@@ -518,47 +704,14 @@ async def me_service_accounts_list(request: Request) -> dict[str, object]:
                   OR arrayExists(n -> n IN (SELECT namespace FROM admin_ns), namespaces)
               )
             ORDER BY created_at DESC
-            LIMIT 200
+            LIMIT {list_max}
         ) AS s
         LEFT JOIN sa_last_used AS lu ON s.sa_subject = lu.sa_subject
         ORDER BY s.created_at DESC
-        LIMIT 200
-        """.replace("{live}", LIVE_GRANT),
+        LIMIT {list_max}
+        """.replace("{live}", LIVE_GRANT).replace("{list_max}", str(LIST_MAX)),
         params={"org": org, "subs": subs},
     )
-
-    def _iso(v: datetime | None) -> str | None:
-        # A token never used joins no row: its last use reads as the epoch.
-        return v.isoformat() if v and v.year > 1970 else None
-
-    return {
-        "rows": [
-            {
-                "name": r["name"],
-                "sa_subject": r["sa_subject"],
-                "namespaces": r["namespaces"],
-                "roles": r["roles"],
-                "ttl_days": r["ttl_days"],
-                "created_by": r["created_by"],
-                "created_at": _iso(r.get("created_at")),
-                "expires_at": _iso(r.get("expires_at")),
-                "revoked_at": _iso(r.get("revoked_at")),
-                "revoked_by": r.get("revoked_by") or "",
-                "last_used_at": _iso(r.get("last_used_at")),
-                # Served for build N-1's dashboard, which labels a row by them.
-                "kind": r.get("kind") or "service_account",
-                "client": r.get("client") or "",
-                "ns_roles": me_callers.parse_ns_roles(r.get("ns_roles")),
-                # Where a list token saves, as minted; "": a `*` token, one with no
-                # default target, or one minted before tokens recorded it.
-                "saves_to": r.get("saves_to") or "",
-                # Made by the caller under any spelling of theirs, not by another person
-                # whose token names a namespace the caller administers.
-                "yours": str(r["created_by"]).lower() in subs,
-            }
-            for r in rows
-        ],
-    }
 
 
 @router.post("/v1/me/service_accounts.revoke")
@@ -590,18 +743,21 @@ async def me_service_accounts_revoke(
     # write would be replaced by the revoked copy of the row read here.
     async with service_account_change(org, name):
         ch = get_client()
-        row = await ch.query_one(
-            """
-            SELECT sa_subject, namespaces, created_by, created_at,
-                   expires_at, ttl_days, roles, kind, client,
-                   inherit_creator_grants, ns_roles, revoked_at, version, lineage,
-                   saves_to
-            FROM loom.service_accounts FINAL
-            WHERE org = {org:String} AND name = {name:String}
-            LIMIT 1
-            """,
-            params={"org": org, "name": name},
-        )
+        if pg.enabled():
+            row = await pg_service_accounts.get(org, name)
+        else:
+            row = await ch.query_one(
+                """
+                SELECT sa_subject, namespaces, created_by, created_at,
+                       expires_at, ttl_days, roles, kind, client,
+                       inherit_creator_grants, ns_roles, revoked_at, version, lineage,
+                       saves_to
+                FROM loom.service_accounts FINAL
+                WHERE org = {org:String} AND name = {name:String}
+                LIMIT 1
+                """,
+                params={"org": org, "name": name},
+            )
         if row is None:
             raise HTTPException(
                 status_code=404,
@@ -630,15 +786,26 @@ async def me_service_accounts_revoke(
         # Revoked already (a retry, a second click): its revocation stands as it was.
         now = row["revoked_at"] or naive_utc_now_seconds()
         if not row["revoked_at"]:
-            with identity_write():
-                await ch.insert(
-                    "loom.service_accounts",
-                    [
-                        revoked_row(
-                            {**row, "org": org, "name": name}, revoked_at=now, revoked_by=subject
+            held = {**row, "org": org, "name": name}
+
+            async def write() -> None:
+                with identity_write(org):
+                    if pg.enabled():
+                        await pg_service_accounts.revoke(
+                            org, name, revoked_at=now, revoked_by=subject
                         )
-                    ],
-                )
+                        return
+                    await ch.insert(
+                        "loom.service_accounts",
+                        [revoked_row(held, revoked_at=now, revoked_by=subject)],
+                    )
+
+            await governance_journal.governed_write(
+                "loom.service_accounts",
+                [{**held, "revoked_at": now, "revoked_by": subject}],
+                write,
+                stored=[held],
+            )
 
     # The row keeps no jti, so revoke by `sub` (the sa_subject); its children
     # die with it through `parent_subjects`. Through `revoke`, so this replica

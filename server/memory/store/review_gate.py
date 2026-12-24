@@ -1,0 +1,139 @@
+"""The read of a namespace's review rule and memory protection a commit function makes
+before its commit section, and the writer it judges. The composition root supplies the
+writer: the store cannot read the request's token."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable, Mapping, Sequence
+from itertools import groupby
+from operator import itemgetter
+from typing import Any, NamedTuple
+
+from server.core import pg, pg_registry
+from server.core.error_summary import error_summary
+from server.core.errors import OverloadedError
+from server.core.repo_base import _CHClient, _default_client
+from server.memory.domain import review_policy
+from server.memory.domain.proposal_review import row_field
+from server.memory.domain.protection import Protection, rule_on
+from server.memory.domain.review_policy import NamespaceRules, Rules
+from server.memory.store import protection_gate
+from server.memory.store.sql import _SEQUENTIAL
+
+log = logging.getLogger("loom.memory.review_gate")
+
+_writer: Callable[[], str] | None = None
+
+
+def use_writer(writer: Callable[[], str] | None) -> None:
+    """Hand in the request's writer (`server.wiring.wire`)."""
+    global _writer
+    _writer = writer
+
+
+def writer() -> str:
+    """Who the request writes as; '' where nothing is wired, which is not a person."""
+    return _writer() if _writer is not None else ""
+
+
+async def read(
+    ch: _CHClient, org: str, namespaces: Sequence[str], *, current: bool = True
+) -> dict[str, NamespaceRules]:
+    """The stored rules of each of `namespaces`, read from a replica that has every change
+    of them (under the Postgres authority, from the registry's head). Without `current`,
+    for a read that shows a rule and judges nothing, from whichever replica answers."""
+    if pg.enabled():
+        rows = await pg_registry.select(
+            ("namespace", "review_policy", "memory_protection"),
+            "org = $1 AND namespace = ANY($2::text[])",
+            org,
+            list(namespaces),
+        )
+    else:
+        rows = await ch.query_all(
+            "SELECT namespace, toString(review_policy) AS review_policy, "
+            "toString(memory_protection) AS memory_protection "
+            "FROM loom.namespaces FINAL "
+            "WHERE org = {org:String} AND namespace IN {namespaces:Array(String)} "
+            "LIMIT {n:UInt32} " + (_SEQUENTIAL if current else ""),
+            params={"org": org, "namespaces": list(namespaces), "n": len(namespaces)},
+        )
+    found = {
+        str(r["namespace"]): NamespaceRules(str(r["review_policy"]), str(r["memory_protection"]))
+        for r in rows
+    }
+    return {namespace: found.get(namespace, NamespaceRules()) for namespace in namespaces}
+
+
+async def _read_or_refuse(
+    ch: _CHClient, org: str, namespaces: Sequence[str]
+) -> dict[tuple[str, str], NamespaceRules]:
+    """`read` by (org, namespace), refusing the write with 503 when it fails: an unread rule
+    stores nothing."""
+    try:
+        got = await read(ch, org, namespaces)
+    except Exception as e:  # an unread rule refuses the write
+        log.warning("namespace rules read failed: %s", error_summary(e))
+        raise OverloadedError(review_policy.RULE_UNREAD, retry_after_s=1) from e
+    return {(org, namespace): rules for namespace, rules in got.items()}
+
+
+async def rule_of(ch: _CHClient, org: str, namespace: str) -> dict[tuple[str, str], NamespaceRules]:
+    """The rules of one namespace, for an operation that decides on them before its commit.
+    A pass of an operation (`review_policy.known`) holds the answer, so neither a later step
+    nor the commit check of its writes reads them a second time. A failed read refuses the
+    write with 503."""
+    scope = (org, namespace)
+    known = review_policy.known_rules()
+    if scope in known:
+        return {scope: known[scope]}
+    rules = await _read_or_refuse(ch, org, [namespace])
+    review_policy.keep(rules)
+    return rules
+
+
+def _asked(rows: Sequence[Mapping[str, Any]], writer: str) -> set[tuple[str, str]]:
+    """The (org, namespace) pairs whose review rule a commit of `rows` by `writer` is judged
+    by: none for a person, inside the restore permit, or for a batch with no candidate."""
+    if review_policy.is_person(writer) or review_policy.restoring_now():
+        return set()
+    return {
+        (str(row_field(row, "org")), str(row_field(row, "namespace")))
+        for row in rows
+        if review_policy.candidate(row)
+    }
+
+
+def orgs_asked(rows: Sequence[Mapping[str, Any]], *, writer: str) -> list[str]:
+    """The organisations `rules_for` reads a rule in for this batch."""
+    return sorted({org for org, _ in _asked(rows, writer) | protection_gate.asked(rows)})
+
+
+class CommitRules(NamedTuple):
+    """What the commit check of a batch judges it by: the review rules
+    (`review_policy.enforce_policy`) and the protection
+    (`protection.enforce_protection`)."""
+
+    review: Rules
+    protection: Protection
+
+
+async def rules_for(
+    rows: Sequence[Mapping[str, Any]], *, writer: str, ch: _CHClient | None
+) -> CommitRules:
+    """The rules of every namespace whose review rule or protection judges the batch, for
+    the commit check. The rules an operation already read (`review_policy.known`) are used
+    as they are; the rest are read, one statement an organisation for both, through `ch`
+    (the process's client when None). A failed read refuses the write with 503. It is never
+    cached: a rule turned on holds for the next write."""
+    reviewed, guarded = _asked(rows, writer), protection_gate.asked(rows)
+    known = review_policy.known_rules()
+    rules = {scope: known[scope] for scope in reviewed | guarded if scope in known}
+    unread = sorted((reviewed | guarded) - rules.keys())
+    for org, scopes in groupby(unread, key=itemgetter(0)):
+        rules |= await _read_or_refuse(ch or _default_client(), org, [n for _, n in scopes])
+    return CommitRules(
+        {scope: rules[scope].review for scope in reviewed},
+        frozenset(scope for scope in guarded if rule_on(rules[scope].protection)),
+    )

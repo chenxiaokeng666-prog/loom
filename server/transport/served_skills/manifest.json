@@ -3,36 +3,36 @@
     {
       "frontmatter": {
         "name": "loom-memory",
-        "description": "Loom memory, not code. Use before you write to Loom, when the user states, decides or corrects a fact to keep, and at the end of a substantial task."
+        "description": "Loom memory, not code. Use before you write to Loom or explain a decision, when a fact is stated, decided or corrected, and at task end."
       },
       "files": [
         {
           "path": "SKILL.md",
-          "digest": "sha256:c60a13a71cc5c909ce8d3f9ec92c8583f267e40380ffd15e4d4e32f4e4ee6324",
-          "size": 4210
+          "digest": "sha256:e2620b0ee5784a2320f0c40bc17302bd25429d766cd7285c0e5b9e922bc9ed89",
+          "size": 7222
         },
         {
           "path": "reference.md",
-          "digest": "sha256:73732b9c0c54e520243bab631a2e1b884402e94f3b300c36b7e5d109a655ea42",
-          "size": 8672
+          "digest": "sha256:a02c3853f08ad052ec09501ad79d8ee81cc79901fcf1a51476edf490a107a744",
+          "size": 31248
         }
       ]
     },
     {
       "frontmatter": {
         "name": "loom-code",
-        "description": "Use before you grep or open files to answer how Loom-indexed code works, where it is defined, who calls it, what a change touches."
+        "description": "Use before you grep or open Loom-indexed code: how it works, where it is, who calls it, what a change touches, a Mermaid diagram."
       },
       "files": [
         {
           "path": "SKILL.md",
-          "digest": "sha256:2e9f5fcd0ccc7a2507d9e34a65c71a4df43a67ff3348ed70c1e888ad0301b714",
-          "size": 3094
+          "digest": "sha256:dc6485aa3f35590115bb781d4ff09abdf20f76cce207e6169f66a6891c049679",
+          "size": 5314
         },
         {
           "path": "reference.md",
-          "digest": "sha256:8b8e6f79534edb21f45d3012094da2e661eb1c9fd114564562bbb08f0f1a9084",
-          "size": 7594
+          "digest": "sha256:4575ecee71beaa5a181effb3e563c6a0346c85f5f78881862239fddc7cf0bc55",
+          "size": 13059
         }
       ]
     }

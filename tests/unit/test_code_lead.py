@@ -1,15 +1,17 @@
 """The `lead` block of code.symbol and code.grep (`server.code.app.lead`): for one
-definition, callers through overrides, test coverage and the PRs that changed it,
-compacted from code.callers, code.coverage_claim and code.symbol_history. The legs run at
-once under the op's `lead` budget as best-effort ClickHouse work; a leg that did not
-answer says why, and `degraded` lists one that a failure, the lead's share of the pool
-or a full pool left unread."""
+definition, callers through overrides, test coverage and the PRs that changed it, compacted
+from code.callers, code.coverage_claim and code.symbol_history. The legs run at once under
+the op's `lead` budget as best-effort ClickHouse work; a leg that did not answer says why,
+and `degraded` lists one that a failure, the lead's pool slots or a full pool left
+unread."""
 
 from __future__ import annotations
 
 import ast
 import asyncio
+import dataclasses
 import functools
+import json
 import math
 import re
 from pathlib import Path
@@ -21,19 +23,25 @@ import pytest
 from server.code.api.models_grep import CodeGrepInput, CodeGrepOutput
 from server.code.api.models_history import CodeSymbolHistoryOutput
 from server.code.api.models_symbol import (
+    CodeCallersInput,
     CodeCallersOutput,
     CodeEdgeWire,
     CodeSymbolOutput,
 )
 from server.code.api.models_testing import CodeCoverageClaimOutput
-from server.code.app import at_commit, lead
+from server.code.app import at_commit, lead, registrations
 from server.code.domain.index.symbol_history import PR_WINDOW
 from server.code.domain.units import CodeUnit, estimate_json_tokens
-from server.core import ch
-from server.core.errors import NotFoundError
+from server.core import ch, request_work
+from server.core.errors import NotFoundError, register_exception_handler
 from server.observability import degradations
+from server.operations.registry import OPERATIONS_BY_NAME
 from server.settings import settings
+from server.transport import mcp_call
 from tests.unit.clock_fake import ManualClock
+from tests.unit.nesting_transports import wire
+from tests.unit.test_policy_row_namespace import _ALWAYS, _client_defaults, _rule, _Rules
+from tests.unit.test_policy_row_namespace import rules as rules  # the fixture
 
 pytestmark = pytest.mark.code_lead
 
@@ -658,6 +666,40 @@ def test_a_leg_the_history_policy_denies_reads_policy_and_is_not_listed(monkeypa
     assert lead.unread_of(out) == "changed_by:policy" and notes == []
 
 
+def test_a_leg_is_judged_under_the_labels_of_the_call_that_asked_for_it(monkeypatch):
+    """Fails when a lead answer of a request that holds a kept call, the one the
+    transport's gate judged, is handed to the gate with another agent, user or session
+    than that call's ledger row is filed under, or with another `exposed_as` than the leg
+    query's agent and user and `-` for the session: the three a read of the leg's op sent
+    directly binds its `breadth_within` leaf to."""
+    from server.identity.app import policy_gate
+
+    gated: dict[str, dict[str, Any]] = {}
+
+    async def gate(op, identity, raw_args, *, request_id=""):
+        gated[op.name] = identity
+
+    monkeypatch.setattr(policy_gate, "gate", gate)
+    monkeypatch.setattr(lead, "_ops", _Ops())
+    monkeypatch.setattr(lead, "wall_s", lambda op, started, shape, reserve: 5.0)
+    labels = {"agent": "bot", "user_id": "u7", "session_id": "s9"}
+
+    async def go() -> None:
+        # Bound inside the task, whose context ends with it: a case after this one reads
+        # no kept call.
+        request_work.begin()
+        grep = OPERATIONS_BY_NAME["code.grep"]
+        policy_gate.keep_call(
+            grep, labels, {}, request_id="r", asked=("o", "n"), exposed_as=("bot", "u7", "s9")
+        )
+        await lead.definition_leads("code.grep", "o", "n", _ROWS, started=0, **_WHO)
+
+    asyncio.run(go())
+    assert request_work.policy_call() is None
+    asked = {"org": "o", "namespace": "n", **labels, "exposed_as": ("a", "-", "-")}
+    assert gated == dict.fromkeys(_HANG, asked)
+
+
 def test_the_legs_statements_stop_near_the_wall_outside_caller_shaped_ceilings(monkeypatch):
     seen: dict[str, dict[str, Any]] = {}
 
@@ -774,7 +816,7 @@ def test_a_load_a_leg_starts_for_others_runs_outside_the_lane(monkeypatch):
 
     async def callers(query: Any) -> Any:
         seen["leg"] = (ch._best_effort_var.get() is not None, ch.class_timeout_s("read"))
-        await grant_cache._shared_load({}, ("o", "k"), 0, load)
+        await grant_cache.shared_load({}, ("o", "k"), 0, load)
         return CodeCallersOutput(edges=[], seed_symbols=[])
 
     monkeypatch.setattr(ch.time, "monotonic", ManualClock().monotonic)
@@ -995,6 +1037,7 @@ def _recorder(seen: list[dict[str, Any]]) -> Any:
         ns,
         rows,
         *,
+        indexed=None,
         agent,
         user_id,
         started,
@@ -1002,6 +1045,7 @@ def _recorder(seen: list[dict[str, Any]]) -> Any:
         shape=lead.LEAD_SHAPE,
         reserve=lead.RESERVE_S,
         pin=None,
+        across=None,
     ):
         seen.append(
             {
@@ -1236,6 +1280,22 @@ def test_every_budget_serves_the_definitions_lead_false_serves(monkeypatch, sort
 
 
 @pytest.mark.usefixtures("_intel_on")
+@pytest.mark.parametrize("sort_by", ["score", "fan_in"])
+def test_the_registrations_of_a_definition_are_not_shown_beside_another(monkeypatch, sort_by):
+    """They are read for the first definition found; sorted by fan-in it is served second."""
+
+    class _Registered(_TwoRepo):
+        async def registrations_of(self, org, ns, symbols, roles, first):
+            row = {"key": "ops[]", "role": "table", "container": "ops", "receiver": ""}
+            return [{**row, "path": p, "line": 9, "symbol": f"{p}::DB::Foo::bar"} for p in first]
+
+    monkeypatch.setattr(registrations, "repo_for_namespace", lambda org, ns: None)
+    out, _, _ = _symbol(monkeypatch, name="DB::Foo::bar", sort_by=sort_by, repo=_Registered())
+    texts = [r["text"] for r in out.model_dump().get("registrations", ())]
+    assert texts == (["registered in `ops` at `src/Foo.cpp:9`"] if sort_by == "score" else [])
+
+
+@pytest.mark.usefixtures("_intel_on")
 def test_a_block_whose_definition_min_fan_in_leaves_out_is_neither_waited_for_nor_priced(
     monkeypatch,
 ):
@@ -1391,7 +1451,8 @@ def test_one_calls_legs_hold_half_the_lane_so_two_calls_fit(monkeypatch, real_cl
 
 def test_reads_every_request_keeps_run_outside_a_full_lane(monkeypatch, real_client):
     """With the lane full, a leg's reads still run the schema guard's ledger refresh, the
-    namespace probes, the tracker-link snapshot refresh and the tracker registry refresh,
+    namespace probes (the constructor probe's state read, its claim read and its
+    stale-marks read), the tracker-link snapshot refresh and the tracker registry refresh,
     outside the lane: a refusal is never kept as every request's answer (an idle guard, a
     namespace held on the dispatch heuristics, an empty snapshot)."""
     from server.code.app.symbol import coverage as symbol_coverage
@@ -1411,6 +1472,8 @@ def test_reads_every_request_keeps_run_outside_a_full_lane(monkeypatch, real_cli
             return ledger
         if "SELECT 1 AS one" in sql:
             return [{"one": 1}]
+        if "state_value != ''" in sql:
+            return []  # the marks read: no file is marked stale
         if "FROM loom.code_index_state" in sql and "state_key IN" not in sql:
             return [ctor]
         if "FROM loom.qa_sources" in sql:
@@ -1441,7 +1504,7 @@ def test_reads_every_request_keeps_run_outside_a_full_lane(monkeypatch, real_cli
     assert status._cache["value"]["pending"] == [] and "error" not in status._cache["value"]
     assert ch_schema_guard._schema_guard["at"] is not None
     assert binding._OVERRIDES_AT > -math.inf and registry_sources._LOADED_AT > 0
-    assert len(driver.seen) == 5 and not any(in_lane for _sql, in_lane in driver.seen)
+    assert len(driver.seen) == 7 and not any(in_lane for _sql, in_lane in driver.seen)
 
 
 def test_no_refused_lane_statement_is_kept_by_a_cache_every_request_reads(monkeypatch, real_client):
@@ -1450,8 +1513,7 @@ def test_no_refused_lane_statement_is_kept_by_a_cache_every_request_reads(monkey
     nothing, so the next request reads again rather than taking the refusal as its
     answer."""
     from server.code.app import coverage as code_coverage
-    from server.code.app import ttl_cache
-    from server.core import ch_schema_guard
+    from server.core import ch_schema_guard, ttl_cache
     from server.core.schema import status
     from server.tracker.app import binding
 
@@ -1481,14 +1543,14 @@ def test_no_refused_lane_statement_is_kept_by_a_cache_every_request_reads(monkey
     refuse = {"at": 0, "count": 0}
     hold = ch.CHClient._hold_best_effort
 
-    async def refusing(self: Any, op_name: str) -> Any:
+    async def refusing(self: Any, op_name: str, key: str) -> Any:
         claim = ch._best_effort_var.get()
         if claim is not None:
             refuse["count"] += 1
             if refuse["count"] == refuse["at"]:
                 claim.refused = True
                 raise ch.BusyError("refused")
-        return await hold(self, op_name)
+        return await hold(self, op_name, key)
 
     monkeypatch.setattr(ch.CHClient, "_hold_best_effort", refusing)
 
@@ -1502,12 +1564,15 @@ def test_no_refused_lane_statement_is_kept_by_a_cache_every_request_reads(monkey
         reset()
         refuse.update(at=at, count=0)
         (unread,) = _unread_of_calls(1)
+        control = code_coverage._control_cache
         kept = {
-            f"ttl{i}:{key}": value
+            f"ttl{i}:{key}": entry.value
             for i, cache in enumerate(ttl_cache._CACHES)
-            for key, (_exp, value) in cache._items.items()
+            if cache is not control
+            for key, entry in cache._items.items()
         }
-        kept |= {f"control:{k}": v[:2] for k, v in code_coverage._control_cache.items()}
+        # the control's third field is its read's start, which differs between calls
+        kept |= {f"control:{k}": e.value[:2] for k, e in control._items.items()}
         if status._cache["value"] is not None:
             kept["status"] = status._cache["value"]
         if ch_schema_guard._schema_guard["at"] is not None:
@@ -1552,7 +1617,7 @@ def test_the_tracker_gate_reads_its_grant_outside_a_full_lane(monkeypatch, real_
         if "loom._migrations" in sql:
             return ledger
         if "FROM loom.namespaces FINAL" in sql and "'restricted'" in sql:
-            return [{"namespace": "tracker-priv"}]
+            return [{"namespace": "tracker-priv", "restricted": True, "closed": False}]
         if "FROM loom.namespace_grants" in sql:
             return [{"role": "viewer"}]
         return []
@@ -1627,6 +1692,47 @@ def test_the_tested_leg_counts_the_tests_code_coverage_claim_counts(monkeypatch,
     assert leg[0]["tested"]["strongest_tier"] == claim.strongest_tier
 
 
+def test_the_callers_leg_names_no_repository_group_it_did_not_search(monkeypatch, real_client):
+    """In a namespace a group holds, code.callers of a definition serving a route names
+    the group it did not search. The callers leg runs no such check: its compact entry
+    carries no cause that would name the group. No facet read goes out on the legs'
+    claim, and the leg's answer keeps the walk's envelope."""
+    from server.code.app import cross_repo
+    from server.code.app.symbol import handle_code_callers
+
+    async def searchable(org: str, ns: str) -> list[str]:
+        return ["orders"]
+
+    route = {"path": _DEF["path"], "facet_kind": "http_route", "name": "GET /v1/foo", "line": 12}
+    driver = real_client(
+        lambda sql: [route] if "FROM loom.code_test_facets" in sql else _resolved_only(sql)
+    )
+    monkeypatch.setattr(cross_repo, "_searchable", searchable)
+    monkeypatch.setattr(lead, "wall_s", lambda op, started, shape, reserve: 30.0)
+    handlers = lead._ops()
+    model, callers = handlers["code.callers"]
+    answers: list[CodeCallersOutput] = []
+
+    async def recorded(query: CodeCallersInput) -> CodeCallersOutput:
+        answers.append(await callers(query))
+        return answers[-1]
+
+    monkeypatch.setattr(lead, "_ops", lambda: {**handlers, "code.callers": (model, recorded)})
+
+    def facet_reads() -> list[str]:
+        return [sql for sql, _lane in driver.seen if "'http_route'" in sql]
+
+    direct = asyncio.run(handle_code_callers(CodeCallersInput(name=_DEF["qualified_name"])))
+    *walk_causes, not_searched = direct.causes
+    assert not_searched == "cross_repo_not_searched:orders" and facet_reads()
+    driver.seen.clear()
+    (leg,) = _unread_of_calls(1, keep=True)
+    (out,) = answers
+    assert out.causes == walk_causes and out.cross_repo is None
+    assert leg[0]["callers"]["epistemic"] == out.epistemic
+    assert facet_reads() == []
+
+
 # ------------------------------------------------------------------ as the caller
 
 _PRS = [
@@ -1658,11 +1764,10 @@ def _bind_restricted_tracker(monkeypatch) -> None:
     monkeypatch.setattr(
         settings, "code_repos_json", json.dumps([{"org": "o", "namespace": "n", "repo": repo}])
     )
-    monkeypatch.setattr(settings, "tracker_org", "o")
     monkeypatch.setattr(
         settings,
         "tracker_sources_json",
-        tracker_sources_json({repo: "tracker-priv"}, restricted="tracker-priv"),
+        tracker_sources_json({repo: "tracker-priv"}, restricted="tracker-priv", org="o"),
     )
     monkeypatch.setattr(settings, "tracker_credentials_json", tracker_credentials_json())
 
@@ -1837,6 +1942,7 @@ def _grep(monkeypatch, **fields: Any) -> tuple[Any, list[dict[str, Any]], str]:
         with (
             patch.object(grep, "CodeRepo", return_value=CodeRepo(_CH())),
             patch.object(grep, "index_as_of", new=_empty),
+            patch("server.code.app.common.index_as_of", new=_empty),
             patch.object(grep, "definitions_for", new=bodies),
         ):
             out = await grep.handle_code_grep(
@@ -2000,7 +2106,7 @@ def _grep_then_lessons(
         return ["n"]
 
     async def lessons(*a: Any, **k: Any) -> Any:
-        return result_lessons.path_lessons.Lessons([{"memory_id": "m1"}])
+        return result_lessons.path_lessons.Lessons([{"memory_key": "m1"}])
 
     monkeypatch.setattr(result_lessons.code_plane_reads, "lesson_namespaces", namespaces)
     monkeypatch.setattr(result_lessons.path_lessons, "lessons_for_paths", lessons)
@@ -2040,7 +2146,7 @@ def test_a_grep_wall_under_the_floor_keeps_the_base_price_and_the_lessons_bound(
     ops = _Ops()
     out, shape, took = _grep_then_lessons(monkeypatch, ops, multiplier=0.2, lessons_s=0.3)
     assert ops.queries == {} and out.lead == [] and shape == ""
-    assert out.lessons == [{"memory_id": "m1"}] and took == pytest.approx(0.3)
+    assert out.lessons == [{"memory_key": "m1"}] and took == pytest.approx(0.3)
 
 
 def test_a_grep_whose_legs_run_to_the_wall_still_serves_a_lessons_read_of_0_3_s(monkeypatch):
@@ -2049,7 +2155,7 @@ def test_a_grep_whose_legs_run_to_the_wall_still_serves_a_lessons_read_of_0_3_s(
     out, shape, took = _grep_then_lessons(monkeypatch, _Ops(**_HANG), multiplier=0.8, lessons_s=0.3)
     assert shape == lead.LEAD_SHAPE
     assert {out.lead[0][leg]["unread"] for leg in lead.LEGS} == {"deadline"}
-    assert out.lessons == [{"memory_id": "m1"}] and took == pytest.approx(0.3 + 0.3)
+    assert out.lessons == [{"memory_key": "m1"}] and took == pytest.approx(0.3 + 0.3)
 
 
 def test_a_grep_leg_cut_by_the_callers_deadline_reads_deadline_and_is_not_listed(monkeypatch):
@@ -2061,7 +2167,7 @@ def test_a_grep_leg_cut_by_the_callers_deadline_reads_deadline_and_is_not_listed
     )
     assert shape == lead.LEAD_SHAPE and took == pytest.approx(0.2)
     assert {out.lead[0][leg]["unread"] for leg in lead.LEGS} == {"deadline"}
-    assert out.lessons == [{"memory_id": "m1"}] and notes == []
+    assert out.lessons == [{"memory_key": "m1"}] and notes == []
 
 
 @pytest.mark.parametrize("caller", ["include_lessons: false", "a narrowed token"])
@@ -2395,3 +2501,181 @@ def test_every_caller_inside_loom_says_whether_it_wants_the_block():
     assert missing == []
     # the presence fan-outs' copies and the callers' own inputs are all seen
     assert built >= 6
+
+
+def test_a_location_rows_ids_are_walked_from_its_location():
+    """A row the location read gave several ids, a twin of both tiers or an overload with
+    its file's compiler ids, is asked for by its location, which seeds them all; its symbol
+    id seeds one. Any other row is asked by its id: a row a read without revisions joined
+    (no `extent_commit`) can hold another definition's ids, a nested row's location also
+    seeds what encloses it, and a path with a space does not read back as a location."""
+    twin = {
+        "qualified_name": "A::f",
+        "path": "src/a.cpp",
+        "start_line": 30,
+        "end_line": 40,
+        "symbol_id": "c1",
+        "tier_ids": ["c1", "p1"],
+        "extent_commit": "new",
+    }
+    overload = {**twin, "symbol_id": "p2", "tier_ids": None, "overload_ids": ["c1", "c2"]}
+    joined = {k: v for k, v in twin.items() if k != "extent_commit"}
+    single = {**twin, "tier_ids": None}
+    outer = {**twin, "qualified_name": "A::g", "start_line": 1, "end_line": 50}
+    spaced = {**twin, "path": "src/my file.cpp"}
+    callers = lead.LEGS["callers"][1]
+    for row in (twin, overload):
+        picked = lead.lead_definition([row])
+        assert picked is not None and picked["location"] == "src/a.cpp:30"
+        assert callers(picked, None)["name"] == "src/a.cpp:30"
+    for rows in ([joined], [single], [twin, outer], [spaced]):
+        picked = lead.lead_definition(rows)
+        assert picked is not None and "location" not in picked
+        assert callers(picked, None)["symbol_id"] == rows[0]["symbol_id"]
+
+
+def test_a_location_that_now_holds_another_definition_answers_no_callers(monkeypatch) -> None:
+    """The callers leg asks a row by its location; a file re-read in between can put
+    another definition there, whose callers are not the picked row's."""
+    rows = [
+        {
+            "qualified_name": "A::f",
+            "path": "src/a.cpp",
+            "start_line": 3,
+            "end_line": 9,
+            "symbol_id": "c1",
+            "tier_ids": ["c1", "p1"],
+            "extent_commit": "head",
+        }
+    ]
+    moved = _Ops(**{"code.callers": lambda q: CodeCallersOutput(edges=[], seed_symbols=["B::g"])})
+    entries, _ = _run_leads(monkeypatch, moved, rows=rows)
+    assert moved.queries["code.callers"].name == "src/a.cpp:3"
+    assert entries[0]["callers"] == {"unread": "unresolved"}
+    answer = CodeCallersOutput(edges=[], seed_symbols=["A::f"])
+    entries, _ = _run_leads(monkeypatch, _Ops(**{"code.callers": lambda q: answer}), rows=rows)
+    assert entries[0]["callers"] == lead.callers_entry(answer)
+
+
+_LABELS = ("agent", "user_id", "session_id")
+_SHOWN = {"op": "breadth_within", "within": "1h", "cmp": "gte", "value": 0}
+# One rule's condition whose six leaves all hold, so the gate reads each of them and the
+# rule denies: a leaf over the event trace and a `breadth_within` leaf, each keyed by
+# agent, by user and by session.
+_EVERY_KEY = {
+    "op": "all",
+    "of": [
+        {**leaf, "key": key} for leaf in (_ALWAYS, _SHOWN) for key in ("agent", "user", "session")
+    ],
+}
+
+
+def _bound(pin: dict[str, Any]) -> dict[str, Any]:
+    """The labels a leaf's statement is bound to."""
+    return {k: pin[k] for k in ("p_agent", "p_user", "p_session", "p_recorded") if k in pin}
+
+
+@pytest.mark.parametrize(
+    ("transport", "sent", "filed"),
+    [
+        pytest.param(
+            "http", {"agent": "bot", "user_id": "u7", "session_id": "s9"}, ("bot", "u7", "s9")
+        ),
+        pytest.param("http", {"agent": "", "user_id": ""}, ("", "", "-")),
+        pytest.param("mcp", {"session_id": "s9"}, ("-", "-", "s9")),
+        pytest.param("mcp with an agent default", {"session_id": "s9"}, ("client", "-", "s9")),
+    ],
+    ids=[
+        "the three sent",
+        "agent and user sent empty",
+        "a session sent over mcp",
+        "no agent sent over mcp on a connection with an agent default",
+    ],
+)
+def test_a_lead_answer_is_judged_as_a_call_of_its_op_sent_with_the_same_labels(
+    monkeypatch: pytest.MonkeyPatch,
+    rules: _Rules,
+    transport: str,
+    sent: dict[str, str],
+    filed: tuple[str, str, str],
+) -> None:
+    """Fails when the gate judges a lead answer of `code.grep` under another agent, user
+    or session than the `code.grep` call's ledger row is filed under: the leaves of a rule
+    on the three leg ops, keyed by agent, by user and by session, are bound for each
+    answer to what they are bound to for `code.callers` sent directly with the same
+    labels, and each answer's decision row carries the three of the ledger row. A session
+    the call sent, an agent or user it sent empty, and the agent of an MCP connection
+    that has defaults, for a call that names none, are the cases an ask with the leg
+    query's own labels gets wrong. Fails also when a denied answer reads another reason
+    than `policy`."""
+    monkeypatch.setattr(settings, "code_org", "o")
+    monkeypatch.setattr(settings, "code_namespace", "n")
+    monkeypatch.setattr(lead, "_ops", _Ops())
+    monkeypatch.setattr(lead, "wall_s", lambda op, started, shape, reserve: 5.0)
+    monkeypatch.setattr("server.insights.app.mentor.call_hint", lambda *_a, **_k: None)
+    rules.stored[("o", "n")] = [{**_rule(_EVERY_KEY), "actions": list(_HANG)}]
+    blocks: list[list[dict[str, Any]]] = []
+
+    async def grep(input: CodeGrepInput) -> CodeGrepOutput:
+        block = await lead.definition_leads(  # as `grep._lead` starts the block
+            "code.grep",
+            input.org,
+            input.namespace,
+            _ROWS,
+            agent=input.agent,
+            user_id=input.user_id,
+            started=0,
+        )
+        blocks.append(block.entries)
+        return CodeGrepOutput(matches=[], chunks_matched=0)
+
+    async def callers(input: Any) -> CodeCallersOutput:
+        raise AssertionError("the rule denies the call before its handler")
+
+    ops = {
+        name: dataclasses.replace(OPERATIONS_BY_NAME[name], handler=handler)
+        for name, handler in (("code.grep", grep), ("code.callers", callers))
+    }
+    rows: list[Any] = []
+    wired = wire(monkeypatch, list(ops.values()), rows)
+    register_exception_handler(wired.app)
+    if transport == "mcp with an agent default":
+        monkeypatch.setattr(mcp_call, "_caller_defaults", _client_defaults)
+
+    def send(name: str, body: dict[str, Any]) -> bool:
+        """Whether the call was served."""
+        if transport == "http":
+            return bool(wired.post(ops[name], body).status_code == 200)
+        return not wired.call(ops[name], body)["isError"]
+
+    assert not send("code.callers", {"name": "A::f", **sent})
+    (direct,) = rows
+    assert (direct.agent, direct.user_id, direct.session_id) == filed
+    (decision,) = rules.decisions
+    assert tuple(decision[k] for k in _LABELS) == filed
+    asked = rules.pins()
+    exposed = (sent.get("agent") or "-", sent.get("user_id") or "-", "-")
+    assert [_bound(pin) for pin in asked] == [
+        {"p_agent": filed[0]},
+        {"p_agent": filed[0], "p_user": filed[1]},
+        {"p_agent": filed[0], "p_session": filed[2]},
+        {"p_agent": exposed[0], "p_recorded": sorted({exposed[0], filed[0]})},
+        {"p_user": exposed[1], "p_recorded": sorted({exposed[1], filed[1]})},
+        {"p_session": exposed[2], "p_recorded": sorted({exposed[2], filed[2]})},
+    ]
+    rows.clear()
+    rules.leaves.clear()
+    rules.decisions.clear()
+
+    assert send("code.grep", {"pattern": "A::f", **sent})
+    (row,) = rows
+    assert (row.operation, row.agent, row.user_id, row.session_id) == ("code.grep", *filed)
+    ((entry,),) = blocks
+    assert [entry[name] for name in lead.LEGS] == [{"unread": "policy"}] * 3
+    assert sorted(d["operation"] for d in rules.decisions) == sorted(_HANG)
+    assert [tuple(d[k] for k in _LABELS) for d in rules.decisions] == [filed] * 3
+
+    def ordered(pins: list[dict[str, Any]]) -> list[str]:
+        return sorted(json.dumps(pin, sort_keys=True) for pin in pins)
+
+    assert ordered(rules.pins()) == ordered(asked * 3)

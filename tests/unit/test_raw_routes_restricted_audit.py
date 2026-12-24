@@ -9,7 +9,9 @@ for an admitted op. The contract test holds every raw route to it: a route
 module that names one of the namespace checks in `_ADMISSION` calls
 `note_restricted_access` or `note_restricted_grants`. It reads names per
 module, so a route that admits through a check under another name, or
-through a module-level helper of another file, needs its name added there.
+through a module-level helper of another file, needs its name added there,
+and a module whose one such name is no namespace check is listed in
+`_NOT_A_NAMESPACE_CHECK` with what the name is there.
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ from server.auth.jwt import AuthInfo
 from server.identity.app import token_grants
 from server.memory.domain.trust import actor_for
 from server.operations.base import Role
+from tests.unit.served_routes import flattened
 
 ORG, NS, PLAIN = "acme", "vault", "plain"
 # the real grant write, before a fixture stubs it
@@ -95,7 +98,7 @@ class _Directory:
     _client = object()
 
     async def query_all(self, sql: str, params: dict[str, Any]) -> list[dict[str, str]]:
-        return [{"namespace": NS}]
+        return [{"namespace": NS, "restricted": True, "closed": False}]
 
 
 @pytest.fixture
@@ -137,15 +140,33 @@ async def _direct_grant(org: str, namespace: str, subject: str) -> Role:
     return Role.WRITER
 
 
-def _alice(namespace: str = NS) -> AuthInfo:
-    """A viewer token naming `namespace`, for the primer, which takes it directly."""
+def _alice(namespace: str = NS, **claims: str) -> AuthInfo:
+    """A viewer token naming `namespace`, for the primer, which renders as the token its
+    MCP message carries."""
     return AuthInfo(
         subject="alice",
         org=ORG,
         namespaces=(namespace,),
         roles=(Role.VIEWER,),
         is_service_account=False,
+        **claims,
     )
+
+
+async def _read_the_primer(monkeypatch: pytest.MonkeyPatch, token: AuthInfo) -> None:
+    """`resources/read` of `loom://primer` as `token`, `NS` its default namespace, through
+    the MCP dispatch, which binds the token before the render."""
+    from server.transport import mcp_primer
+    from tests.unit._mcp_request import handle_request
+
+    async def _defaults(*_a: Any, **_k: Any) -> dict[str, str]:
+        return {"org": ORG, "namespace": NS, "agent": "a"}
+
+    monkeypatch.setattr(mcp_primer, "_caller_defaults", _defaults)
+    primer = {"uri": "loom://primer"}
+    req = {"jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": primer}
+    out = await handle_request(req, auth=token)
+    assert out is not None and "result" in out, out
 
 
 def _client(module: Any) -> AsyncClient:
@@ -388,7 +409,10 @@ class _Delegated:
     def writes(self, namespace: str) -> bool:
         return False  # a viewer token: it saves nowhere
 
-    def mint(self, subject: str, *, reads_as_creator: bool = False) -> str:
+    def mint(
+        self, subject: str, *, reads_as_creator: bool = False, capture_origin: str | None = None
+    ) -> str:
+        assert capture_origin is None
         assert reads_as_creator is False  # Ordinary service accounts do not identify a reader.
         return "jwt"
 
@@ -507,16 +531,16 @@ async def test_a_star_mint_writes_a_row_for_each_namespace_its_grant_write_grant
 async def test_the_mcp_primer_profile_read_writes_the_audit_row(
     monkeypatch: pytest.MonkeyPatch, audit_rows: list[Any]
 ) -> None:
-    """The primer renders the default namespace's profile outside the op gate."""
+    """The primer renders the default namespace's profile outside the op gate, and writes
+    the row as the token its message carries."""
     from server.memory.app import profile
-    from server.transport import mcp_primer
 
     async def _render(_input: Any) -> _Rendered:
         return _Rendered()
 
     monkeypatch.setattr(profile, "handle_profile_render", _render)
     alice = _alice()
-    await mcp_primer._profile_section(alice, {"org": ORG, "namespace": NS})
+    await _read_the_primer(monkeypatch, alice)
     ((event, kw),) = audit_rows
     assert kw["bound"] is alice
     assert (event, kw["namespace"], kw["subject"]["op"], kw["subject"]["transport"]) == (
@@ -525,6 +549,45 @@ async def test_the_mcp_primer_profile_read_writes_the_audit_row(
         "mcp.primer",
         "mcp",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("claims", "users_named"),
+    [({"read_scope": "own_user"}, []), ({"read_user_id": "user-a"}, ["user-a"])],
+    ids=["own_user with no pin", "pinned to one user"],
+)
+async def test_the_mcp_primer_writes_the_audit_row_before_a_narrowed_tokens_render(
+    monkeypatch: pytest.MonkeyPatch,
+    audit_rows: list[Any],
+    claims: dict[str, str],
+    users_named: list[str],
+) -> None:
+    """The row is written as the token, then the real render runs under its read scope: a
+    token whose scope names no user sends no statement, and a token pinned to one user
+    names that user in its statement."""
+    from tests.unit.ch_fake import RecordingCH
+
+    rows_written_before: list[int] = []
+
+    def no_section(_sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        rows_written_before.append(len(audit_rows))
+        return []
+
+    ch = RecordingCH().on("FROM loom.memory", no_section).install(monkeypatch)
+    token = _alice(**claims)
+    await _read_the_primer(monkeypatch, token)
+    ((event, kw),) = audit_rows
+    assert kw["bound"] is token
+    assert (event, kw["namespace"], kw["subject"]["op"], kw["subject"]["transport"]) == (
+        "namespace.restricted_access",
+        NS,
+        "mcp.primer",
+        "mcp",
+    )
+    assert [sent.params.get("uid") for sent in ch.statements("FROM loom.memory")] == users_named
+    # the row was written when the statement was sent
+    assert rows_written_before == [1 for _ in users_named]
 
 
 @pytest.mark.asyncio
@@ -630,6 +693,15 @@ _ADMISSION = {
     "authorize_op",
 }
 _AUDIT = {"note_restricted_access", "note_restricted_grants"}
+# A route module whose one name from `_ADMISSION` is no namespace check: the name, and
+# what it is there.
+_NOT_A_NAMESPACE_CHECK = {
+    "server.auth.org_claims": (
+        "admits",
+        "`org_admins.Claimable.admits`, an owner claim's secret against its org's row; the "
+        "redeem makes an account in a namespace no one held and mints no token",
+    ),
+}
 # The op transports admit through `gates.authorize`, which writes the row
 # (tests/unit/test_admission_parity.py). The MCP primer's profile read is the one
 # read there outside the gate; its own test above holds it to the row.
@@ -647,27 +719,20 @@ def _names(path: Path) -> set[str]:
     return out
 
 
-def _endpoint_modules(routes: list[Any]) -> set[str]:
-    """The modules of every endpoint, through included routers."""
-    out: set[str] = set()
-    for route in routes:
-        included = getattr(route, "original_router", None)
-        if included is not None:
-            out |= _endpoint_modules(included.routes)
-        elif getattr(route, "endpoint", None) is not None:
-            out.add(route.endpoint.__module__)
-    return out
-
-
 def test_every_raw_route_that_admits_to_a_namespace_writes_the_audit_row() -> None:
     from server.main import app
 
-    modules = _endpoint_modules(app.routes) - _OP_TRANSPORTS
+    endpoints = {getattr(route, "endpoint", None) for route in flattened(app.routes)}
+    modules = {e.__module__ for e in endpoints if e is not None} - _OP_TRANSPORTS
     assert "server.knowledge.app.download_routes" in modules  # the walk sees the raw routes
     missing = []
     for name in sorted(modules):
         path = Path(inspect.getfile(sys.modules[name]))
         names = _names(path)
+        if name in _NOT_A_NAMESPACE_CHECK:
+            # Any other admission name here fails: drop the entry, and the row rule applies again.
+            assert names & _ADMISSION == {_NOT_A_NAMESPACE_CHECK[name][0]}, name
+            continue
         if names & _ADMISSION and not names & _AUDIT:
             missing.append(str(path.relative_to(ROOT)))
     assert not missing, (
@@ -675,3 +740,4 @@ def test_every_raw_route_that_admits_to_a_namespace_writes_the_audit_row() -> No
         "server.identity.app.restricted_access (checked per module, not per route): "
         + ", ".join(missing)
     )
+    assert not set(_NOT_A_NAMESPACE_CHECK) - modules, "drop the module that serves no route"

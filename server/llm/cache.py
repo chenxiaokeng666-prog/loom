@@ -144,9 +144,16 @@ def scoped_key(
     *,
     org: str,
     key_scope: str = "",
+    provider: str = "",
 ) -> str:
     """The key a `CachedLLMClient` for `org` reads and writes by."""
+    from server.settings import settings
+
     scoped = {**(extra or {}), "_org": org}
+    # The extractor also computes this key directly for the deployment's LLM.
+    # Different local servers may serve different models under the same name.
+    if (provider or settings.llm_provider) == "local":
+        scoped["_local_root"] = settings.local_llm_root().rstrip("/")
     if key_scope:
         scoped["_scope"] = key_scope
     return cache_key(system, user, max_tokens, response_format, scoped)
@@ -294,11 +301,26 @@ class CachedLLMClient:
             return await self.inner.complete(
                 system, user, max_tokens=max_tokens, response_format=response_format, **kw
             )
+        from server.settings import settings
+
+        root = settings.local_llm_root() if self.provider == "local" else None
         key = scoped_key(
-            system, user, max_tokens, response_format, kw, org=self.org, key_scope=self._key_scope
+            system,
+            user,
+            max_tokens,
+            response_format,
+            kw,
+            org=self.org,
+            key_scope=self._key_scope,
+            provider=self.provider,
         )
         t0 = time.perf_counter()
         row = await self._get(key)
+        if root is not None and root != settings.local_llm_root():
+            # The lookup belongs to a different server. Leave its cache untouched.
+            return await self.inner.complete(
+                system, user, max_tokens=max_tokens, response_format=response_format, **kw
+            )
         if row and str(row.get("text") or ""):
             ms = (time.perf_counter() - t0) * 1000.0
             _hit_ms.append(ms)
@@ -309,6 +331,8 @@ class CachedLLMClient:
             try:
                 from server.observability.cost_accumulator import llm_cost_usd
 
+                # An estimate: a re-sent call stores the tokens of all its requests, priced
+                # here as one request, whose rate may step up past a prompt-size tier.
                 usd = llm_cost_usd(self.model, tokens_in, tokens_out)
                 saved_usd += usd
                 self.saved_usd += usd
@@ -339,6 +363,7 @@ class CachedLLMClient:
         if (
             getattr(res, "text", "")
             and complete
+            and (root is None or root == settings.local_llm_root())
             and str(getattr(res, "model", "") or self.model) == self.model
         ):
             self._put(key, res)

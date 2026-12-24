@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import json
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -17,15 +18,41 @@ import pytest
 from server.clients import gdrive
 from server.code.app.index.pass_budget import PassBudget
 from server.core.secrets_at_rest import seal
-from server.knowledge.app import mirrors, source_sync, source_sync_mirror
+from server.knowledge.app import (
+    catalog_tags,
+    legal_holds,
+    mirrors,
+    source_claims,
+    source_sync,
+    source_sync_mirror,
+)
 from server.knowledge.app import source_gdrive_items as gdrive_items
-from server.knowledge.domain import access_list
+from server.knowledge.domain import access_list, failures
+from server.knowledge.domain.legal_holds import HeldSet, source_names_of
 from server.knowledge.domain.sources import MIRRORED_ACCESS, home, mirror_uri
 from server.knowledge.store import documents
 from server.knowledge.store import mirrors as mirror_store
 from server.settings import settings
-from tests.unit.test_knowledge_source_sync import DOCS, FOLDER, KEY, PDF, _detail, _file, _source
+from tests.unit.source_claims_fake import FakeLeases
+from tests.unit.source_claims_fake import claims as claims  # the fixture
+from tests.unit.test_knowledge_source_sync import (
+    DOC1,
+    DOCS,
+    FOLDER,
+    KEY,
+    MEET_EXPORT,
+    PDF,
+    REV1,
+    REV2,
+    T0,
+    _detail,
+    _file,
+    _Rolling,
+    _source,
+)
 from tests.unit.test_knowledge_source_sync import world as world  # the fixture
+
+pytestmark = pytest.mark.usefixtures("draw_scope")
 
 MIRROR = "acl-" + "a" * 24
 READERS = [{"type": "user", "role": "reader", "emailAddress": "Ann@example.com"}]
@@ -87,7 +114,7 @@ def _turn(world: Any, src: Any) -> Any:
 def test_a_mirrored_file_lands_in_the_mirror_with_its_list(
     world: Any, mirror: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(source_sync, "_repo_tag", lambda src: "repo:abc")  # a trunk namespace
+    monkeypatch.setattr(catalog_tags, "trunk_repo_tag", lambda src: "repo:abc")  # a trunk namespace
     src = _mirrored()
     world.files = [_file("doc1", DOCS, "2026-01-01T00:00:00.000Z", permissions=READERS)]
     result = _turn(world, src)
@@ -101,6 +128,30 @@ def test_a_mirrored_file_lands_in_the_mirror_with_its_list(
     stored = access_list.from_json(world.docs[written.source_uri]["access_json"])
     assert stored.emails == ("ann@example.com",)
     assert mirror["listings"] == [(MIRROR, src.source_id, src.name)]
+
+
+def test_a_mirrored_meet_export_keeps_the_store_s_list_and_its_marker_turns(
+    world: Any, mirror: Any
+) -> None:
+    """Fails when the transcript branch writes a mirrored Meet export with another list
+    than the store gives it (`unread`, say) or without its time markers' turns."""
+    src = _mirrored()
+    world.files = [
+        _file("meet1", DOCS, "2026-01-01T00:00:00.000Z", permissions=READERS),
+        _file("doc1", DOCS, "2026-01-02T00:00:00.000Z", permissions=READERS),
+    ]
+    world.file_answers["meet1"] = httpx.Response(200, text=MEET_EXPORT)
+    _turn(world, src)
+    by_file = {inp.source_uri.split("/")[-2]: inp for inp, _ in world.upserts}
+    meet, doc = by_file["meet1"], by_file["doc1"]
+    assert meet.namespace == MIRROR and meet.metadata["ingested_format"] == "transcript"
+    access = world.docs[meet.source_uri]["access_json"]
+    assert access == world.docs[doc.source_uri]["access_json"]  # as the document branch writes
+    assert access_list.from_json(access).emails == ("ann@example.com",)
+    tm = world.turn_maps[meet.source_uri]
+    assert tm.time_precision == "marker"
+    assert [t.speaker for t in tm.turns] == ["Speaker A", "Speaker B"]
+    assert world.turn_maps[doc.source_uri] is None
 
 
 def test_a_file_listed_without_permissions_is_read_and_unread_when_the_store_will_not_say(
@@ -163,6 +214,106 @@ def test_a_mirrored_source_is_never_mined(world: Any, mirror: Any) -> None:
     result = _turn(world, _mirrored())
     # Left out before its stored copies are read, not failed while reading them.
     assert world.mined == [] and result.errors == [] and result.failed == 0
+
+
+def test_a_mirrored_rolling_copy_is_derived_again_when_it_is_due(
+    world: Any, mirror: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a mirrored rolling source keeps a copy past its window: its every-file
+    listing finds the copy at the same revision, which is derived again once due, and the
+    versions below the new head are purged in the mirror, judged by its `source-id` tag."""
+    src = _mirrored(kind_options={})
+    r = _Rolling(world, monkeypatch, source=src)
+    r.own_tag = f"source-id:{src.source_id}"
+    world.files = [_file("doc1", DOCS, REV1, permissions=READERS)]
+    _turn(world, src)
+    uri = mirror_uri(DOC1, src.source_id)
+    assert world.docs[uri]["metadata"]["derived_at"] == T0.isoformat()
+    assert _own(world)["rolling_since"] == T0.isoformat()
+    r.at(25)
+    _turn(world, src)
+    assert r.revisions == {uri: 1}
+    r.at(26)
+    _turn(world, src)
+    assert r.revisions == {uri: 2} and r.reuse == [False, False]
+    assert r.purges == [{"uris": [uri], "below": {uri: 2}, "vectors": "window"}]
+    assert _own(world)["rederived_total"] == 1
+
+
+def test_a_hold_on_the_source_placed_during_a_mirrored_rolling_turn_keeps_the_versions_below(
+    world: Any, mirror: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mirrored rolling turn reads the holds before its purge for the mirror, the
+    namespace the purge names: a hold that names the source, in force at that read, covers
+    the copy by its head's `source:` tag, so nothing is purged and the address leaves the
+    queue. With the hold gone, the version derived next is purged below in the namespace
+    the read before it asked."""
+    src = _mirrored(kind_options={})
+    r = _Rolling(world, monkeypatch, source=src)
+    r.own_tag = f"source-id:{src.source_id}"
+    world.files = [_file("doc1", DOCS, REV1, permissions=READERS)]
+    _turn(world, src)
+    uri = mirror_uri(DOC1, src.source_id)
+    holds: dict[str, HeldSet] = {}  # by the namespace a read asks
+    asked: list[str] = []  # the namespace of each read of the holds
+    purged_in: list[str] = []  # the namespace of each purge
+    turn_holds, purge = source_sync.turn_holds, source_sync.document_purge.purge_documents
+
+    async def _held_set(org: str, ns: str) -> HeldSet:
+        asked.append(ns)
+        return holds.get(ns, HeldSet({}, {}))
+
+    async def _tags_of(org: str, ns: str, uris: list[str], **kw: Any) -> dict[str, Any]:
+        # The head of each copy stored in `ns`, by its `source:` tags.
+        heads = {u: d for u in uris if (d := world.docs.get(u)) and d["namespace"] == ns}
+        return {u: (source_names_of(d["tags"]), "") for u, d in heads.items()}
+
+    async def _then_held(source: Any, turn: Any) -> HeldSet | None:
+        held = await turn_holds(source, turn)
+        holds[MIRROR] = HeldSet({src.name: (1,)}, {})  # placed once the turn has its own set
+        return held
+
+    async def _purge(org: str, ns: str, uris: Any, **kw: Any) -> Any:
+        purged_in.append(ns)
+        return await purge(org, ns, uris, **kw)
+
+    monkeypatch.setattr(legal_holds, "held_set", _held_set)
+    monkeypatch.setattr(legal_holds.store, "source_tags_of", _tags_of)
+    monkeypatch.setattr(source_sync.document_purge, "purge_documents", _purge)
+    monkeypatch.setattr(source_sync, "turn_holds", _then_held)
+    r.at(26)
+    _turn(world, src)
+    assert r.revisions == {uri: 2}
+    assert r.purges == [] and _own(world)["rolling_purge_below"] == {}
+    monkeypatch.setattr(source_sync, "turn_holds", turn_holds)
+    holds.clear()
+    r.at(52)  # derived again at day 26: due again
+    _turn(world, src)
+    assert r.purges == [{"uris": [uri], "below": {uri: 3}, "vectors": "window"}]
+    assert purged_in == [MIRROR] and set(asked) == {MIRROR}
+
+
+def test_a_mirrored_strict_copy_removed_at_its_windows_end_is_not_fetched_again(
+    world: Any, mirror: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a mirrored strict source fetches again the revision whose copy the
+    governance pass removed at its window's end, keeps the record of a file its complete
+    listing no longer lists, or never fetches the file once it changes."""
+    src = _mirrored(kind_options={"rolling_rederive": False})
+    r = _Rolling(world, monkeypatch, source=src)
+    r.own_tag = f"source-id:{src.source_id}"
+    world.files = [_file("doc1", DOCS, REV1, permissions=READERS)]
+    _turn(world, src)
+    uri = mirror_uri(DOC1, src.source_id)
+    del world.docs[uri]  # the governance pass removed it, and recorded its revision
+    removed = {"doc1": REV1, "gone": REV1}
+    world.states[src.source_id]["detail"] = json.dumps(_own(world) | {"rolling_expired": removed})
+    _turn(world, src)
+    assert r.revisions == {uri: 1} and uri not in world.docs
+    assert _own(world)["skipped"] == 1 and _own(world)["rolling_expired"] == {"doc1": REV1}
+    world.files = [_file("doc1", DOCS, REV2, permissions=READERS)]
+    _turn(world, src)
+    assert r.revisions == {uri: 2} and _own(world)["rolling_expired"] == {}
 
 
 def test_a_mirror_never_takes_a_name_already_in_use(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -240,12 +391,12 @@ def test_a_given_up_file_is_tried_again_once_per_full_interval(
         _turn(world, _mirrored())
     fetches = [r for r in world.requests if r.url.path.endswith("/bad1/export")]
     # One fetch a pass until it is given up, then none until the full interval.
-    assert len(fetches) == source_sync._WAIT_PASSES
+    assert len(fetches) == failures.GIVE_UP_PASSES
     assert list(_own(world)["file_waits"]) == ["bad1"]
     monkeypatch.setattr(settings, "knowledge_source_sync_full_interval_seconds", 0)
     _turn(world, _mirrored())
     fetches = [r for r in world.requests if r.url.path.endswith("/bad1/export")]
-    assert len(fetches) == source_sync._WAIT_PASSES + 1  # one more try at the interval
+    assert len(fetches) == failures.GIVE_UP_PASSES + 1  # one more try at the interval
     world.files = []
     _turn(world, _mirrored())
     assert "bad1" not in _own(world)["file_waits"]
@@ -631,7 +782,7 @@ def test_a_cut_in_a_later_batch_keeps_the_earlier_batches_writes(
         out["reads"] += 1
         return []
 
-    monkeypatch.setattr(source_sync_mirror, "_REWRITE_BATCH", 1)
+    monkeypatch.setattr(source_sync_mirror, "REWRITE_BATCH", 1)
     monkeypatch.setattr(gdrive, "file_permissions", _permissions)
     monkeypatch.setattr(PassBudget, "exhausted", lambda self: out["reads"] >= 2)
     for f in world.files:
@@ -732,6 +883,27 @@ def test_files_past_the_deadline_that_need_no_read_do_not_cut_the_turn(
     assert not result.cut and len(mirror["listings"]) == 2
 
 
+def test_a_mirrored_copy_marked_for_a_fetch_is_fetched_again_at_its_revision(
+    world: Any, mirror: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A copy a changed strip rule left without text is marked as the turn reads every
+    copy (`source_sync.mark_refetch`), and written again though its revision is the
+    same; unmarked, it is not fetched."""
+    world.files = [_file("doc1", DOCS, "2026-01-01T00:00:00.000Z", permissions=READERS)]
+    _turn(world, _mirrored())
+    _turn(world, _mirrored())
+    assert len(world.upserts) == 1
+
+    async def marked(src: Any, copies: list[dict[str, str]]) -> None:
+        for c in copies:
+            c["boilerplate_refetch"] = "1"
+
+    monkeypatch.setattr(source_sync, "mark_refetch", marked)
+    _turn(world, _mirrored())
+    first, again = (inp.source_uri for inp, _ in world.upserts)
+    assert again == first
+
+
 def test_a_turn_between_full_intervals_looks_up_no_absent_file(world: Any, mirror: Any) -> None:
     world.files = [_file("doc1", DOCS, "2026-01-01T00:00:00.000Z", permissions=READERS)]
     _turn(world, _mirrored())
@@ -760,7 +932,7 @@ def test_a_deadline_with_every_list_already_listed_still_records_the_listing(
         out["read"] = True  # the deadline passes once the stored copies are read
         return copies
 
-    monkeypatch.setattr(source_sync_mirror, "_REWRITE_BATCH", 1)
+    monkeypatch.setattr(source_sync_mirror, "REWRITE_BATCH", 1)
     monkeypatch.setattr(source_sync_mirror.store, "every_copy", _then_out_of_time)
     monkeypatch.setattr(PassBudget, "exhausted", lambda self: out["read"])
     for f in world.files:
@@ -845,6 +1017,24 @@ def test_a_copy_another_writer_holds_keeps_its_list_and_no_listing_row_lands(
     assert _own(world)["error"] == "permissions: a stored copy is not this source's to write"
 
 
+def test_a_copy_whose_claim_another_write_holds_keeps_its_list_for_the_next_turn(
+    world: Any, mirror: Any, claims: FakeLeases
+) -> None:
+    """Fails when a copy whose claim another write holds is reported as not this
+    source's, or a listing row lands for a list that was not written."""
+    world.files = [_file("doc1", DOCS, "2026-01-01T00:00:00.000Z", permissions=READERS)]
+    _turn(world, _mirrored())
+    [uri] = world.docs
+    claims.busy = {source_claims.claim_name(_mirrored().org, MIRROR, uri)}
+    world.files[0]["permissions"] = []
+    listings = len(mirror["listings"])
+    _turn(world, _mirrored())
+    assert mirror["rewrites"] == [] and len(mirror["listings"]) == listings
+    assert _own(world)["error"] == (
+        "permissions: another write held a stored copy; its list is written next turn"
+    )
+
+
 def test_a_source_removed_since_its_last_write_lands_no_listing_row(
     world: Any, mirror: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -877,7 +1067,7 @@ def test_a_copy_another_writer_holds_does_not_stop_later_narrowings(
             for d in docs
         ]
 
-    monkeypatch.setattr(source_sync_mirror, "_REWRITE_BATCH", 1)
+    monkeypatch.setattr(source_sync_mirror, "REWRITE_BATCH", 1)
     monkeypatch.setattr(documents, "get_many_by_uris", _first_taken)
     for f in world.files:
         f["permissions"] = []
@@ -956,3 +1146,40 @@ def test_home_refuses_an_access_this_build_does_not_know() -> None:
         home(_source(access="shared"))
     with pytest.raises(ValueError, match="mirror"):
         home(_mirrored())
+
+
+def test_refresh_lists_compares_each_list_with_the_committed_head_a_batch_at_a_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a list is compared with the row read rather than the committed head, a
+    copy behind its item widens, a copy the rule leaves alone is read or written, or a
+    batch's refusal is lost (`source_sync_mirror.refresh_lists`)."""
+    ann = access_list.AccessList(emails=("ann@example.com",))
+    both = access_list.AccessList(emails=("ann@example.com", "bob@example.com"))
+    rows = {"a": ann, "b": ann, "c": ann, "d": ann, "e": both}
+    targets = {"a": None, "b": both, "c": both, "d": access_list.UNREAD, "e": ann}
+    copies = [{"source_uri": u, "access_json": access_list.to_json(acl)} for u, acl in rows.items()]
+    read: list[list[str]] = []
+    written: list[dict[str, access_list.AccessList]] = []
+
+    async def _committed(org: str, namespace: str, uris: list[str]) -> dict[str, str]:
+        read.append(list(uris))
+        # A widening committed and not yet published: the row read still holds Ann alone.
+        return {"b": access_list.to_json(both)} if "b" in uris else {}
+
+    async def _write(src: Any, lists: dict[str, access_list.AccessList]) -> set[str]:
+        written.append(dict(lists))
+        return {"busy"} if "d" in lists else set()
+
+    monkeypatch.setattr(source_sync_mirror, "LISTS_READ_BATCH", 2)
+    monkeypatch.setattr(documents, "committed_lists", _committed)
+    monkeypatch.setattr(source_sync_mirror, "write_lists", _write)
+    src = dataclasses.replace(_mirrored(), mirror="acl-" + "c" * 24)
+    unwritten = asyncio.run(
+        source_sync_mirror.refresh_lists(
+            src, copies, lambda c: targets[c["source_uri"]], lambda c: c["source_uri"] == "c"
+        )
+    )
+    assert read == [["b", "c"], ["d", "e"]]
+    assert written == [{"d": access_list.UNREAD, "e": ann}]
+    assert unwritten == {"busy"}

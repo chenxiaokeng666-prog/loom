@@ -2,18 +2,28 @@
 
 The credential is a server-to-server app's JSON (account_id, client_id and
 client_secret), exchanged with the account-credentials grant. Ended meeting
-instances are listed and each instance's TRANSCRIPT WebVTT file is downloaded.
+instances are listed by meeting id, or a store user's recordings by dated window (a
+page chain whose tokens live only in the call), each instance's TRANSCRIPT WebVTT files
+are downloaded, and its past participants are read when the token holds a participants
+scope. Every source on one store account and app shares one upstream budget
+(`credential_key`).
 
 Tokens must report read-only scopes. API hosts are fixed, and transcript downloads
-go only to the store's HTTPS hosts. Errors are shared with server.clients._vendor.
+go only to the store's HTTPS hosts. A recording's share link is kept as its path on a
+store host, never its query or fragment, where the passcode travels. A trace span of a
+user's request or of a participants page records its URL with the person and the page
+token left out. Errors are shared with server.clients._vendor.
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
 from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import date
 from typing import Any
 from urllib.parse import quote, urlsplit
 
@@ -22,6 +32,7 @@ from server.clients._vendor import (
     CredentialRefused,
     NotFound,
     RateLimited,
+    Redirected,
     TooLarge,
     VendorError,
     bearer_get,
@@ -31,15 +42,44 @@ from server.clients._vendor import (
 
 _ZOOM_TOKEN_URL = "https://zoom.us/oauth/token"
 _ZOOM_URL = "https://api.zoom.us/v2"
+# The URLs the trace spans of a user's and a meeting's paged requests record
+# (`bearer_get`'s `span_url`): a user's path names a person as configured, and a next
+# page's query carries its page token.
+_USER_SPAN = f"{_ZOOM_URL}/users/{{user}}"
+_RECORDINGS_SPAN = f"{_USER_SPAN}/recordings"
+_PARTICIPANTS_SPAN = f"{_ZOOM_URL}/past_meetings/{{uuid}}/participants"
 # A meeting instance's uuid (base64 with `+`, `/` and `=`).
 _UUID_RE = re.compile(r"[A-Za-z0-9+/=_-]{1,128}")
+# Scopes that read past-meeting participants, granular and classic.
+PARTICIPANT_SCOPES = frozenset(
+    {
+        "meeting:read:list_past_participants:admin",
+        "meeting:read:list_past_participants",
+        "meeting:read:admin",
+        "meeting:read",
+    }
+)
+# The participants scope docs and messages name.
+PARTICIPANTS_SCOPE_NAMED = "meeting:read:list_past_participants:admin"
+MAX_PARTICIPANTS = 1000  # not a setting: bounds the pages one instance's read takes
+_PARTICIPANTS_PAGE = 300  # not a setting: the store's largest page
+RECORDINGS_PAGE = 300  # not a setting: the store's largest page
+
+
+@dataclass(frozen=True)
+class ZoomToken:
+    """An access token and the scopes the store granted it."""
+
+    # Kept out of repr, so a logged or raised token never shows.
+    token: str = field(repr=False)
+    scopes: frozenset[str] = frozenset()
 
 
 def _credential(credential: str, fields: tuple[str, ...], what: str) -> dict[str, str]:
     """The string `fields` of a JSON credential; CredentialRefused when one is missing."""
     try:
         data = json.loads(credential)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise CredentialRefused(f"the credential is not {what}") from None
     if not isinstance(data, dict):
         raise CredentialRefused(f"the credential is not {what}")
@@ -54,34 +94,131 @@ def _read_only_zoom(scopes: list[str]) -> bool:
     return bool(scopes) and all(s.split(":")[1:2] == ["read"] for s in scopes)
 
 
-async def _token(url: str, what: str, read_only: Callable[[list[str]], bool], **kw: Any) -> str:
+async def _token(
+    url: str, what: str, read_only: Callable[[list[str]], bool], **kw: Any
+) -> tuple[str, frozenset[str]]:
+    """The access token and its scopes."""
     answer = await exchange_token(get_client(), url, what, **kw)
     # Fail closed: a credential that can change the store, or that does not say what
     # it can do, is refused, so a stored credential never holds more than reads.
     scope = answer.get("scope")
     if not isinstance(scope, str) or not read_only(scope.split()):
         raise CredentialRefused(f"{what}: the credential grants more than read-only scopes")
-    return str(answer["access_token"])
+    return str(answer["access_token"]), frozenset(scope.split())
 
 
-async def zoom_token(credential: str) -> str:
-    """An access token from a server-to-server app's credential."""
+async def zoom_token(credential: str) -> ZoomToken:
+    """An access token from a server-to-server app's credential, with its scopes."""
     fields = _credential(
         credential, ("account_id", "client_id", "client_secret"), "a server-to-server app's JSON"
     )
     basic = base64.b64encode(f"{fields['client_id']}:{fields['client_secret']}".encode()).decode()
-    return await _token(
+    token, scopes = await _token(
         _ZOOM_TOKEN_URL,
         "token exchange",
         _read_only_zoom,
         data={"grant_type": "account_credentials", "account_id": fields["account_id"]},
         headers={"Authorization": f"Basic {basic}"},
     )
+    return ZoomToken(token, scopes)
+
+
+def credential_key(credential: str) -> str:
+    """The store account and app a credential belongs to, as a budget keys it: a digest of
+    its account id and client id, never its secret, so a rotated secret keeps the key.
+    CredentialRefused when the JSON does not read."""
+    fields = _credential(credential, ("account_id", "client_id"), "a server-to-server app's JSON")
+    joined = f"{fields['account_id']}\n{fields['client_id']}"
+    return hashlib.sha256(joined.encode()).hexdigest()[:32]
+
+
+@dataclass(frozen=True, slots=True)
+class RecordingUser:
+    """A store user, as a lookup answers it."""
+
+    id: str
+    email: str  # lower-cased; never logged
+    status: str
+
+
+class PageTokenExpired(Exception):
+    """The store refused a request that carried a page token (400 on a next-page
+    request): the window's chain is walked again from its first page."""
+
+
+class UserGone(Exception):
+    """A 404 on a user's first listing page: the store no longer knows the user, removed
+    from the account or never known by the id or email configured."""
+
+
+@dataclass(frozen=True, slots=True)
+class Listing:
+    """A user's recordings of one window, the whole page chain."""
+
+    meetings: list[dict[str, Any]]
+    # The page bound was reached before the chain ended.
+    cut: bool
+
+
+async def get_user(token: str, user: str) -> RecordingUser | None:
+    """A store user by id or email; None when the store does not know it."""
+    try:
+        data = await bearer_get(
+            get_client(),
+            f"{_ZOOM_URL}/users/{quote(user, safe='')}",
+            token,
+            "user",
+            span_url=_USER_SPAN,
+        )
+    except NotFound:
+        return None
+    return RecordingUser(
+        str(data.get("id") or ""),
+        str(data.get("email") or "").lower(),
+        str(data.get("status") or ""),
+    )
+
+
+async def user_recordings(
+    token: str, user: str, *, start: date, end: date, max_pages: int
+) -> Listing:
+    """A user's recordings of the days `start` to `end`, page after page until the chain
+    ends or `max_pages` were read. PageTokenExpired for a 400 on a request that carried a
+    page token, UserGone for a 404 on the first page; every other answer raises as the
+    vendor client does. The tokens live only in this call."""
+    url = f"{_ZOOM_URL}/users/{quote(user, safe='')}/recordings"
+    params: dict[str, Any] = {
+        "from": start.isoformat(),
+        "to": end.isoformat(),
+        "page_size": RECORDINGS_PAGE,
+    }
+    meetings: list[dict[str, Any]] = []
+    for _ in range(max_pages):
+        paged = "next_page_token" in params
+        try:
+            data = await bearer_get(
+                get_client(), url, token, "recordings", params=params, span_url=_RECORDINGS_SPAN
+            )
+        except NotFound:
+            if paged:
+                raise
+            raise UserGone() from None
+        except VendorError as e:
+            if paged and e.status == 400:
+                raise PageTokenExpired() from None
+            raise
+        meetings += [m for m in data.get("meetings") or [] if isinstance(m, dict)]
+        page = str(data.get("next_page_token") or "")
+        if not page:
+            return Listing(meetings, cut=False)
+        params["next_page_token"] = page
+    return Listing(meetings, cut=True)
 
 
 async def zoom_instances(token: str, meeting_id: str) -> list[dict[str, Any]]:
     """A meeting's ended instances (`uuid`, `start_time`); NotFound when the account
-    has no such meeting. `meeting_id` was checked by the caller (`parse_config`)."""
+    has no such meeting. `meeting_id` was checked by the caller (`parse_config`,
+    `sources.meeting_id_of`)."""
     data = await bearer_get(
         get_client(),
         f"{_ZOOM_URL}/past_meetings/{meeting_id}/instances",
@@ -115,6 +252,55 @@ async def zoom_recording(token: str, uuid: str) -> dict[str, Any] | None:
         return None
 
 
+async def recording_state(token: str, uuid: str) -> str:
+    """`present` (a completed transcript file), `no_transcript`, or `not_found` (the store
+    answered 404). Every other answer raises (RateLimited, CredentialRefused, VendorError)."""
+    found = await zoom_recording(token, uuid)
+    if found is None:
+        return "not_found"
+    files = [f for f in found.get("recording_files") or [] if isinstance(f, dict)]
+    if any(
+        f.get("file_type") == "TRANSCRIPT" and f.get("status", "completed") == "completed"
+        for f in files
+    ):
+        return "present"
+    return "no_transcript"
+
+
+async def zoom_participants(token: str, uuid: str) -> list[dict[str, Any]]:
+    """An ended instance's participants (`name`, `user_email`, `id`), page by page up to
+    MAX_PARTICIPANTS; NotFound for an instance past the store's report window or a plan
+    without the report. ValueError for an invalid uuid, before any request. A page that
+    names no one ends the read, and so does the page bound, whatever the next-page token
+    says."""
+    url = f"{_ZOOM_URL}/past_meetings/{uuid_path(uuid)}/participants"
+    found: list[dict[str, Any]] = []
+    params: dict[str, Any] = {"page_size": _PARTICIPANTS_PAGE}
+    # The full pages MAX_PARTICIPANTS takes, and one more for a page the store cut short.
+    for _ in range(-(-MAX_PARTICIPANTS // _PARTICIPANTS_PAGE) + 1):
+        data = await bearer_get(
+            get_client(), url, token, "participants", params=params, span_url=_PARTICIPANTS_SPAN
+        )
+        rows = [p for p in data.get("participants") or [] if isinstance(p, dict)]
+        found += rows
+        page = str(data.get("next_page_token") or "")
+        if not rows or not page or len(found) >= MAX_PARTICIPANTS:
+            break
+        params["next_page_token"] = page
+    return found[:MAX_PARTICIPANTS]
+
+
+def zoom_share_link(url: str) -> str:
+    """A recording's share link as Loom keeps it: https on the store's host, its path
+    alone (no query or fragment, so no passcode); '' for any other link."""
+    if not zoom_download_allowed(url):
+        return ""
+    parts = urlsplit(url)
+    if parts.path.strip("/") == "":
+        return ""
+    return f"https://{(parts.hostname or '').lower()}{parts.path}"
+
+
 def zoom_download_allowed(url: str) -> bool:
     """Whether a transcript's download link is on the store's own https hosts, the
     only place its token may go."""
@@ -124,24 +310,48 @@ def zoom_download_allowed(url: str) -> bool:
 
 
 async def zoom_download(token: str, url: str, *, max_bytes: int) -> str:
-    """A transcript file's text, read up to `max_bytes`; TooLarge past it."""
+    """A transcript file's text, read up to `max_bytes`; TooLarge past it. A link that
+    answers a redirect to another of the store's hosts is read there once, without the
+    token; a redirect off the store's hosts, and a second one to another address, is
+    the VendorError."""
     if not zoom_download_allowed(url):
         raise ValueError("not a download link of the store")
-    body = await get_capped(get_client(), url, token, "transcript download", max_bytes=max_bytes)
+    what = "transcript download"
+    try:
+        body = await get_capped(get_client(), url, token, what, max_bytes=max_bytes)
+    except Redirected as moved:
+        if not zoom_download_allowed(moved.location):
+            raise
+        body = await get_capped(get_client(), moved.location, None, what, max_bytes=max_bytes)
     return body.decode("utf-8", errors="replace")
 
 
 __all__ = [
+    "MAX_PARTICIPANTS",
+    "PARTICIPANTS_SCOPE_NAMED",
+    "PARTICIPANT_SCOPES",
+    "RECORDINGS_PAGE",
     "CredentialRefused",
+    "Listing",
     "NotFound",
+    "PageTokenExpired",
     "RateLimited",
+    "RecordingUser",
     "TooLarge",
+    "UserGone",
     "VendorError",
+    "ZoomToken",
+    "credential_key",
+    "get_user",
+    "recording_state",
+    "user_recordings",
     "uuid_path",
     "valid_uuid",
     "zoom_download",
     "zoom_download_allowed",
     "zoom_instances",
+    "zoom_participants",
     "zoom_recording",
+    "zoom_share_link",
     "zoom_token",
 ]

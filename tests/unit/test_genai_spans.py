@@ -106,6 +106,61 @@ def test_usage_and_cost_land_on_the_span(monkeypatch: pytest.MonkeyPatch) -> Non
     assert span.attrs["gen_ai.usage.cost"] == pytest.approx(llm_cost_usd("gpt-4o-mini", 1000, 500))
 
 
+def _chat_reply(text: str, finish: str, completion: int, reasoning: int) -> dict[str, Any]:
+    return {
+        "choices": [{"message": {"content": text}, "finish_reason": finish}],
+        "usage": {
+            "prompt_tokens": 1000,
+            "completion_tokens": completion,
+            "completion_tokens_details": {"reasoning_tokens": reasoning},
+        },
+    }
+
+
+def test_the_span_prices_a_call_as_its_ledger_rows_do(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A free local server's call is booked under the `local` price, one ledger row per
+    request; its span names the served model (here one the table prices) but costs what
+    the rows do and counts every request, a reply starved by reasoning and its re-send."""
+    import contextlib
+
+    import httpx
+
+    from server.llm import openai as openai_mod
+    from server.llm.local import LocalLLMClient
+    from server.observability import cost_accumulator
+
+    assert cost_accumulator.is_priced("gpt-4o-mini")
+    replies = [
+        httpx.Response(200, json=_chat_reply("", "length", 100, 100)),
+        httpx.Response(200, json=_chat_reply("ok", "stop", 400, 0)),
+    ]
+    span = _FakeSpan()
+    opened: list[str] = []
+
+    @contextlib.contextmanager
+    def _span(**kw: Any) -> Any:
+        opened.append(kw["model"])
+        yield genai._Generation(span, kw["model"])
+
+    monkeypatch.setattr(genai, "generation_span", _span)
+    monkeypatch.setattr("server.llm.local.is_free_local_server", lambda _root=None: True)
+
+    async def call() -> Any:
+        transport = httpx.MockTransport(lambda _request: replies.pop(0))
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(openai_mod, "_http_client", lambda: client)
+            return await LocalLLMClient("gpt-4o-mini").complete("s", "u", max_tokens=100)
+
+    with cost_accumulator.isolated_op() as acc:
+        result = asyncio.run(call())
+    assert (result.text, result.tokens_in, result.tokens_out) == ("ok", 2000, 500)
+    assert (acc.llm_calls, list(acc.by_model), acc.cost_usd) == (2, ["local"], 0.0)
+    assert opened == ["gpt-4o-mini"]
+    assert span.attrs["gen_ai.usage.input_tokens"] == 2000
+    assert span.attrs["gen_ai.usage.output_tokens"] == 500
+    assert span.attrs["gen_ai.usage.cost"] == 0.0
+
+
 @pytest.mark.parametrize(
     ("module", "ok_body"),
     [
@@ -132,9 +187,9 @@ async def test_providers_count_each_retry_attempt_on_the_span(
     retried call looks exactly like a slow one."""
     import contextlib
     import importlib
+    from unittest.mock import AsyncMock
 
     import httpx
-    from tenacity import wait_none
 
     mod = importlib.import_module(module)
     span = _FakeSpan()
@@ -162,7 +217,7 @@ async def test_providers_count_each_retry_attempt_on_the_span(
     monkeypatch.setattr(genai, "generation_span", _span)
     monkeypatch.setattr(mod, "_http_client", lambda: _Client())
     monkeypatch.setattr(mod, "_raise_for_status", lambda r, _label: None)
-    monkeypatch.setattr("server.clients._retry.wait_exponential", lambda **_kw: wait_none())
+    monkeypatch.setattr("server.clients._retry._sleep", AsyncMock())
     cls = mod.OpenAILLMClient if module.endswith("openai") else mod.AnthropicLLMClient
     client = cls.__new__(cls)
     client.model = "gpt-4o-mini" if module.endswith("openai") else "claude-haiku-4-5"
@@ -399,17 +454,17 @@ def test_billed_tokens_come_from_the_provider_not_an_estimate() -> None:
 
     `embed()` routes through `cached_embed`, so the provider's `usage` block is
     only reachable if `_embed_one_raw` hands it back. Passing a local
-    `_count_tokens` estimate as `billed_tokens` made the two backends disagree for
-    the same call — and `_count_tokens` silently degrades to `len(text)//4 + 1`
+    `count_tokens` estimate as `billed_tokens` made the two backends disagree for
+    the same call — and `count_tokens` silently degrades to `len(text)//4 + 1`
     when tiktoken is missing, so the divergence could be large and invisible.
     """
     src = (ROOT / "server" / "embedding" / "openai.py").read_text()
     body = src.split("async def embed(self, text: str)", 1)[1].split("\n    async def", 1)[0]
     assert "billed_tokens=0 if was_hit else self._last_billed_tokens" in body, (
-        "billed_tokens must be the provider's usage count, not _count_tokens"
+        "billed_tokens must be the provider's usage count, not count_tokens"
     )
     # The estimate may only feed the cache-savings figure.
-    assert "cached_tokens=self._count_tokens(text) if was_hit else 0" in body
+    assert "cached_tokens=self.count_tokens(text) if was_hit else 0" in body
 
 
 def _recording_tracer(monkeypatch: pytest.MonkeyPatch) -> Any:
@@ -483,6 +538,34 @@ def test_a_failed_provider_call_is_an_error_span_without_its_message(
     assert "secret" not in (span.status.description or "")
     assert not span.events
     assert "gen_ai.latency_ms" in span.attributes
+
+
+@pytest.mark.parametrize("which", ["generation", "embedding"])
+def test_a_call_its_client_gave_up_on_names_the_last_failure(
+    monkeypatch: pytest.MonkeyPatch, which: str
+) -> None:
+    """A provider call its client's retries could not clear is raised as
+    ProviderUnavailableError; the span keeps the type the last try failed with."""
+    import httpx
+
+    from server.clients._retry import unavailable_after_retries
+    from server.core.errors import ProviderUnavailableError
+
+    exporter = _recording_tracer(monkeypatch)
+    cm = (
+        genai.generation_span(provider="openai", model="gpt-4o-mini")
+        if which == "generation"
+        else genai.embedding_span(provider="openai", model="text-embedding-3-small")
+    )
+    with (
+        pytest.raises(ProviderUnavailableError),
+        cm,
+        unavailable_after_retries("openai", "gpt-4o-mini"),
+    ):
+        raise httpx.ReadTimeout("read timed out")
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["error.type"] == "ReadTimeout"
+    assert span.status.description == "ReadTimeout"
 
 
 def test_a_cancelled_provider_call_is_not_an_error_span(monkeypatch: pytest.MonkeyPatch) -> None:

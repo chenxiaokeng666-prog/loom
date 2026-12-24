@@ -22,8 +22,11 @@ import json
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from server.core import governance_journal, org_registry
 from server.core.ch import sequential_reads, set_query_tag
 from server.core.ch_params import chunks
+from server.core.errors import BackendUnavailableError
+from server.embedding.documents import fit_inputs
 from server.llm import customer
 from server.memory.app.model_attribution import attribution_for, memory_writers
 from server.memory.domain.import_keys import IMPORT_KEY_MATCH
@@ -84,7 +87,7 @@ def where_sql(
     """Pure: the row filter of a re-embed of `table`. Default selects off-model rows.
     `key_only` selects every live row of the scope regardless of model, except an import
     key with no key vector; the value vectors stay and only the key axis is rebuilt.
-    `exclude_orgs` (orgs whose model calls are switched off) leaves their rows for a
+    `exclude_orgs` (orgs switched off or not active on this cell) leaves their rows for a
     later run."""
     where = [] if key_only else [f"embedding_model != '{model}'"]
     if key_only:
@@ -102,10 +105,8 @@ def where_sql(
     if namespace:
         where.append("namespace = {ns:String}")
         params["ns"] = namespace
-    if exclude_orgs:
-        where.append("NOT has({off:Array(String)}, org)")
-        params["off"] = sorted(exclude_orgs)
-    return " AND ".join(where), params
+    left_out = org_registry.ch_refused_sql("org", exclude_orgs, params, "off")
+    return " AND ".join(where) + left_out, params
 
 
 def rewrite_row(
@@ -143,7 +144,7 @@ def in_database_sql(
     table: str, cols: list[str], *, model: str, dim: int, credentials: str, where_sql: str
 ) -> str:
     """`INSERT INTO loom.<table> SELECT …` that re-embeds inside ClickHouse
-    with `aiEmbed` (26.7+): the vector columns become
+    with `aiEmbed`: the vector columns become
     `aiEmbed(<text>, <model>, map('credentials', <named collection>))` cast to
     the column type, model/dim columns are rewritten, the version column is
     bumped the way `rewrite_row` bumps it, every other column is copied. Pure
@@ -308,10 +309,10 @@ async def reembed_table_in_database(
     if namespace:
         where.append("namespace = {ns:String}")
         params["ns"] = namespace
-    if exclude_orgs:  # aiEmbed calls the provider too: a switched-off org's rows wait
-        where.append("NOT has({off:Array(String)}, org)")
-        params["off"] = sorted(exclude_orgs)
-    where_sql = " AND ".join(where)
+    # aiEmbed calls the provider too: rows of an org switched off or inactive here wait
+    where_sql = " AND ".join(where) + org_registry.ch_refused_sql(
+        "org", exclude_orgs, params, "off"
+    )
     total = (
         await ch.query_one(
             f"SELECT count() AS n FROM loom.{table} FINAL WHERE {where_sql}", params=params
@@ -540,7 +541,10 @@ async def _rewrite_page(
             with customer.attributed(who):
                 if vecs is not None:
                     texts = [str(chunk[i].get(cfg["text"]) or "") for i in positions]
-                    for i, v in zip(positions, await embedder.embed_many(texts), strict=True):
+                    vectors = await embedder.embed_many(
+                        await fit_inputs(embedder, texts, path="memory")
+                    )
+                    for i, v in zip(positions, vectors, strict=True):
                         vecs[i] = v
                 if kvecs is not None:
                     # A key without axis text (an imported item's digest) is never sent: its
@@ -548,7 +552,9 @@ async def _rewrite_page(
                     key_texts = {i: _key_input(chunk[i]) for i in positions}
                     keyed = [i for i in positions if key_texts[i]]
                     if keyed:
-                        vectors = await embedder.embed_many([key_texts[i] for i in keyed])
+                        vectors = await embedder.embed_many(
+                            await fit_inputs(embedder, [key_texts[i] for i in keyed], path="memory")
+                        )
                         for i, v in zip(keyed, vectors, strict=True):
                             kvecs[i] = v
         except customer.GROUP_HOLDS:
@@ -649,9 +655,10 @@ async def delete_off_model(
     namespace: str | None = None,
     keep_orgs: frozenset[str] = frozenset(),
 ) -> None:
-    """Delete the off-model rows a run replaced. `keep_orgs`: orgs whose old-model rows
-    have no new-model copy yet (switched off, or rewritten while the run read them);
-    their old vectors are all they have."""
+    """Delete the off-model rows, which no search reads, after a run wrote the configured
+    model's for each row it embeds. `keep_orgs`: orgs whose old-model rows have no
+    new-model copy yet (switched off, or rewritten while the run read them); their old
+    vectors are all they have."""
     where = [f"embedding_model != '{model}'"]
     params: dict[str, Any] = {}
     if org:
@@ -660,10 +667,11 @@ async def delete_off_model(
     if namespace:
         where.append("namespace = {ns:String}")
         params["ns"] = namespace
-    if keep_orgs:
-        where.append("NOT has({off:Array(String)}, org)")
-        params["off"] = sorted(keep_orgs)
-    await ch.execute(f"DELETE FROM loom.{table} WHERE {' AND '.join(where)}", params=params)
+    kept = org_registry.ch_refused_sql("org", keep_orgs, params, "off")
+    with governance_journal.not_journalled("reembed.delete_old"):
+        await ch.execute(
+            f"DELETE FROM loom.{table} WHERE {' AND '.join(where)}{kept}", params=params
+        )
 
 
 def in_database_refusal() -> str:
@@ -719,8 +727,9 @@ async def reembed_all(
     for table in _TABLES:
         await codes_state.refuse_width(table, embedder.dim)
     written: dict[str, int] = {}
-    # A switched-off org's rows are left out and wait for a later run.
-    off = await customer.switched_off_orgs()
+    # A switched-off org's rows are left out and wait for a later run, and so are those of
+    # an org that is not active on this cell.
+    off = await customer.switched_off_orgs() | set(await _refused_orgs())
     if org:
         off = off & {org}
     waiting = 0
@@ -767,10 +776,15 @@ async def reembed_all(
             waiting += await _waiting(ch, table, embedder.model_name, off, org, namespace, key_only)
     if off:
         written["skipped_switched_off"] = waiting
-        log(f"{waiting} rows of {len(off)} switched-off org(s) left for a later run")
+        log(
+            f"{waiting} rows of {len(off)} org(s) switched off or not active on this cell "
+            "left for a later run"
+        )
     if delete_old and not dry_run:
         # Every org whose rows wait keeps its old vectors: what left_orgs collected, and off now.
-        keep = frozenset(left_orgs | await customer.switched_off_orgs())
+        keep = frozenset(
+            left_orgs | await customer.switched_off_orgs() | set(await _refused_orgs())
+        )
         shown = sorted(keep & {org}) if org else sorted(keep)  # the delete's --org scope
         if shown:
             named = ", ".join(shown[:20]) + (", ..." if len(shown) > 20 else "")
@@ -792,16 +806,31 @@ async def _waiting(
     namespace: str | None,
     key_only: bool,
 ) -> int:
-    """The rows of `table` a run left out because their org is switched off."""
+    """The rows of `table` a run left out because their org is switched off or not active
+    on this cell. One parameter per form field's worth, however many orgs are off."""
     if key_only and not _TABLES[table].get("key_text"):
         return 0
     cols = await _cols(ch, table)
     where_clause, params = where_sql(
         table, cols, model, org=org, namespace=namespace, key_only=key_only
     )
+    named = []
+    for n, some in enumerate(chunks(sorted(off))):
+        params[f"off{n}"] = some
+        named.append(f"org IN {{off{n}:Array(String)}}")
     row = await ch.query_one(
         f"SELECT count() AS n FROM loom.{table} FINAL "
-        f"WHERE {where_clause} AND has({{off:Array(String)}}, org)",
-        params={**params, "off": sorted(off)},
+        f"WHERE {where_clause} AND ({' OR '.join(named)})",
+        params=params,
     )
     return int((row or {}).get("n") or 0)
+
+
+async def _refused_orgs() -> list[str]:
+    """`org_registry.work_refused`, refused (503) when the cell gate is shut."""
+    refused = await org_registry.work_refused()
+    if refused is None:
+        raise BackendUnavailableError(
+            "this cell's org registry is older than its stale bound", operation="org_registry"
+        )
+    return refused

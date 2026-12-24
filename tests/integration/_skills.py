@@ -38,6 +38,19 @@ def manifest_sha(files: list[dict[str, str]]) -> str:
     return hashlib.sha256(manifest).hexdigest()
 
 
+def draft_hint(namespace: str) -> dict[str, Any]:
+    """The fields a save or a fork answers about who may publish its draft, for a draft of
+    a namespace that holds no admin grant, saved with a token by a caller who may not
+    publish it themselves. A call with a token is judged by its person whatever the
+    server's sign-in (`server.identity.app.skill_publishers.publishing_of`), so the draft
+    waits for another administrator."""
+    from server.identity.domain.skill_decide import draft_next
+
+    code = "no_other_admin"
+    told = draft_next(namespace, code=code, self_publish=False, publishers=[], more=False)
+    return {"no_publisher": code, "self_publish": False, "publishers": [], "next": told}
+
+
 class Space:
     """One org and namespace of a test, and the tokens of its callers."""
 

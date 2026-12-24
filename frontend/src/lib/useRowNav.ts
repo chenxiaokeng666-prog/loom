@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useKeyboard } from "./hooks";
 
 const OPEN = "[data-row-open]";
@@ -6,6 +6,8 @@ const OPEN = "[data-row-open]";
 const ROW = ".list-row, tr";
 const CHECK = '[role="checkbox"], input[type="checkbox"]';
 const CONTROL = 'a[href], button, input, select, textarea, [tabindex], [role="button"]';
+/** Marks a focusable scroll region inside a row, which keeps the arrows and Home/End to scroll. */
+const OWN_KEYS = "[data-own-keys]";
 /** Marks a row control this hook took out of the tab order; its value is the tabindex
  *  attribute the control had ("" for none), given back when its row is current again. */
 const OUT = "data-rove-out";
@@ -13,6 +15,8 @@ const OUT = "data-rove-out";
 export interface RowNavOptions {
   /** Off while a drawer or dialog over the list owns the keys, or the list is empty. */
   enabled?: boolean;
+  /** A detail panel that takes focus on selection. Its own controls keep their keys. */
+  detail?: RefObject<HTMLElement>;
 }
 
 /**
@@ -24,14 +28,15 @@ export interface RowNavOptions {
  * closes its drawer, or clears a selection). Returns the ref for the list's container.
  *
  * The arrows and `Home/End` move only from a row or the page itself (through `useKeyboard`,
- * which leaves fields alone), so a focused menu trigger or select keeps its own.
+ * which leaves fields alone), so a focused menu trigger or select keeps its own, and so does
+ * a scroll region marked `data-own-keys`.
  *
  * Only the current row's controls (its tag chips, its menu) are tab stops, after its open
  * button; every other row's are out of the tab order, and a control that takes the focus
  * (a click) makes its row the current one. The checkboxes are never tab stops: `Space`
  * reaches them.
  */
-export function useRowNav({ enabled = true }: RowNavOptions = {}): (el: HTMLElement | null) => void {
+export function useRowNav({ enabled = true, detail }: RowNavOptions = {}): (el: HTMLElement | null) => void {
   const [list, setList] = useState<HTMLElement | null>(null);
   const stop = useRef<HTMLElement | null>(null);
 
@@ -98,11 +103,14 @@ export function useRowNav({ enabled = true }: RowNavOptions = {}): (el: HTMLElem
   const bindings = useMemo(() => {
     const here = (): HTMLElement | null => {
       const el = document.activeElement;
+      if (el && el === detail?.current) {
+        return list?.querySelector<HTMLElement>(`${OPEN}[aria-current="true"]`) ?? stop.current;
+      }
       return el && list?.contains(el) ? (el.closest<HTMLElement>(ROW)?.querySelector<HTMLElement>(OPEN) ?? null) : null;
     };
     const onList = () => {
       const el = document.activeElement;
-      return !el || el === document.body || !!(list && list.contains(el));
+      return !el || el === document.body || el === detail?.current || !!(list && list.contains(el));
     };
     // The row scrolls into view, not its open button: the ring goes round the whole row.
     const focus = (el: HTMLElement | undefined): true => {
@@ -117,16 +125,23 @@ export function useRowNav({ enabled = true }: RowNavOptions = {}): (el: HTMLElem
       if (!at) return focus(stop.current && all.includes(stop.current) ? stop.current : all[0]);
       return focus(all[Math.max(0, Math.min(all.length - 1, all.indexOf(at) + step))]);
     };
+    const owned = () => !!document.activeElement?.closest(OWN_KEYS);
     return {
-      ArrowDown: () => onList() && move(1),
-      ArrowUp: () => onList() && move(-1),
-      Home: () => !!here() && focus(rows()[0]),
-      End: () => !!here() && focus(rows().at(-1)),
+      ArrowDown: () => !owned() && onList() && move(1),
+      ArrowUp: () => !owned() && onList() && move(-1),
+      Home: () => !owned() && !!here() && focus(rows()[0]),
+      End: () => !owned() && !!here() && focus(rows().at(-1)),
     };
-  }, [list, rows]);
+  }, [detail, list, rows]);
   useKeyboard(bindings, enabled && !!list);
 
   return setList;
+}
+
+/** A list's open buttons, each with the item key it carries in `data-key`: the `rows` a list
+ *  drawn a step at a time (`useShowMore`) finds its rows with. */
+export function openButtonRows(list: HTMLElement | null): Array<[string, HTMLElement]> {
+  return [...(list?.querySelectorAll<HTMLElement>(OPEN) ?? [])].map((el) => [el.dataset.key ?? "", el]);
 }
 
 /** The row an open button belongs to: its `ui/ListRow`, else the button's parent. */

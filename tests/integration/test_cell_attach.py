@@ -29,9 +29,18 @@ import pytest
 
 from server.cli import cell as cell_cli
 from server.cli import cell_attach, cell_attach_pg, cell_prepare
-from server.core import cell, cell_probe, cell_sync, cell_triggers, instances, pg
+from server.core import (
+    cell,
+    cell_probe,
+    cell_sync,
+    cell_triggers,
+    instances,
+    pg,
+    pg_instances,
+    pg_mirrors,
+)
 from server.core import ch as ch_core
-from server.core.cell_ch import Refused
+from server.core.cell_ch import Refusal, Refused
 from server.core.schema import pg_migrate
 from server.router import app as router_app
 from server.router import directory
@@ -70,6 +79,19 @@ async def _admin(sql: str, *args: Any) -> Any:
     conn = await asyncpg.connect(os.environ["LOOM_PG_DSN"])
     try:
         return await conn.execute(sql, *args)
+    finally:
+        await conn.close()
+
+
+@contextlib.asynccontextmanager
+async def _other_client() -> AsyncIterator[Any]:
+    """Another client's session on the cell's database: it takes no place under this
+    process's dedicated-session cap, which the Postgres CI job sets to one."""
+    import asyncpg
+
+    conn = await asyncpg.connect(settings.pg_dsn)
+    try:
+        yield conn
     finally:
         await conn.close()
 
@@ -192,16 +214,25 @@ async def cell_stores(
         rows = await real_live(ch, all_deployments=all_deployments)
         return [r for r in rows if r["instance_id"] in ids]
 
-    async def read_recent(
-        ch: Any, *, window_s: float, since: str | None = None
-    ) -> list[dict[str, Any]]:
-        rows = await real_recent(ch, window_s=window_s, since=since)
+    async def read_recent(*, window_s: float, since: Any = None) -> list[dict[str, Any]]:
+        rows = await real_recent(window_s=window_s, since=since)
         return [r for r in rows if r["instance_id"] in ids]
 
+    stores = {"ch": ch, "ids": ids, "tag": tag, "deployment": deployment, "db": cell_db}
     # These assertions inspect only the heartbeat identities created by this fixture.
     if not genuine_cell_processes:
         monkeypatch.setattr(instances, "read_live", read_live)
         monkeypatch.setattr(instances, "read_recent", read_recent)
+        real_durable = cell_attach.Run.durable
+
+        async def durable(self: Any) -> int:
+            # The prepared process rereads the mode, as a live one does, once attach's mode
+            # commit lands.
+            xmax = await real_durable(self)
+            await _beat(stores, stores["pid"], mode="enforced")
+            return xmax
+
+        monkeypatch.setattr(cell_attach.Run, "durable", durable)
     try:
         await pg.close_pool()
         await ch.connect()
@@ -223,38 +254,35 @@ async def cell_stores(
             ],
         )
         cell.set_deployment_id(deployment)
-        yield {"ch": ch, "ids": ids, "tag": tag, "deployment": deployment, "db": cell_db}
+        yield stores
     finally:
         cell.set_deployment_id("")
         await _close_cell_stores(
-            ch, deployment, ids, tag, (cell_dsn, cell_db), (router_dsn, router_db), sys.exception()
+            ch, deployment, tag, (cell_dsn, cell_db), (router_dsn, router_db), sys.exception()
         )
 
 
 async def _close_cell_stores(
     ch: Any,
     deployment: str,
-    ids: list[str],
     tag: str,
     cell_database: tuple[str, str],
     router_database: tuple[str, str],
     first: BaseException | None,
 ) -> None:
-    # Every operation owns an exact database, deployment, heartbeat id or org prefix.
+    # Every operation owns an exact database, deployment or org prefix.
     cleanup = [
         ch.execute(
             "ALTER TABLE loom.storage_authority DELETE WHERE deployment_id = {d:String} "
             "SETTINGS mutations_sync = 2",
             {"d": deployment},
         ),
+        # The memory rows and the rows its views copied them into; the instance and cell
+        # rows go with the cell's database.
         *(
-            ch.execute(
-                f"ALTER TABLE {table} DELETE WHERE has({{ids:Array(String)}}, instance_id)",
-                {"ids": ids},
-            )
-            for table in (instances.TABLE, instances.CELL_TABLE)
+            ch.execute(f"DELETE FROM {table} WHERE startsWith(org, {{p:String}})", {"p": tag})
+            for table in ("loom.memory", "loom.memory_versions", "loom.memory_code_link_queue")
         ),
-        ch.execute("DELETE FROM loom.namespaces WHERE startsWith(org, {p:String})", {"p": tag}),
         ch.disconnect(),
         pg.close_pool(),
         directory.close(),
@@ -271,6 +299,14 @@ async def _close_cell_stores(
                 first.add_note(f"store cleanup also failed: {type(error).__name__}")
     if first is not None:
         raise first
+
+
+async def _insert_mirror_rows(ch: Any, rows: list[dict[str, Any]]) -> None:
+    """Registry rows in ClickHouse alone, as rows written before a copy to the Postgres
+    head. The attach does not scan a mirror: its orgs are its Postgres head's. Under the
+    Postgres authority only the sender writes the mirror otherwise."""
+    with pg_mirrors.publishing():
+        await ch.insert("loom.namespaces", rows)
 
 
 def _value(**keys: Any) -> str:
@@ -295,24 +331,14 @@ async def _beat(
     **keys: Any,
 ) -> None:
     """One process's heartbeat rows, as `instances.tick` writes them."""
-    ch = stores["ch"]
     if instance_id not in stores["ids"]:
         stores["ids"].append(instance_id)
-    await ch.insert(
-        instances.TABLE, [{**instances.row(stopped=stopped), "instance_id": instance_id}]
-    )
-    if cell_name is not None:
-        await ch.insert(
-            instances.CELL_TABLE,
-            [
-                {
-                    "instance_id": instance_id,
-                    "cell": cell_name,
-                    "tenancy_mode": mode,
-                    "fingerprint": _value(**keys),
-                }
-            ],
+    async with pg.transaction() as conn:
+        await pg_instances.upsert(
+            conn, {**instances.row(stopped=stopped), "instance_id": instance_id}
         )
+        if cell_name is not None:
+            await conn.execute(instances._UPSERT_CELL, instance_id, cell_name, mode, _value(**keys))
 
 
 async def _prepare(stores: dict[str, Any], network: _Network) -> None:
@@ -383,15 +409,14 @@ async def test_a_recording_first_cell_attaches_to_serving(cell_stores, capsys) -
     await _prepare(stores, network)
     capsys.readouterr()
     # Orgs a recording cell holds: a tenancy row alone, a Postgres data row, a ClickHouse
-    # row, and one name no request can carry (skipped and named).
+    # row, and one name no request can carry (skipped and named). The ClickHouse rows are
+    # in a table the scan reads, not a security mirror, whose orgs are its head's.
     await pg.execute("INSERT INTO loom.tenancy (org) VALUES ($1)", tag + "signed-in")
     await pg.execute("INSERT INTO loom.scope_generations (org, scope) VALUES ($1, '*')", tag + "pg")
-    await stores["ch"].insert(
-        "loom.namespaces",
-        [
-            {"org": tag + "ch", "namespace": "n", "owner_email": ""},
-            {"org": tag + "bad\x00org", "namespace": "n", "owner_email": ""},
-        ],
+    await stores["ch"].execute(
+        "INSERT INTO loom.memory (org, namespace, memory_key) SETTINGS async_insert = 0 "
+        "VALUES ({ch:String}, 'n', 'k'), ({bad:String}, 'n', 'k')",
+        {"ch": tag + "ch", "bad": tag + "bad\x00org"},
     )
     assert await _attach(stores, network) == 0
     report = json.loads(capsys.readouterr().out)
@@ -402,7 +427,7 @@ async def test_a_recording_first_cell_attaches_to_serving(cell_stores, capsys) -
     assert {o for o in placed if o.startswith(tag)} == mine
     held = {r["org"] for r in await pg.fetch("SELECT org FROM loom.tenancy")}
     assert held == placed
-    assert any("clickhouse loom.namespaces" in k for k in report["skipped"]["malformed"])
+    assert repr(tag + "bad\x00org") in report["skipped"]["malformed"]["clickhouse loom.memory"]
     row = await _row()
     assert (row.state, row.mode, row.placed) == ("serving", "enforced", len(placed))
     async with pg.dedicated() as conn:
@@ -421,10 +446,10 @@ async def test_a_refusal_after_step_3_leaves_enforced_and_a_rerun_resumes(
     org = stores["tag"] + "a"
     await pg.execute("INSERT INTO loom.scope_generations (org, scope) VALUES ($1, '*')", org)
     # A process with LOOM_CELL unset appears once the mode is committed: refused at once.
-    real = cell_attach.Run.durable
+    fixture_durable = cell_attach.Run.durable
 
     async def durable_then_unset(self: Any) -> int:
-        xmax = await real(self)
+        xmax = await fixture_durable(self)
         await _beat(stores, f"it-unset-{uuid.uuid4().hex[:6]}", cell_name="")
         return xmax
 
@@ -435,11 +460,10 @@ async def test_a_refusal_after_step_3_leaves_enforced_and_a_rerun_resumes(
     row = await _row()
     assert (row.state, row.mode) == ("attaching", "enforced")
     # Placed live once enforced; the rerun resumes from the durable read.
-    monkeypatch.setattr(cell_attach.Run, "durable", real)
+    monkeypatch.setattr(cell_attach.Run, "durable", fixture_durable)
     for i in list(stores["ids"]):
         if i.startswith("it-unset-"):
             await _beat(stores, i, cell_name="first", mode="enforced")
-    await _beat(stores, stores["pid"], mode="enforced")
     assert await _attach(stores, network) == 0
     assert org in await _placed()
     assert (await _row()).state == "serving"
@@ -591,7 +615,7 @@ async def test_a_disabled_subscription_refuses(cell_stores) -> None:
 @pytest.mark.asyncio
 async def test_step_4_waits_for_a_transaction_that_may_have_read_recording(cell_stores) -> None:
     await _prepare(cell_stores, _Network())
-    async with pg.dedicated() as writer, pg.dedicated() as poller:
+    async with _other_client() as writer, pg.dedicated() as poller:
         tx = writer.transaction()
         await tx.start()
         await writer.execute("INSERT INTO loom.scope_generations (org, scope) VALUES ('w', '*')")
@@ -640,10 +664,10 @@ async def test_the_mode_commit_waits_out_a_for_share_holder(cell_stores) -> None
     await _prepare(cell_stores, _Network())
     logged: list[str] = []
 
-    async def ok() -> list[str]:
+    async def ok() -> list[Refusal]:
         return []
 
-    async with pg.dedicated() as holder, pg.dedicated() as conn:
+    async with _other_client() as holder, pg.dedicated() as conn:
         tx = holder.transaction()
         await tx.start()
         await holder.execute("SELECT mode FROM loom.tenancy_mode FOR SHARE")
@@ -799,7 +823,7 @@ async def test_a_function_owner_counts_though_it_owns_no_table(cell_stores) -> N
 @pytest.mark.asyncio
 async def test_a_repeatable_read_snapshot_from_before_x_holds_step_4(cell_stores) -> None:
     await _prepare(cell_stores, _Network())
-    async with pg.dedicated() as reader, pg.dedicated() as poller:
+    async with _other_client() as reader, pg.dedicated() as poller:
         tx = reader.transaction(isolation="repeatable_read")
         await tx.start()
         await reader.fetchval("SELECT mode FROM loom.tenancy_mode")  # its snapshot, no xid
@@ -874,6 +898,40 @@ async def test_doctor_names_stray_orgs_smallest_tables_first(cell_stores) -> Non
 
 
 @pytest.mark.asyncio
+async def test_a_mistyped_orgs_meter_rows_place_nothing_and_doctor_names_them(
+    cell_stores, capsys
+) -> None:
+    from server.cli import dispatch, doctor_cell
+    from server.observability import cost_accumulator, usage_meter
+
+    stores, network = cell_stores, _Network()
+    tag = stores["tag"]
+    await _prepare(stores, network)
+    await pg.execute("INSERT INTO loom.tenancy (org) VALUES ($1)", tag + "held")
+
+    def command(args: argparse.Namespace) -> int:
+        cost_accumulator.report_charge("fake-echo-1", 0.01)
+        return 0
+
+    # `loom ... --org <typo>` that makes a model call: dispatch's final flush lands its
+    # spend in the cell's meter, on a client of its own outside this test's loop.
+    args = argparse.Namespace(cmd="demo-cmd", org=tag + "typo", func=command)
+    assert await asyncio.to_thread(dispatch._dispatch, args) == 0
+    metered = await stores["ch"].query_all(
+        "SELECT meter FROM loom.usage_meter WHERE org = {org:String}", {"org": tag + "typo"}
+    )
+    assert [r["meter"] for r in metered] == [usage_meter.COST]
+    capsys.readouterr()
+    assert await _attach(stores, network) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "serving"
+    assert tag + "typo" not in await _placed()
+    lines = {n: (g, d) for n, g, d in await doctor_cell._stray_reads(stores["ch"], 300)}
+    grade, detail = lines["cell_stray_orgs"]
+    assert grade == "WARN" and tag + "typo" in detail, detail
+    assert "loom.usage_meter (a log table: never placed)" in detail
+
+
+@pytest.mark.asyncio
 async def test_doctor_reads_smallest_first_and_leaves_the_largest_unchecked(
     cell_stores, monkeypatch
 ) -> None:
@@ -938,12 +996,12 @@ async def test_signaling_another_role_requires_an_effective_signal_grant(cell_st
         victim = await asyncpg.connect(settings.pg_dsn, user=target, password=password)
         try:
             pid = await victim.fetchval("SELECT pg_backend_pid()")
-            async with pg.dedicated() as admin, pg.dedicated() as signal:
-                await admin.execute(f"GRANT pg_signal_backend TO {caller} WITH INHERIT FALSE")
+            async with pg.dedicated() as signal:
+                await _admin(f"GRANT pg_signal_backend TO {caller} WITH INHERIT FALSE")
                 await signal.execute(f"SET SESSION AUTHORIZATION {caller}")
                 with pytest.raises(asyncpg.InsufficientPrivilegeError):
                     await signal.fetchval("SELECT pg_terminate_backend($1)", pid)
-                await admin.execute(f"GRANT pg_signal_backend TO {caller} WITH INHERIT TRUE")
+                await _admin(f"GRANT pg_signal_backend TO {caller} WITH INHERIT TRUE")
                 assert await signal.fetchval("SELECT pg_terminate_backend($1)", pid)
         finally:
             await victim.close()

@@ -118,7 +118,7 @@ async def test_get_by_key_hits_correct_filters_and_hydrates() -> None:
     assert "LIMIT 1" in sql
     # Every identity field threads through
     assert params["org"] == "clickhouse"
-    assert params["ns"] == "personal-alice"
+    assert params["ls_t0"] == params["lk_n"][0] == "personal-alice"
     assert params["agent"] == "claude-desktop"
     assert params["uid"] == "alice@example.com"
     assert params["sid"] == "-"
@@ -149,12 +149,15 @@ async def test_get_by_key_can_overlay_usage_totals() -> None:
 
     ch = StubCH()
     ch.query_one_returns.append(_sample_row())
-    ch.query_one_returns.append(
-        {
-            "evidence_count": 4,
-            "recall_count": 7,
-            "last_recalled_at": datetime(2026, 5, 20, 9, 0, 0),
-        }
+    ch.query_all_returns.append(
+        [
+            {
+                "memory_id": "11111111-2222-3333-4444-555555555555",
+                "evidence_count": 4,
+                "recall_count": 7,
+                "last_recalled_at": datetime(2026, 5, 20, 9, 0, 0),
+            }
+        ]
     )
     identity = Identity(
         org="clickhouse",
@@ -172,12 +175,13 @@ async def test_get_by_key_can_overlay_usage_totals() -> None:
     )
 
     assert row is not None
-    assert row.evidence_count == 4
+    # The write's own credit plus four evidence events.
+    assert row.evidence_count == 5
     assert row.recall_count == 7
     assert row.last_recalled_at == datetime(2026, 5, 20, 9, 0, 0)
-    usage_sql, usage_params = ch.query_one_calls[1]
+    [(usage_sql, usage_params)] = ch.query_all_calls
     assert "FROM loom.memory_usage_totals" in usage_sql
-    assert usage_params["mid"] == "11111111-2222-3333-4444-555555555555"
+    assert usage_params["ids"] == ["11111111-2222-3333-4444-555555555555"]
 
 
 @pytest.mark.asyncio
@@ -410,8 +414,8 @@ async def test_get_by_id_scopes_by_org_and_namespace() -> None:
         scope=WHOLE_NAMESPACE,
     )
     sql, params = ch.query_one_calls[0]
-    assert "org = {org:String} AND namespace = {in_ns:String}" in sql
-    assert (params["org"], params["in_ns"]) == ("clickhouse", "ns")
+    assert "org = {org:String} AND namespace IN {lk_n:Array(String)}" in sql
+    assert (params["org"], params["lk_n"]) == ("clickhouse", ["ns"])
 
 
 def test_identity_key_reads_a_model_a_dict_and_a_driver_record_alike() -> None:

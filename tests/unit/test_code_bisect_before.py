@@ -192,9 +192,9 @@ async def test_no_window_at_all_still_says_no_failing_version(wired) -> None:
 
 def test_bad_time_is_a_sentence() -> None:
     with pytest.raises(ValidationError) as ei:
-        time_window._parse_when("yesterday-ish")
+        time_window.parse_when("yesterday-ish")
     assert ei.value.to_detail()["code"] == "BAD_TIME"
-    assert time_window._parse_when("2026-09-15T14:07:00+02:00") == datetime(2026, 9, 15, 12, 7)
+    assert time_window.parse_when("2026-09-15T14:07:00+02:00") == datetime(2026, 9, 15, 12, 7)
 
 
 def test_helpers_know_the_time_window() -> None:
@@ -229,7 +229,7 @@ async def test_source_scan_uses_closed_at_when_no_versions(monkeypatch) -> None:
 
     monkeypatch.setattr(src, "_rows", _rows)
     monkeypatch.setattr(src, "repos", lambda: ["ClickHouse/ClickHouse"])
-    monkeypatch.setattr(src, "_privacy", lambda: "")
+    monkeypatch.setattr(src, "_item_scope", lambda alias="": "")
     await src.merged_prs_touching(
         ORG, QA, ["src/a.cpp"], [], before=datetime(2026, 9, 15, 14, 7), after=datetime(2026, 9, 1)
     )

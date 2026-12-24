@@ -1,7 +1,8 @@
 """The memory.* operations: one ``OPERATIONS`` list, the name the registry
 imports, over the declarations in the ops_<group> modules (crud, search,
 bulk, import, lifecycle, graph, temporal, admin, evidence_transfer, for_file,
-move, proposals). Their wire models live in the matching models_<group> modules.
+instructions, move, proposals, suggestions, change_requests). Their wire models live in
+the matching models_<group> modules.
 
 The SDK exposes `.share()` as an alias over `.promote()` — same wire
 op; there's no separate `memory.share` op.
@@ -13,6 +14,7 @@ from server.memory.api.ops_admin import (
     consolidations_list,
     memory_agents_list,
     memory_consolidate,
+    memory_consolidate_apply,
     memory_health,
     memory_reindex,
     memory_resolve_orphan_duplicates,
@@ -28,9 +30,17 @@ from server.memory.api.ops_bulk import (
     memory_import_curated,
     memory_set_from_messages,
 )
+from server.memory.api.ops_change_requests import (
+    memory_change_request_decide,
+    memory_change_requests,
+    memory_suggest_change,
+)
 from server.memory.api.ops_crud import (
+    memory_amend,
     memory_apply,
+    memory_apply_everywhere,
     memory_auto_retirements,
+    memory_clean_up,
     memory_clear,
     memory_delete,
     memory_delete_version,
@@ -64,6 +74,10 @@ from server.memory.api.ops_graph import (
 )
 from server.memory.api.ops_import import memory_import
 from server.memory.api.ops_inspect import memory_inspect
+from server.memory.api.ops_instructions import (
+    memory_instructions_plan,
+    memory_instructions_sync,
+)
 from server.memory.api.ops_lifecycle import (
     memory_copy_to,
     memory_cross_promote,
@@ -78,6 +92,7 @@ from server.memory.api.ops_lifecycle import (
 )
 from server.memory.api.ops_lock import memory_lock, memory_unlock
 from server.memory.api.ops_move import memory_move
+from server.memory.api.ops_private import memory_move_to_team
 from server.memory.api.ops_proposals import memory_proposal_decide, memory_proposals
 from server.memory.api.ops_search import (
     memory_aggregate,
@@ -85,8 +100,10 @@ from server.memory.api.ops_search import (
     memory_search_trace,
     memory_search_trace_log,
 )
+from server.memory.api.ops_suggestions import memory_suggestion_decide, memory_suggestions
 from server.memory.api.ops_temporal import (
     memory_backlinks,
+    memory_changes,
     memory_digests,
     memory_history,
     memory_outcome,
@@ -107,14 +124,19 @@ OPERATIONS: list[Operation] = [
     memory_delete,
     memory_delete_version,
     memory_restore,
+    memory_amend,
     memory_statuses,
     memory_auto_retirements,
+    memory_clean_up,
     memory_move,
+    memory_move_to_team,
     memory_clear,
     memory_keys,
     memory_list,
     memory_related,
     memory_for_file,
+    memory_instructions_sync,
+    memory_instructions_plan,
     memory_search,
     memory_search_trace,
     memory_search_trace_log,
@@ -141,12 +163,14 @@ OPERATIONS: list[Operation] = [
     memory_get_by_id,
     memory_update,
     memory_update_by_id,
+    memory_apply_everywhere,
     memory_verify,
     memory_redact,
     memory_digests,
     memory_outline,
     memory_backlinks,
     memory_history,
+    memory_changes,
     memory_recall,
     memory_export_evidence,
     memory_import_evidence,
@@ -164,7 +188,13 @@ OPERATIONS: list[Operation] = [
     memory_reject,
     memory_proposals,
     memory_proposal_decide,
+    memory_suggestions,
+    memory_suggestion_decide,
+    memory_suggest_change,
+    memory_change_requests,
+    memory_change_request_decide,
     memory_consolidate,
+    memory_consolidate_apply,
     consolidations_list,
     memory_agents_list,
     memory_health,

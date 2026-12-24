@@ -20,6 +20,12 @@ An event's id is derived from what it is (`event_id`), so a repeat of one
 event to one webhook shares its id. An announcement never fails the write it
 describes: the row is in, so an outbox insert that fails is logged and noted
 as a degradation, and that event is not sent.
+
+Under the Postgres authority each (event, webhook) is a job of kind `webhook` at
+its event id (`server/memory/store/pg_webhook_jobs.py`), enqueued in one transaction
+after the write as the outbox row is inserted, and webhook.deliveries reads the
+jobs; neither outbox table is read or written. A run's announcement past its lease
+enqueues nothing, as its ClickHouse inserts are refused then.
 """
 
 from __future__ import annotations
@@ -27,17 +33,22 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import time
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
+from server.auth.context import current_auth
+from server.core import hosts, jobs, pg, rmt_carry
 from server.core import webhooks as signed
-from server.core.datetimes import naive_utc_now
+from server.core.datetimes import naive_utc_now, to_naive_utc
 from server.core.errors import ValidationError
 from server.core.logging_config import request_id_var
 from server.core.polled_copy import PolledCopy
 from server.core.webhook_secrets import webhook_secret_org_prefix, webhook_secret_ref_ok
+from server.insights.domain import security_canary as canary
 from server.memory.api.models_webhook import (
     WebhookDeliveriesInput,
     WebhookDeliveriesOutput,
@@ -52,6 +63,7 @@ from server.memory.api.models_webhook import (
 )
 from server.memory.app import provenance
 from server.memory.domain.webhook_events import EventType
+from server.memory.store import pg_webhook_jobs
 from server.memory.store import webhooks as store
 from server.memory.store.rows import next_version
 from server.observability import audit, degradations
@@ -71,21 +83,25 @@ def url_schemes() -> tuple[str, ...]:
     return ("http", "https") if settings.memory_webhook_allow_http else ("https",)
 
 
-async def url_refusal(url: str) -> str:
-    """Why `url` may not receive memory webhooks ("" when it may): https only
-    unless the deployment allows http, no user name or password, and a host
-    that resolves to public addresses unless memory_webhook_private_hosts
-    names it."""
+async def url_refusal(url: str) -> tuple[str, str]:
+    """(why `url` may not receive memory webhooks, "" when it may; the refusal's `reason`,
+    "" for none): no user name or password, a host the outbound host allowlist admits while
+    `outbound_hosts_mode` is enforce (reason `egress_refused`), https only unless the
+    deployment allows http, and a host that resolves to public addresses unless
+    memory_webhook_private_hosts names it."""
     try:
         parts = urlsplit(url)
+        host = parts.hostname or ""
     except ValueError:
-        return "the URL is not valid"
+        return "the URL is not valid", ""
     if parts.username is not None or parts.password is not None:
-        return "the URL may not carry a user name or password"
+        return "the URL may not carry a user name or password", ""
+    if settings.outbound_hosts_mode == "enforce" and (refused := hosts.egress_check(host)):
+        return refused, hosts.EGRESS_REFUSED
     refusal, *_ = await signed.pinned_target(
         url, schemes=url_schemes(), private_hosts=settings.memory_webhook_private_host_set()
     )
-    return refusal
+    return refusal, ""
 
 
 # ---------------------------------------------------------------- the registry copy
@@ -189,7 +205,8 @@ async def announce(
     request_id: str | None = None,
 ) -> bool:
     """Leave one outbox row per (event, change) and webhook that takes the event,
-    in one insert; True when a webhook took any change (outbox rows were built),
+    in one insert (under the Postgres authority one job each, in one transaction);
+    True when a webhook took any change (outbox rows were built),
     whether or not their insert landed. A change is a mapping with the memory's org,
     namespace, agent, user_id, session_id, memory_key, memory_id and version (a memory
     version row is one). The event's actor and request id come from the call, never
@@ -211,7 +228,15 @@ async def announce(
             for wid, events in hooks.get((str(c["org"]), str(c["namespace"])), ())
             if event in events
         ]
-        await store.insert_outbox(rows)
+        if pg.enabled():
+            # A run's events land within its lease, as its ClickHouse inserts do: an
+            # erasure waits out the lease of a run it fenced, then counts what landed.
+            end = rmt_carry.lease_end()
+            if rows and end is not None and time.monotonic() >= end:
+                raise RuntimeError("the run's lease has ended")
+            await jobs.enqueue_many([pg_webhook_jobs.new_job(r) for r in rows])
+        else:
+            await store.insert_outbox(rows)
     except Exception as e:  # noqa: BLE001 — the write is in; its announcement must not fail it
         degradations.partial("memory.webhook", "not_announced", e)
         log.warning("memory webhooks: %d changes not announced: %s", len(changes), e)
@@ -274,11 +299,17 @@ async def handle_webhook_register(input: WebhookRegisterInput) -> WebhookRegiste
             f"{webhook_secret_org_prefix(input.org)}<letters and digits>, "
             "the name of an environment variable this org owns"
         )
+    # The security canary's probes are refused as anyone's are; inside expected_refusals
+    # they reach no refusal observer, so their hosts never land on the egress problem.
+    expected = canary.is_canary(current_auth(), settings.security_canary_org)
     try:
         async with asyncio.timeout(settings.memory_webhook_ack_timeout_seconds):
-            refusal = await url_refusal(input.url)
+            with hosts.expected_refusals() if expected else nullcontext():
+                refusal, reason = await url_refusal(input.url)
     except TimeoutError:
-        refusal = "the host did not resolve in time"
+        refusal, reason = "the host did not resolve in time", ""
+    if reason:
+        raise ValidationError(f"url refused: {refusal}", reason=reason)
     if refusal:
         raise ValidationError(f"url refused: {refusal}")
     existing = await store.namespace_webhooks(input.org, input.namespace)
@@ -326,6 +357,8 @@ async def handle_webhook_remove(input: WebhookRemoveInput) -> WebhookRemoveOutpu
 
 
 async def handle_webhook_deliveries(input: WebhookDeliveriesInput) -> WebhookDeliveriesOutput:
+    if pg.enabled():
+        return await _job_deliveries(input)
     rows = await store.namespace_deliveries(
         input.org,
         input.namespace,
@@ -355,6 +388,38 @@ async def handle_webhook_deliveries(input: WebhookDeliveriesInput) -> WebhookDel
     )
 
 
+async def _job_deliveries(input: WebhookDeliveriesInput) -> WebhookDeliveriesOutput:
+    """webhook.deliveries under the Postgres authority: the namespace's webhook jobs,
+    `memory.erased` included, kept as long as the outbox keeps its rows."""
+    rows = await pg_webhook_jobs.deliveries(
+        input.org,
+        input.namespace,
+        keep_s=timedelta(days=store.KEEP_DAYS).total_seconds(),
+        webhook_id=input.webhook_id,
+        status=input.status or "",
+        limit=input.limit,
+    )
+    return WebhookDeliveriesOutput(
+        deliveries=[
+            WebhookDelivery(
+                event_id=r["event_id"],
+                webhook_id=r["webhook_id"],
+                event_type=r["event_type"],
+                memory_key=r["memory_key"],
+                memory_id=r["memory_id"],
+                version=r["memory_version"],
+                occurred_at=to_naive_utc(r["occurred_at"]),
+                status=r["status"],
+                attempts=r["attempts"],
+                next_attempt_at=to_naive_utc(r["next_attempt_at"]),
+                last_status=r["last_status"],
+                last_error=r["last_error"],
+            )
+            for r in rows
+        ]
+    )
+
+
 async def webhook_tally(org: str, namespace: str) -> tuple[int, datetime | None]:
     """How many live webhooks the namespace has registered, and the newest registration."""
     return await store.webhook_tally(org, namespace)
@@ -362,8 +427,8 @@ async def webhook_tally(org: str, namespace: str) -> tuple[int, datetime | None]
 
 def register_audit_subject(inp: WebhookRegisterInput, _response: object) -> dict[str, object]:
     """`webhook.register`'s audit subject: where the namespace's events now go, as the
-    URL's scheme, host and port, with the whole URL hashed (a hook URL often carries its
-    token in the path or query) and the secret's variable name as sent."""
+    URL's scheme, host and port, with the whole URL as its length (a hook URL often carries
+    its token in the path or query) and the secret's variable name as sent."""
     parts = urlsplit(inp.url)
     return {
         **audit.input_subject(inp),

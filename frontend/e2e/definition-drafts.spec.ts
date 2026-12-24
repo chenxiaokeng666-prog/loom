@@ -1,7 +1,8 @@
 import { expect, test } from "@playwright/test";
 import { installApi } from "./fixtures";
 
-test("disconnecting while drafting is disabled returns focus to the disclosure", async ({ page }) => {
+// With the connect form open there is no Connect button to take the focus.
+test("disconnecting with the connect form open returns focus to the disclosure", async ({ page }) => {
   await installApi(page, { knowledgeRows: 2 });
   let connected = true;
   await page.route("**/v1/knowledge.query_history.list", (route) =>
@@ -18,13 +19,14 @@ test("disconnecting while drafting is disabled returns focus to the disclosure",
     connected = false;
     await route.fulfill({ json: { removed: true } });
   });
-  await page.goto("/library");
+  await page.goto("/documents");
   const disclosure = page.getByRole("button", { name: "Query history", exact: true });
   await disclosure.click();
-  await expect(page.getByRole("button", { name: "Connect query history", exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "Connect query history", exact: true }).click();
+  await expect(page.getByLabel("Source name")).toBeVisible();
   await page.getByRole("button", { name: "Actions for metrics" }).click();
   await page.getByRole("menuitem", { name: "Disconnect", exact: true }).click();
-  await expect(page.getByText("No query-history sources", { exact: true })).toBeVisible();
+  await expect(page.getByText("metrics", { exact: true })).toHaveCount(0);
   await expect(disclosure).toBeFocused();
 });
 
@@ -80,7 +82,7 @@ for (const width of [1400, 375]) {
       connected = false;
       await route.fulfill({ json: { removed: true } });
     });
-    await page.goto("/library");
+    await page.goto("/documents");
     await page.getByRole("button", { name: "Draft definition for How is revenue measured?" }).click();
     await expect(page.getByRole("button", { name: "Draft definition for How is revenue measured?" })).toBeDisabled();
     await expect(page.getByRole("status").filter({ hasText: "Review the draft" })).toBeVisible();

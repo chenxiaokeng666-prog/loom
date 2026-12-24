@@ -1,10 +1,10 @@
 """Loom as tools for the OpenAI Agents SDK.
 
 ``loom_tools`` returns Loom's agent verbs (``loom_remember``, ``loom_recall``,
-``loom_ask``, ``loom_offload``, ``loom_fetch``, ``loom_note``) as the OpenAI
-Agents SDK's ``FunctionTool`` objects, so a model keeps and reads long-term
-memory in Loom during a run, and ``LoomSession`` keeps a run's conversation
-history in Loom as the SDK's ``Session``::
+``loom_ask``, ``loom_offload``, ``loom_read_parked``, ``loom_note``) as the
+OpenAI Agents SDK's ``FunctionTool`` objects, so a model keeps and reads
+long-term memory in Loom during a run, and ``LoomSession`` keeps a run's
+conversation history in Loom as the SDK's ``Session``::
 
     from agents import Agent as OpenAIAgent, Runner
     from loom import Agent
@@ -51,10 +51,11 @@ except ImportError as e:  # the framework is an optional extra
 from loom.errors import LoomError
 from loom.integrations._session_protection import _CallbackProtection
 from loom.session_protection import require_automatic_allowed
-from loom.tools import AgentTools
+from loom.tools import ToolSource, framework_tools
 
 if TYPE_CHECKING:
     from loom.agent import Agent
+    from loom.ops import MemoryListEntry
 
 
 def loom_tools(
@@ -64,18 +65,23 @@ def loom_tools(
     session_id: str | None = None,
     run_id: str | None = None,
     only: Iterable[str] | None = None,
-    max_result_chars: int = 8_000,
+    max_result_chars: int | None = None,
+    tools: ToolSource | None = None,
 ) -> list[FunctionTool]:
     """Loom's agent verbs as ``FunctionTool``s, bound to one scope.
 
     ``only`` keeps a subset by name, e.g. ``["loom_remember",
-    "loom_recall"]``; ``max_result_chars`` caps the string each call returns
+    "loom_recall"]``; ``max_result_chars`` (8,000 by default) caps the string each call returns
     to the model (``loom_recall`` leaves out its lowest-ranked memories whole
-    to fit, counted in ``omitted``). A call Loom refuses returns its error
-    message to the model instead of failing the run.
+    to fit, counted in ``omitted``). ``tools`` replaces the verbs with tools built
+    elsewhere, such as a loaded ``agent.tools(toolset="context")``, which carries its
+    own scope and limits: the scope, ``only`` or ``max_result_chars`` beside it raises.
+    A call Loom refuses returns its error message to the model instead of failing the
+    run.
     """
-    tools = AgentTools(
+    tools = framework_tools(
         agent,
+        tools,
         user_id=user_id,
         session_id=session_id,
         run_id=run_id,
@@ -85,7 +91,7 @@ def loom_tools(
     return [_function_tool(tools, spec) for spec in tools.definitions()]
 
 
-def _function_tool(tools: AgentTools, spec: dict[str, Any]) -> FunctionTool:
+def _function_tool(tools: ToolSource, spec: dict[str, Any]) -> FunctionTool:
     name = spec["name"]
 
     async def invoke(_ctx: Any, arguments: str) -> str:
@@ -162,14 +168,14 @@ class LoomSession:
     def _scope(self) -> dict[str, Any]:
         return {"user_id": self._user_id, "session_id": self._loom_session}
 
-    async def _latest(self, limit: int | None) -> list[dict[str, Any]]:
+    async def _latest(self, limit: int | None) -> list[MemoryListEntry]:
         """The session's latest `limit` item rows (all when None), oldest first.
 
         Server arrival order can differ from writer keys, so even a limited read
         scans every page before selecting the key-ordered suffix."""
         if limit is not None and limit <= 0:
             return []
-        rows: list[dict[str, Any]] = []
+        rows: list[MemoryListEntry] = []
         seen: set[str] = set()
         offset = 0
         while True:
@@ -194,7 +200,7 @@ class LoomSession:
         rows.sort(key=lambda r: str(r["memory_key"]))
         return rows if limit is None else rows[-limit:]
 
-    async def _value(self, row: dict[str, Any]) -> TResponseInputItem:
+    async def _value(self, row: MemoryListEntry) -> TResponseInputItem:
         """A row's item: the listed value, or the whole one by key when the list cut it
         (or, for a row Loom labels sensitive, sent none)."""
         if row.get("value_truncated") or row.get("value") is None:

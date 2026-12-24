@@ -11,20 +11,32 @@ import { fileURLToPath } from "node:url";
 import {
   MODES,
   PLANES,
+  errorRecallMode,
   planeEnabled,
   pluginMode,
   promptPointersMode,
   promptPointersSetting,
   promptRecallMode,
+  recordSessions,
   unknownRecallValue,
 } from "../lib/loom-client.mjs";
-import { LISTED, runSession } from "./mode-session.mjs";
+import { SWITCHES_LINE } from "../lib/session-switches.mjs";
+import { LISTED, runSession as scriptedSession } from "./mode-session.mjs";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const hookScripts = fs
   .readdirSync(path.join(root, "hooks"))
   .filter((f) => /^loom-[a-z-]+\.mjs$/.test(f))
   .map((f) => f.replace(/\.mjs$/, ""));
+
+// At the default 3 s a slow machine's start gives up on its pack, and the prompt then asks
+// `namespace.try_ontology`. The stub answers every request, so these requests get a minute.
+const BOUNDS = {
+  LOOM_HOOK_TIMEOUT_MS: "60000",
+  LOOM_PROMPT_PACK_TIMEOUT_MS: "60000",
+  LOOM_PROMPT_PACK_PICK_TIMEOUT_MS: "60000",
+};
+const runSession = ({ env, ...session } = {}) => scriptedSession({ ...session, env: { ...BOUNDS, ...env } });
 
 /** The planes a hook script names in its `planeEnabled("<plane>")` checks. */
 function declared(script) {
@@ -73,16 +85,20 @@ test("every hook script names its plane, and HOOKS.md lists the same planes for 
 // What the scripted session sends, by plane. The prompt's search is the code
 // pointers' (`prompt_pack`): sent in an indexed checkout unless the install
 // turns them off.
-const CODE = ["code.impact", "code.index_status", "code.outline", "code.repos", "code.test_gate"];
+const CODE = ["code.hook_events", "code.impact", "code.index_status", "code.outline", "code.repos", "code.test_gate"];
 const POINTERS = ["code.search"];
-const LEDGER = ["cost.record_turns", "run.begin", "run.complete"];
+const LEDGER = ["cost.record_turns", "run.begin", "run.complete", "run.progress"];
 const MEMORY = [
   "collection.list",
   "context.pack",
   "conversation.append",
+  "conflicts.list",
   "memory.for_file",
   "memory.set_from_messages",
+  "memory.suggestions",
+  "memory.user_corrections.list",
   "namespace.audit",
+  "namespace.get",
   "observe.crystallize",
   "observe.record",
   "session.brief_save",
@@ -91,8 +107,13 @@ const MEMORY = [
 ];
 
 test("a session sends its mode's ops and no other: prompt, read, grep, edit, test run, stop, session end", async () => {
+  // The code run's rules offer would print from local state alone, and start
+  // no refresh: the memory plane is off, so neither happens.
+  const armed = { pending: { n: 3, target: "AGENTS.md", at: Date.now() } };
   const [both, unset, memory, code] = await Promise.all(
-    ["both", undefined, "memory", "code"].map((mode) => runSession({ mode })),
+    ["both", undefined, "memory", "code"].map((mode) =>
+      runSession({ mode, ...(mode === "code" ? { offerState: armed } : {}) }),
+    ),
   );
   assert.deepEqual(both.ops, [...CODE, ...POINTERS, ...LEDGER, ...MEMORY].sort());
   assert.deepEqual(unset.ops, both.ops, "the default is both");
@@ -107,14 +128,21 @@ test("a session sends its mode's ops and no other: prompt, read, grep, edit, tes
   // and its session is told the tag.
   // The scope line is redundant there but may come when the headers helper's note
   // arrives after SessionStart's short wait for it (the helper waits for the
-  // context SessionStart publishes).
+  // context SessionStart publishes). A session with the memory plane also
+  // hears the switches.
+  // The code plane's first session in a repository is also told, once, what
+  // its code hook records: SessionStart then prints JSON.
+  const scopeLine =
+    /^# Loom code index: example\/app @ main; pass namespace "code-app" on loom_code_\* calls\.[^\n]*\n\n?/;
   for (const s of [both, unset, code]) {
     assert.equal(s.promptContext, "");
-    const scopeLine =
-      /^# Loom code index: example\/app @ main; pass namespace "code-app" on loom_code_\* calls\.[^\n]*\n$/;
-    assert.ok(s.startText === "" || scopeLine.test(s.startText), s.startText);
+    const out = JSON.parse(s.startText);
+    assert.match(out.systemMessage, /^Loom records this session's code lookups and the paths and line ranges/);
+    const context = out.hookSpecificOutput?.additionalContext ?? "";
+    assert.equal(context.replace(scopeLine, ""), s === code ? "" : `${SWITCHES_LINE}\n`, s.startText);
   }
-  assert.match(memory.startText, /^# Loom memory primer: Save memory about this repository[^\n]*\n$/);
+  const tagLine = /^# Loom memory primer: Save memory about this repository[^\n]*\n\n/;
+  assert.equal(memory.startText.replace(tagLine, ""), `${SWITCHES_LINE}\n`, memory.startText);
   assert.equal(memory.promptContext, "");
 });
 
@@ -155,10 +183,11 @@ test("the pointers setting is prompt_pack, auto unless set; prompt_context stops
   assert.equal(promptPointersMode({ ...option("true"), LOOM_PROMPT_CONTEXT: "on" }), "on");
 });
 
-test("the recall's mode: first unless set, on for every on-word, off for the rest, which the status check names", () => {
+test("the recall's mode: first unless set, topic by its name, on for every on-word, off for the rest, which the status check names", () => {
   const option = (v) => ({ CLAUDE_PLUGIN_OPTION_PROMPT_RECALL: v });
   assert.equal(promptRecallMode({}), "first");
   assert.equal(promptRecallMode(option(" First ")), "first");
+  assert.equal(promptRecallMode(option(" Topic ")), "topic");
   // `prompt_recall` is free text at install: the words every other switch reads as on.
   for (const v of ["on", "ON", "true", "True", "1", "yes", " yes "]) {
     assert.equal(promptRecallMode(option(v)), "on", v);
@@ -177,6 +206,7 @@ test("the recall's mode: first unless set, on for every on-word, off for the res
   }
   assert.equal(unknownRecallValue({}), "");
   assert.equal(unknownRecallValue(option("first")), "");
+  assert.equal(unknownRecallValue(option("topic")), "");
   // The variable outranks the option, as for the mode itself.
   assert.equal(unknownRecallValue({ LOOM_PROMPT_RECALL: "on", ...option("always") }), "");
   assert.equal(promptRecallMode({ LOOM_PROMPT_RECALL: "on", ...option("always") }), "on");
@@ -192,7 +222,43 @@ test("the recall's mode: first unless set, on for every on-word, off for the res
   assert.equal(promptRecallMode({ LOOM_PROMPT_RECALL: "yes", LOOM_PROMPT_CONTEXT: "off" }), "off");
 });
 
-test("in an indexed checkout the prompt's text goes to the code index unless the install or the mode rules it out", async () => {
+test("nothing set gives the default the manifest names", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, ".claude-plugin", "plugin.json"), "utf8"));
+  const { prompt_recall: prompt, error_recall: error } = manifest.userConfig;
+  assert.equal(promptRecallMode({}), prompt.default);
+  assert.ok(prompt.description.startsWith(`\`${prompt.default}\` (default): `), prompt.description);
+  // Empty, so that the client saves no word and the plugin's own default applies.
+  assert.equal(error.default, "");
+  assert.ok(error.description.includes(` Empty (default): ${errorRecallMode({})}. `), error.description);
+});
+
+test("record_sessions: LOOM_RECORD_SESSIONS, then the plugin option, then ~/.loom/config.json; off when none is set", () => {
+  const option = (v) => ({ CLAUDE_PLUGIN_OPTION_RECORD_SESSIONS: v });
+  const file = { record_sessions: true };
+  assert.equal(recordSessions({}, {}), false);
+  assert.equal(recordSessions({}, file), true);
+  // Only a JSON true in the file turns it on.
+  assert.equal(recordSessions({}, { record_sessions: "true" }), false);
+  assert.equal(recordSessions(option("true"), {}), true);
+  assert.equal(recordSessions(option("false"), file), false);
+  // `loom install --record-sessions` writes the variable, which outranks the option's default.
+  assert.equal(recordSessions({ ...option("false"), LOOM_RECORD_SESSIONS: "true" }, {}), true);
+  assert.equal(recordSessions({ ...option("true"), LOOM_RECORD_SESSIONS: "off" }, file), false);
+  // A blank variable is unset and leaves the option in force.
+  assert.equal(recordSessions({ ...option("true"), LOOM_RECORD_SESSIONS: " " }, {}), true);
+});
+
+/** The memory rows the session's hooks read by key, each as its key names it under the repository, sorted: the reads start together. */
+const rowReads = (s) =>
+  s.requests
+    .filter((r) => r.op === "memory.get")
+    .map((r) => JSON.parse(r.raw).memory_key.replace(/^repo:\w+\//, ""))
+    .sort();
+// What a bug report reads in a session with no test report: the command
+// cost row and the command conventions row, on a POSIX host only.
+const CONVENTIONS = process.platform === "win32" ? [] : ["command-cost/shell", "command-flags/shell"];
+
+test("in an indexed checkout the prompt's text goes to the code index unless the install or the mode rules it out, and a bug report reads the conventions row unless code mode or the prompt's context switched off rules it out", async () => {
   const [on, code, memory, memoryOn, silenced, off, codeOff] = await Promise.all([
     runSession({ pointers: "on" }),
     runSession({ mode: "code", pointers: "auto" }),
@@ -212,6 +278,11 @@ test("in an indexed checkout the prompt's text goes to the code index unless the
   // Off: the session keeps its other code requests and sends no search for the prompt.
   assert.deepEqual(off.ops, [...CODE, ...LEDGER, ...MEMORY].sort());
   assert.deepEqual(codeOff.ops, [...CODE, ...LEDGER].sort());
+  // The prompt reads as a bug report: its repository's command conventions row is
+  // read once wherever the memory plane runs, with the pointers on, off or ruled
+  // out by the mode, and not where the prompt gets nothing or memory does not run.
+  for (const s of [on, memory, memoryOn, off]) assert.deepEqual(rowReads(s), CONVENTIONS);
+  for (const s of [code, codeOff, silenced]) assert.deepEqual(rowReads(s), []);
 });
 
 /** The session's code-plane requests in the order sent, each with its body. */
@@ -221,7 +292,7 @@ const PROMPT_OPS = ["code.search", "code.symbol", "code.callers", "code.impact"]
 /** The requests to the code index that hold any of the scripted prompt's text. */
 const withPromptText = (s) => codeRequests(s).filter((r) => /returns its index|public behaviour|Fix f1/.test(r.raw));
 
-test("in a checkout no index holds, a session at the default sends the code requests of one with the pointers off", async () => {
+test("in a checkout no index holds, a session at the default sends the code requests of one with the pointers off, and each session reads the conventions row", async () => {
   const [auto, off, on, memory] = await Promise.all([
     runSession({ indexed: false }),
     runSession({ indexed: false, pointers: "off" }),
@@ -276,6 +347,8 @@ test("in a checkout no index holds, a session at the default sends the code requ
   lookupsOnly(on);
   // Memory mode asks the code index nothing, not the lookup either.
   assert.deepEqual(codeRequests(memory), []);
+  // The bug report still reads its repository's command conventions row, which needs no index.
+  for (const s of [auto, off, on, memory]) assert.deepEqual(rowReads(s), CONVENTIONS);
 });
 
 test("at the default a session sends no prompt text to an index that is not its checkout's own repository", async () => {

@@ -11,15 +11,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
-import re
-from collections.abc import Iterator, Mapping
-from typing import Any, NamedTuple
+from collections.abc import Callable, Iterator, Mapping
+from typing import Any, Final, Literal, NamedTuple, cast
 
 from server.core.diagnostics import codes_only
 from server.core.errors import TIMEOUT_CODES, LoomServerError, error_class
-from server.core.naming import org_or_sentinel
+from server.core.naming import declared_id, org_or_sentinel
+from server.core.recall_labels import cause_text, trigger_word
+from server.operations.toolsets import named_toolset
 
-_ID = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
+Transport = Literal["", "http", "mcp"]
 _declared: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
     "loom_invocation", default=None
 )
@@ -43,27 +44,42 @@ _ATTRIBUTES = {
     "conversation_id": "loom.prompt.conversation_id",
     "prompt_id": "loom.prompt.prompt_id",
     "tool_call_id": "loom.prompt.tool_call_id",
+    "client": "loom.call.client",
     "benchmark_run_id": "loom.benchmark.run_id",
     "benchmark_case_id": "loom.benchmark.case_id",
     "benchmark_variant": "loom.benchmark.variant",
+    # The listing the call came from: a label for cost reports, never a grant.
+    "toolset": "loom.call.toolset",
 }
 _DECLARED = tuple(key for key in _ATTRIBUTES if key not in ("origin", "transport", "caller_type"))
+# The declared keys read as ids; a toolset is read as a listing name, whose `+` no id takes.
+_IDS = tuple(key for key in _DECLARED if key != "toolset")
+# Declared for the ledger row alone and stamped on no span: a cause can name a file, and
+# spans are exported.
+_LEDGER_LABELS: Final[Mapping[str, Callable[[Any], str]]] = {
+    "recall_trigger": trigger_word,
+    "recall_cause": cause_text,
+}
+# What a nested bind keeps from the call it runs in.
+_INHERITED = ("transport", "prompt_id", "tool_call_id")
 # A caller cannot claim to be a worker: the server binds that origin itself.
 _ORIGINS = {"tool", "hook", "unknown"}
-_CALLERS = {"plugin", "sdk", "cli", "agent"}
+# The caller type the SDKs' toolset helpers declare. Over MCP such a call is filed under the
+# run it claims (`mcp_call._held_claim`), keeps its result text (`lean_results.single_channel`)
+# and its connection's `initialize` makes no startup recall (`mcp._with_startup_recall`).
+SDK_CALLER: Final = "sdk"
+_CALLERS = {"plugin", SDK_CALLER, "cli", "agent"}
 # Requests Loom declined; a deployment that cannot serve (`configuration`) is an error.
 _REFUSALS = {"input", "auth", "capacity"}
 _TOOL_OBSERVATION = {"langfuse.observation.type": "tool"}
 
 
-def _identifier(value: Any) -> str:
-    return value if isinstance(value, str) and _ID.fullmatch(value) else ""
-
-
 def parse(value: Any) -> dict[str, str]:
     """The caller metadata a request may declare, dropping anything malformed."""
     source = value if isinstance(value, dict) else {}
-    parsed = {key: _identifier(source.get(key)) for key in _DECLARED}
+    parsed = {key: declared_id(source.get(key)) for key in _IDS}
+    parsed["toolset"] = named_toolset(source.get("toolset"))
+    parsed.update({key: read(source.get(key)) for key, read in _LEDGER_LABELS.items()})
     caller = source.get("caller_type")
     if isinstance(caller, str) and caller in _CALLERS:
         parsed["caller_type"] = caller
@@ -74,7 +90,7 @@ def parse(value: Any) -> dict[str, str]:
 
 def _header_values(headers: Mapping[str, str]) -> dict[str, Any]:
     values: dict[str, Any] = {
-        key: headers.get("x-loom-" + key.replace("_", "-")) for key in _DECLARED
+        key: headers.get("x-loom-" + key.replace("_", "-")) for key in (*_DECLARED, *_LEDGER_LABELS)
     }
     values["caller_type"] = headers.get("x-loom-caller-type")
     values["origin"] = headers.get("x-loom-call-origin")
@@ -87,17 +103,40 @@ def from_headers(headers: Mapping[str, str]) -> dict[str, str]:
 
 @contextlib.contextmanager
 def bind(values: Mapping[str, str]) -> Iterator[None]:
-    token = _declared.set(dict(values))
+    """Declare `values` for the block. A nested bind keeps each `_INHERITED` value of the
+    enclosing call that it does not name: a worker pass run inside a request still runs
+    under its transport and books to its turn."""
+    outer = _declared.get() or {}
+    kept = {key: outer[key] for key in _INHERITED if outer.get(key)}
+    token = _declared.set({**kept, **values})
     try:
         yield
     finally:
         _declared.reset(token)
 
 
+def declared(key: str) -> str:
+    """The value this request declared for `key` (any key of `_ATTRIBUTES`, `origin` and
+    `transport` included, or of `_LEDGER_LABELS`); '' when absent."""
+    return (_declared.get() or {}).get(key, "")
+
+
+def call_transport() -> Transport:
+    """The transport `mcp_call` or `http_call` bound for the call in flight: '' outside
+    one (a worker, an internal call, a test)."""
+    value = declared("transport")
+    return cast(Transport, value) if value in ("http", "mcp") else ""
+
+
 def stamp(span: Any) -> None:
-    for key, value in (_declared.get() or {}).items():
+    values = _declared.get() or {}
+    for key, value in values.items():
+        if key in _LEDGER_LABELS:
+            continue
         span.set_attribute(_ATTRIBUTES[key], value)
         span.set_attribute("langfuse.trace.metadata.loom_" + key, value)
+    if conversation := values.get("conversation_id"):
+        span.set_attribute("gen_ai.conversation.id", conversation)
 
 
 def enclosing_span() -> Any:
@@ -147,15 +186,17 @@ def record_outcome(span: Any, value: str) -> None:
 
 @contextlib.contextmanager
 def mcp_call(
-    params: Mapping[str, Any], headers: Mapping[str, str], operation: str
+    params: Mapping[str, Any], headers: Mapping[str, str], operation: str, *, toolset: str
 ) -> Iterator[Any]:
+    """A `tools/call`'s span. ``toolset`` is the connection's listing, which names the
+    call over any header or `_meta` value: the URL decides what the client lists."""
     meta = params.get("_meta")
     meta = meta if isinstance(meta, dict) else {}
     values = _header_values(headers)
     supplied = meta.get("loom")
     if isinstance(supplied, dict):
         values.update(supplied)
-    with bind({**parse(values), "transport": "mcp"}):
+    with bind({**parse(values), "transport": "mcp", "toolset": toolset}):
         carrier = _trace_context(headers, meta)
         with _call_span("mcp.tool", carrier, operation, _TOOL_OBSERVATION) as span:
             yield span

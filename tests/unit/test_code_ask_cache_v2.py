@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import json
 import math
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -21,11 +22,17 @@ import pytest
 
 from server.code.app import answers as ca
 from server.code.app import answers_cache, answers_entry
+from server.code.app import search as code_search
 from server.code.domain.units import CodeUnit
 from server.code.store.index import CodeRepo
+from server.core import governance_journal
+from server.core.governance_journal import GovernanceBypass
+from server.memory.store import redaction
 from server.settings import settings
+from tests.unit.code_search_world import ChunkRepo, chunk_row
 
 _REAL_INJECT = ca._inject_memory_context
+_REAL_SEARCH = code_search.search
 
 ORG = "clickhouse"
 NS = "code-clickhouse"
@@ -105,7 +112,14 @@ class _CH:
     async def execute(self, sql: str, params: dict[str, Any] | None = None) -> None:
         p = dict(params or {})
         self.calls.append((sql, p))
-        assert sql.startswith("DELETE FROM loom.code_answers") and "question_id" in sql
+        assert sql.startswith("DELETE FROM loom.code_answers")
+        if "hasAny(memory_keys" in sql:  # every answer of the org quoting one of the keys
+            keys = set(p["keys"])
+            self.rows = [
+                r for r in self.rows if r["org"] != p["org"] or not keys & set(r["memory_keys"])
+            ]
+            return
+        assert "question_id" in sql
         self.rows = [
             r
             for r in self.rows
@@ -201,10 +215,11 @@ def env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             abstain_reason="no strong match in the code index",
             units=[] if state["abstain"] else _units(),
             history={},
+            history_as_caller=False,
             retrieval_confidence=0.5,
         )
 
-    async def _mem(q: str) -> ca.MemoryContext:
+    async def _mem(q: str, org: str) -> ca.MemoryContext:
         return ca.MemoryContext()
 
     async def _no_erasure(org: str, since_s: int, margin_s: int, **kw: Any) -> list[dict[str, Any]]:
@@ -299,6 +314,29 @@ def test_the_key_covers_scope_rerank_budget_model_and_prompt(
     )
 
 
+def test_the_key_carries_the_calibration_thresholds() -> None:
+    # the thresholds `resolve_code_thresholds` returned when the entry was written
+    # are part of what shaped the answer (issue: a `code.calibrate` moves them)
+    kw = {
+        "top_k": 10,
+        "token_budget": 4000,
+        "abstain_threshold": 0.4,
+        "noise_floor": 0.35,
+        "confident_similarity": 0.9,
+    }
+    base = answers_entry.cache_key_for(dict(kw), "gpt-4o")
+    # same thresholds, freshly built dict: the same key (an unchanged row still hits)
+    assert answers_entry.cache_key_for(dict(kw), "gpt-4o").digest() == base.digest()
+    for field in ("abstain_threshold", "noise_floor", "confident_similarity"):
+        moved = answers_entry.cache_key_for({**kw, field: 0.45}, "gpt-4o")
+        assert moved.digest() != base.digest()
+    # an ask whose search carries no thresholds keys apart from one that does
+    assert (
+        answers_entry.cache_key_for({"top_k": 10, "token_budget": 4000}, "gpt-4o").digest()
+        != base.digest()
+    )
+
+
 def test_a_hit_needs_the_same_key_and_a_mismatch_is_a_miss(env: dict[str, Any]) -> None:
     repo = env["repo"]
     q = "how does TTL drop old parts?"
@@ -323,6 +361,26 @@ def test_a_hit_does_not_pay_for_the_identifier_proposal(env: dict[str, Any]) -> 
     assert llm.expand_calls == 0 and llm.synth_calls == 0 and env["searches"] == 1
 
 
+def test_a_recalled_answer_is_not_served_after_a_calibration(env: dict[str, Any]) -> None:
+    # a synthesized answer cached under one row is not the answer the next row
+    # would produce: the changed threshold must miss the cache, not hit it
+    repo = env["repo"]
+    q = "how does TTL drop old parts?"
+    kw = {
+        "top_k": 10,
+        "token_budget": 4000,
+        "abstain_threshold": 0.4,
+        "noise_floor": 0.35,
+        "confident_similarity": 0.9,
+    }
+    first = _ask(repo, q, kwargs=kw)
+    assert first.source == "synthesized" and first.cache == "miss"
+    hit = _ask(repo, q, kwargs=dict(kw))
+    assert hit.source == "cached" and hit.cache == "hit"
+    recalibrated = _ask(repo, q, kwargs={**kw, "abstain_threshold": 0.35})
+    assert recalibrated.source == "synthesized" and recalibrated.cache == "key_mismatch"
+
+
 def test_a_narrowed_memory_reader_neither_reads_nor_writes_the_cache(
     env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -336,7 +394,7 @@ def test_a_narrowed_memory_reader_neither_reads_nor_writes_the_cache(
 
     canary = "CANARY-u2-memory"
 
-    async def _mem(q: str) -> ca.MemoryContext:
+    async def _mem(q: str, org: str) -> ca.MemoryContext:
         return _memory(("u2/decision", canary))
 
     async def _public(org: str, memory: ca.MemoryContext) -> bool:
@@ -371,6 +429,132 @@ def test_a_narrowed_memory_reader_neither_reads_nor_writes_the_cache(
     assert len(repo.inserts) == 1  # nothing written for the narrowed caller either
 
 
+class _Echo(_LLM):
+    """A synthesizer whose answer repeats the prompt it was shown, so an answer holds the
+    tracker's records exactly when its history showed them."""
+
+    async def complete(self, system: str, user: str, max_tokens: int = 0, **kw: Any) -> Any:
+        out = await super().complete(system, user, max_tokens, **kw)
+        if system != answers_entry._EXPAND_SYSTEM:
+            out.text = f"{user} [src/a.cpp:1-10].\nCOVERAGE: full"
+        return out
+
+
+def _numbered(granted: dict[str, Any], *, units: bool = True) -> Any:
+    """A search for issue 7 whose history looked it up in the bound tracker as its caller:
+    `granted` holds the tracker's record when the caller may read it."""
+
+    async def _search(*a: Any, **k: Any) -> Any:
+        item = {"number": 7, "kind": "issue" if granted or units else "unknown", **granted}
+        return SimpleNamespace(
+            abstain=not units,
+            abstain_reason="no strong match in the code index",
+            units=_units() if units else [],
+            history={"intent": "number", "numbers": [7], "items": [item], "prs": []},
+            history_tracker="qa-restricted" if granted else "",
+            history_as_caller=True,
+            retrieval_confidence=0.5,
+        )
+
+    return _search
+
+
+def test_an_answer_on_a_history_read_under_the_trackers_grant_is_never_cached(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A history of numbered items is read under the asking caller's grant on the bound
+    tracker, its records or none; the cache is served to every reader of the code
+    namespace, so each caller is answered from the history their own grant reads."""
+    import server.code.app.search as cs
+
+    canary = "CANARY-restricted-verdict"
+    granted: dict[str, Any] = {}
+    monkeypatch.setattr(cs, "search", _numbered(granted))
+    repo, q = env["repo"], "what fixed issue 7?"
+    first = _ask(repo, q, llm=_Echo())  # a caller who reads the code namespace, not the tracker
+    assert first.source == "synthesized" and "#7 is an issue" in first.answer
+    granted["tracker"] = {"kind": "issue", "bisect_outcome": canary}
+    second = _ask(repo, q, llm=_Echo())  # a caller with the grant
+    assert second.source == "synthesized" and canary in second.answer
+    granted.clear()
+    third = _ask(repo, q, llm=_Echo())
+    assert third.source == "synthesized" and canary not in third.answer
+    assert repo.inserts == []
+
+
+def test_an_abstain_on_a_history_read_under_the_trackers_grant_is_not_cached(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue 7 is in the bound tracker and not yet in the code index's items: a caller
+    without the grant on the tracker abstains, and a caller with it is answered from the
+    tracker's record, not served the first caller's abstain."""
+    import server.code.app.search as cs
+
+    granted: dict[str, Any] = {}
+    monkeypatch.setattr(cs, "search", _numbered(granted, units=False))
+    repo, q = env["repo"], "what is #7?"
+    first = _ask(repo, q, llm=_Echo())
+    assert first.abstain and first.abstain_reason == "no strong match in the code index"
+    granted["tracker"] = {"kind": "issue", "bisect_outcome": "bisected"}
+    second = _ask(repo, q, llm=_Echo())
+    assert second.source == "synthesized" and "bisect bisected" in second.answer
+    assert repo.inserts == []
+
+
+class _Indexed(ChunkRepo, _Repo):
+    """The answer cache's store beside a code index whose legs rank a unit of each cached
+    file and whose items hold issue 117585 and no pull request."""
+
+    rows = (
+        chunk_row("a1", "src/a.cpp", "a::drop", 1, lex_score=9.0, distance=0.1),
+        chunk_row("b1", "src/b.cpp", "b::merge", 1, lex_score=8.0, distance=0.2),
+    )
+
+    async def items_by_number(self, org: str, ns: str, nums: list[int]) -> dict[int, Any]:
+        return {
+            117585: {"number": 117585, "is_pr": 0, "title": "parts are dropped", "state": "closed"}
+        }
+
+    async def prs_by_number(self, org: str, ns: str, nums: list[int], **_: Any) -> dict:
+        return {}
+
+    async def prs_linking_issue(self, org: str, ns: str, nums: list[int], **_: Any) -> list:
+        return []
+
+
+def test_a_number_question_through_the_search_pipeline_is_never_cached(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """code.ask over the search pipeline itself: its history route looks issue 117585 up in the
+    bound tracker under the asking caller's grant and marks the result, so no answer is
+    cached, and a caller with the grant is answered from the record."""
+    from server.tracker.app import binding, facts
+
+    canary = "CANARY-restricted-verdict"
+    granted = {"qa-restricted": False}
+
+    async def authorized(org: str, code_ns: str, *, hides_answer: bool = True) -> str:
+        return "qa-restricted" if granted["qa-restricted"] else ""
+
+    async def records(org: str, tracker_ns: str, nums: list[int]) -> dict[int, Any]:
+        return {117585: {"kind": "issue", "bisect_outcome": canary}}
+
+    monkeypatch.setattr(code_search, "search", _REAL_SEARCH)
+    monkeypatch.setattr(binding, "authorized_tracker_namespace", authorized)
+    monkeypatch.setattr(facts, "tracker_facts_for_numbers", records)
+    monkeypatch.setattr(settings, "code_search_card_leg", False)
+    monkeypatch.setattr(settings, "code_search_concept_expand_model", "")
+    repo, q = _Indexed(), "what fixed issue 117585?"
+    repo._ch.files.update(env["repo"]._ch.files)
+    first = _ask(repo, q, llm=_Echo())  # a caller who reads the code namespace, not the tracker
+    assert first.source == "synthesized" and "#117585 is an issue" in first.answer
+    assert canary not in first.answer
+    granted["qa-restricted"] = True
+    second = _ask(repo, q, llm=_Echo())
+    assert second.source == "synthesized" and canary in second.answer
+    assert repo.inserts == []
+
+
 def _memory(*items: tuple[str, str], org: str = ORG) -> ca.MemoryContext:
     """Excerpts of the bound memory namespace `decisions`."""
     return ca.MemoryContext(
@@ -384,7 +568,7 @@ def _memory(*items: tuple[str, str], org: str = ORG) -> ca.MemoryContext:
 def quoted(env: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """The ask quotes two excerpts of the public memory namespace `decisions`."""
 
-    async def _mem(q: str) -> ca.MemoryContext:
+    async def _mem(q: str, org: str) -> ca.MemoryContext:
         return _memory(("alice/decision", "chose B"), ("bob/decision", "kept the guard"))
 
     async def _public(org: str, namespaces: list[str]) -> dict[str, str]:
@@ -415,7 +599,7 @@ def test_an_entry_drawn_from_the_code_index_names_no_memory(env: dict[str, Any])
 def test_an_excerpt_with_no_key_is_never_memoized(
     quoted: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def _mem(q: str) -> ca.MemoryContext:
+    async def _mem(q: str, org: str) -> ca.MemoryContext:
         return _memory(("alice/decision", "chose B"), ("", "an excerpt no erasure can find"))
 
     monkeypatch.setattr(ca, "_inject_memory_context", _mem)
@@ -426,7 +610,7 @@ def test_an_excerpt_with_no_key_is_never_memoized(
 def test_memory_of_another_org_is_never_memoized(
     quoted: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def _mem(q: str) -> ca.MemoryContext:
+    async def _mem(q: str, org: str) -> ca.MemoryContext:
         return _memory(("alice/decision", "chose B"), org="other-org")
 
     monkeypatch.setattr(ca, "_inject_memory_context", _mem)
@@ -521,6 +705,57 @@ def test_an_answer_without_memory_context_whose_grant_was_unread_is_not_cached(
     out, notes = asyncio.run(ask())
     assert out.source == "synthesized" and not repo.inserts
     assert notes == ["identity: memory_context_unverified"]
+
+
+def test_an_answer_whose_memory_scan_was_refused_is_served_and_not_cached(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The asking org's vector-scan share is in use: the enrichment is dropped, the ask
+    answers without it, says so, and is not kept, since the next ask may get the
+    excerpts."""
+    import server.auth.authz as authz
+    from server.core import tenant_slots
+    from server.observability import degradations
+
+    async def _allowed(*a: Any, **k: Any) -> bool:
+        return True
+
+    searched: list[Any] = []
+
+    async def _search(inp: Any) -> Any:
+        searched.append(inp)
+        return SimpleNamespace(abstain=True, results=[])
+
+    monkeypatch.setattr(settings, "code_ask_memory_namespace", "decisions")
+    monkeypatch.setattr(settings, "code_ask_memory_org", "bound")
+    monkeypatch.setattr(settings, "memory_search_org_vector_slots", 1)
+    monkeypatch.setattr(settings, "replica_count", 1)
+    monkeypatch.setattr(settings, "web_workers", 1)
+    monkeypatch.setattr(ca, "_inject_memory_context", _REAL_INJECT)
+    monkeypatch.setattr(authz, "row_reach", _allowed)
+    monkeypatch.setattr("server.memory.app.search.handle_memory_search", _search)
+    tenant_slots._VECTOR_SCANS[ORG] = 1  # another request of the asking org holds its share
+    repo = env["repo"]
+
+    async def ask() -> tuple[Any, list[str]]:
+        degradations.begin()
+        with tenant_slots.hold(ORG):
+            out = await ca.ask(
+                repo,
+                ORG,
+                NS,
+                question="why is the guard there?",
+                embedder=_Embedder(),
+                llm=_LLM(),
+                search_kwargs={"top_k": 10, "token_budget": 4000},
+                index_head=HEAD,
+            )
+        return out, degradations.current()
+
+    out, notes = asyncio.run(ask())
+    assert searched == []  # refused before the search
+    assert out.source == "synthesized" and not repo.inserts
+    assert len(notes) == 1 and notes[0].startswith("memory: ask_context_dropped")
 
 
 @pytest.mark.parametrize("pending", [True, None])
@@ -729,6 +964,50 @@ def test_a_store_that_raised_but_landed_is_checked_too(
     assert tomb["question_id"] == stored["question_id"] and tomb["tombstoned_at"] is not None
 
 
+@pytest.mark.parametrize("abstains", [False, True], ids=["answer-quoting-memory", "abstain"])
+def test_the_delete_after_a_store_is_inside_the_caches_journal_path(
+    quoted: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    census_guard: Callable[[Any], None],
+    abstains: bool,
+) -> None:
+    """An erasure marks while an ask stores its entry. The delete that follows, of the
+    answers quoting the entry's memory keys or of an abstain by its own key, is sent inside
+    `code.answer_cache` while the guard refuses a delete outside a path that holds
+    `loom.code_answers`. A refused delete is logged and the answer served all the same, so
+    the case reads the guard's count and the rows left."""
+    repo = quoted["repo"]
+    quoted["abstain"] = abstains
+    ch, send = repo._ch, repo._ch.execute
+    scopes: list[frozenset[str]] = []
+
+    async def _execute(sql: str, params: dict[str, Any] | None = None) -> None:
+        scopes.append(governance_journal.scope_tables())
+        await send(sql, params)
+
+    async def _unfinished(org: str, since_s: int, margin_s: int, **kw: Any) -> list[dict[str, Any]]:
+        return [{"erasure_id": "e1"}] if repo.inserts else []
+
+    monkeypatch.setattr(ch, "execute", _execute)
+    census_guard(ch)
+    assert "loom.code_answers" in governance_journal.census()
+    monkeypatch.setattr(redaction, "_default_client", lambda: ch)
+    monkeypatch.setattr("server.erasure.app.ledger_reads.unfinished_since", _unfinished)
+    _ask(repo, "why is the guard there?")
+
+    assert governance_journal.bypasses() == []
+    stored, _tomb = repo.inserts
+    assert stored["memory_keys"] == ([] if abstains else ["alice/decision", "bob/decision"])
+    assert not ch.rows  # the stored entry and its tombstone went
+    assert scopes == [governance_journal.REMOVAL_PATHS["code.answer_cache"].tables]
+    # Outside the path the guard refuses the same delete.
+    with pytest.raises(GovernanceBypass, match="loom.code_answers written outside"):
+        if abstains:
+            asyncio.run(repo.delete_answer_entry(ORG, NS, str(stored["question_id"])))
+        else:
+            asyncio.run(redaction.delete_code_answers_quoting(ORG, stored["memory_keys"]))
+
+
 def test_an_answer_with_no_memory_reads_no_redaction(
     env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -754,7 +1033,7 @@ def test_a_stale_stamped_entry_is_tombstoned_with_its_memory(quoted: dict[str, A
     # or a redact deleted the entry brings back nothing
     assert tomb["answer"] == "" and tomb["citations"] == ""
     # the candidate read the tombstone mirrors selects both columns
-    assert "memory_namespace, memory_keys" in answer_statements._candidate_sql()
+    assert "memory_namespace, memory_keys" in answer_statements._candidate_sql(5)
 
 
 def test_answers_purge_tombstones_keep_the_memory(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -980,6 +1259,64 @@ def test_an_abstain_is_cached_for_its_exact_text_under_the_index_head(env: dict[
     assert _ask(repo, q, head="b" * 40).cache != "negative" and env["searches"] == 3
 
 
+def test_an_abstain_of_a_shipped_entry_is_kept_under_its_last_shipment(
+    env: dict[str, Any],
+) -> None:
+    """The abstain of the index before a shipment is not the answer of the index after
+    it, though a snapshot of the head's own commit leaves the head where it was. The row
+    keeps the real head in `indexed_commit` and the shipment in `cache_key`."""
+    from server.code.app.common import AsOfAcross
+    from server.code.app.shipments import ShipmentWatch
+
+    repo = env["repo"]
+    env["abstain"] = True
+    q = "how does the server encrypt data at rest?"
+
+    def ask(applied: str) -> answers_entry.AskResult:
+        across = AsOfAcross(repo, ORG, NS, ShipmentWatch(head=HEAD, applied=applied))
+        return asyncio.run(
+            ca.ask(
+                repo,
+                ORG,
+                NS,
+                question=q,
+                embedder=_Embedder(),  # type: ignore[arg-type]
+                llm=_LLM(),
+                search_kwargs={"top_k": 10, "token_budget": 4000},
+                index_head=HEAD,
+                across=across,
+            )
+        )
+
+    assert ask("s1").cache == "miss"
+    row = repo.inserts[-1]
+    assert row["indexed_commit"] == HEAD and row["cache_key"].endswith("/s1")
+    assert ask("s1").cache == "negative" and env["searches"] == 1
+    assert ask("s2").cache != "negative" and env["searches"] == 2
+
+
+def test_a_recalled_abstain_is_not_served_after_a_calibration(env: dict[str, Any]) -> None:
+    # the negative entry holds the abstain verdict computed under the old
+    # `abstain_threshold`: a lower one from a new row must re-run retrieval
+    repo = env["repo"]
+    env["abstain"] = True
+    q = "how does the server encrypt data at rest?"
+    kw = {
+        "top_k": 10,
+        "token_budget": 4000,
+        "abstain_threshold": 0.4,
+        "noise_floor": 0.35,
+        "confident_similarity": 0.9,
+    }
+    first = _ask(repo, q, kwargs=kw)
+    assert first.abstain and first.cache == "miss" and env["searches"] == 1
+    assert repo.inserts[-1]["entry_kind"] == "negative"
+    again = _ask(repo, q, kwargs=dict(kw))
+    assert again.abstain and again.cache == "negative" and env["searches"] == 1
+    recalibrated = _ask(repo, q, kwargs={**kw, "abstain_threshold": 0.35})
+    assert recalibrated.abstain and recalibrated.cache != "negative" and env["searches"] == 2
+
+
 @pytest.mark.parametrize("pending", [True, None])
 def test_an_abstain_is_not_cached_while_an_erasure_may_have_missed_it(
     env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, pending: Any
@@ -1079,10 +1416,28 @@ def test_a_branch_miss_reuses_the_trunk_entry_when_its_files_agree(branch: dict[
     assert _ask(repo, "how does TTL drop old parts?", ns=BRANCH).cache == "hit"
 
 
+def test_an_answer_of_a_branch_copy_names_the_trunk_its_citations_are_in(
+    branch: dict[str, Any],
+) -> None:
+    """The reuse and each later hit on the branch's copy (`cache` `hit`) name the trunk,
+    whose index the copied citations' units are in, so their read receipts are filed
+    there; the trunk's own entry names none."""
+    repo = branch["repo"]
+    reused = _ask(repo, "how does TTL drop old parts?", ns=BRANCH)
+    hit = _ask(repo, "how does TTL drop old parts?", ns=BRANCH)
+    assert (reused.cache, reused.reused_from) == (f"reused_from:{NS}", NS)
+    assert (hit.cache, hit.reused_from) == ("hit", NS)
+    own = _ask(repo, "how does TTL drop old parts?")
+    assert (own.cache, own.reused_from) == ("hit", "")
+
+
 def test_a_branch_copy_names_the_memory_its_trunk_entry_quoted(
     branch: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def _mem(q: str) -> ca.MemoryContext:
+    asked_in: list[str] = []
+
+    async def _mem(q: str, org: str) -> ca.MemoryContext:
+        asked_in.append(org)
         return _memory(("alice/decision", "chose B"))
 
     monkeypatch.setattr(settings, "code_ask_memory_namespace", "decisions")
@@ -1090,6 +1445,8 @@ def test_a_branch_copy_names_the_memory_its_trunk_entry_quoted(
     branch["vis"]["decisions"] = "public"
     repo = branch["repo"]
     _ask(repo, "why is the guard there?")  # the trunk entry
+    # with auth off the enrichment is charged to the org the ask targets
+    assert asked_in == [ORG]
     out = _ask(repo, "why is the guard there?", ns=BRANCH)
     assert out.cache == f"reused_from:{NS}"
     copy = repo.inserts[-1]
@@ -1097,12 +1454,36 @@ def test_a_branch_copy_names_the_memory_its_trunk_entry_quoted(
     assert (copy["memory_namespace"], copy["memory_keys"]) == ("decisions", ["alice/decision"])
 
 
+def test_the_memory_enrichment_is_charged_to_the_callers_org(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every caller's ask targets the deployment's code org, which by default is also the
+    bound memory org: the enrichment takes the verified caller's org's slot, so other orgs'
+    asks never fill the bound org's share."""
+    from tests.unit.principals import acting_as, principal
+
+    asked_in: list[str] = []
+
+    async def _mem(q: str, org: str) -> ca.MemoryContext:
+        asked_in.append(org)
+        return ca.MemoryContext()
+
+    monkeypatch.setattr(settings, "code_ask_memory_namespace", "decisions")
+    monkeypatch.setattr(settings, "code_ask_memory_org", "")
+    monkeypatch.setattr(settings, "code_org", ORG)
+    monkeypatch.setattr(ca, "_inject_memory_context", _mem)
+    for caller, charged in (("tenant", "tenant"), ("*", ORG), ("-", ORG), (" ", ORG)):
+        with acting_as(principal("viewer", org=caller)):
+            _ask(env["repo"], f"why is the guard there for {caller}?", no_cache=True)
+        assert asked_in[-1] == charged
+
+
 def test_a_branch_copy_stored_as_a_redact_ran_is_deleted_again(
     branch: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import server.memory.store as memory_repo
 
-    async def _mem(q: str) -> ca.MemoryContext:
+    async def _mem(q: str, org: str) -> ca.MemoryContext:
         return _memory(("alice/decision", "chose B"))
 
     monkeypatch.setattr(settings, "code_ask_memory_namespace", "decisions")
@@ -1140,7 +1521,7 @@ def test_a_failed_branch_copy_write_still_serves_the_trunk_entry(
 def test_a_branch_copy_of_an_entry_quoting_a_redacted_key_is_not_made(
     branch: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def _mem(q: str) -> ca.MemoryContext:
+    async def _mem(q: str, org: str) -> ca.MemoryContext:
         return _memory(("alice/decision", "chose B"))
 
     monkeypatch.setattr(settings, "code_ask_memory_namespace", "decisions")
@@ -1449,9 +1830,7 @@ def test_output_and_labels() -> None:
     assert cache_outcome_label(f"reused_from:{NS}") == "reused"
     for label in ("hit", "miss", "stale", "guarded", "key_mismatch", "negative", "bypassed"):
         assert cache_outcome_label(label) == label
-        record_code_ask_cache(
-            cache=label, namespace=NS, saved_ms=5, saved_usd=0.001
-        )  # never raises
+        record_code_ask_cache(cache=label, saved_ms=5, saved_usd=0.001)  # never raises
 
 
 # ---- 9. access control and the unresolved namespace ------------------------------

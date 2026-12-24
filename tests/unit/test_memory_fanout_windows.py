@@ -21,7 +21,8 @@ from server.memory.app.search import (
     supplemental,
     vector_legs,
 )
-from server.memory.domain.search_types import SearchHit
+from server.memory.domain.fact_scope import ServeLine
+from server.memory.domain.search_types import Looked, SearchHit
 
 
 class _Calls:
@@ -56,6 +57,8 @@ def _ctx(**input_kw: Any) -> SimpleNamespace:
         actual_work={"embedding_calls": 0, "vector_queries": 0},
         namespaces=[f"ns{i}" for i in range(9)],
         effective_entity_filter=["worktree"],
+        entity_filter_by_ns={},
+        identity_by_ns={},
         resolved_dates=[],
         search_plan=SimpleNamespace(planes=["fact"]),
         graph_expanded_by_ns={},
@@ -67,6 +70,7 @@ def _ctx(**input_kw: Any) -> SimpleNamespace:
         chronological_intent="",
         query_vec=[0.1] * 4,
         pool_top_k=30,
+        overlays={},
         all_hits=[],
         query_shape="simple",
         endpoint="",
@@ -74,6 +78,7 @@ def _ctx(**input_kw: Any) -> SimpleNamespace:
         namespace_order_authoritative=False,
         entity_boost_by_key={},
         sub_queries=[],
+        looked=Looked(),
     )
 
 
@@ -127,6 +132,34 @@ async def test_main_vector_producer_bounds_namespaces_without_reordering(monkeyp
     assert calls.inputs == ctx.namespaces
     assert [h.namespace for h in ctx.all_hits] == ctx.namespaces
     assert calls.peak <= 4
+
+
+async def test_a_stalled_entity_embed_drops_only_the_boost(monkeypatch) -> None:
+    from server.observability import degradations
+    from server.settings import settings
+
+    class Stalled(_Embedder):
+        async def embed(self, text):
+            await asyncio.Event().wait()
+
+    async def search_one(context, ns):
+        return ns, [_hit(ns)]
+
+    monkeypatch.setattr(settings, "memory_search_embed_bound_s", 0.05)
+    monkeypatch.setattr(settings, "memory_search_embed_bound_retries", 1)
+    monkeypatch.setattr(ann_entity_boosts, "get_client", object)
+    monkeypatch.setattr(vector_legs, "_search_one", search_one)
+    ctx = _ctx()
+    ctx.embedder = Stalled()
+    degradations.begin()
+    async with asyncio.timeout(1):
+        await vector_legs._run_vector_legs(ctx, side_legs._launch_entity_boost(ctx))
+    assert degradations.current()[0].startswith(
+        "memory.search: entity_boost_dropped (EMBED_TIMEOUT"
+    )
+    assert [h.namespace for h in ctx.all_hits] == ctx.namespaces
+    assert all(h.score_components["entity_ann_boost"] == 0.0 for h in ctx.all_hits)
+    assert ctx.actual_work["embed_timeouts"] == 2
 
 
 async def test_entity_boost_bounds_entities_and_preserves_bound_identity(monkeypatch) -> None:
@@ -199,22 +232,27 @@ async def test_side_leg_bounds_namespaces_and_keeps_scope_and_order(monkeypatch,
     assert calls.peak <= 4
 
 
+@pytest.mark.parametrize("pack", [False, True])
 @pytest.mark.parametrize("arm", ["anchor", "key", "digest"])
-async def test_additive_producer_bounds_reads_without_changing_rows(monkeypatch, arm) -> None:
+async def test_additive_producer_bounds_reads_without_changing_rows(monkeypatch, arm, pack) -> None:
     from server.core import ch
     from server.memory.api.models_search import _MemorySearchHit
     from server.settings import settings
 
     calls = _Calls()
     ctx = _ctx(key_match=True)
+    ctx.input._serve_line = ServeLine() if pack else None
 
     class Client:
         async def query_all(self, sql, *, params):
             assert params["org"] == "o"
-            ns = params["ns"]
+            # the namespace condition, or the names alone of a read that serves no row
+            ns = params["ls_t0"] if "ls_t0" in params else params["lk_n"][0]
             # The key arm's keys-only probe is still a separate, scoped query.
-            if set(params) == {"org", "ns", "stems"}:
+            if set(params) == {"org", "lk_n", "stems"}:
                 return [{"any_key": 1}]
+            # a pack reads the private notes of its own namespace alone
+            assert ("'private-to:'" in sql) == (pack and ns != "ns0")
             await calls.run(ns)
             return [
                 {

@@ -4,8 +4,10 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from server.operations.reply_shape import ReplyResume
 
-class ConnectionListInput(BaseModel):
+
+class ConnectionListInput(ReplyResume):
     """List the signed-in caller's own connected provider accounts."""
 
     org: str = Field(description="The caller's organization.")

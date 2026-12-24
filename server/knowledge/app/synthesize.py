@@ -4,29 +4,45 @@ documents, and a calculation over the named datasets."""
 from __future__ import annotations
 
 import asyncio
+import functools
+from collections.abc import Mapping
 from contextlib import nullcontext
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, get_args
 
 import pydantic
 
 from server.core import request_tail
-from server.core.ch import set_query_tag
+from server.core.ch import query_tag, set_query_tag
 from server.core.diagnostics import private_work
+from server.core.error_summary import error_summary
 from server.core.errors import NotFoundError, ValidationError
 from server.knowledge.api.models_knowledge import (
     KnowledgeDatasetGetInput,
     KnowledgeSynthesizeInput,
     KnowledgeSynthesizeOutput,
+    SectionCodeState,
     SynthesizeCalculation,
     _CitedChunk,
 )
 from server.knowledge.api.models_query import KnowledgeQueryInput
-from server.knowledge.app import source_access, source_corpus
+from server.knowledge.app import (
+    discussion_hits,
+    document_rules,
+    hit_documents,
+    marks_read,
+    source_access,
+    source_corpus,
+)
 from server.knowledge.app.datasets import handle_knowledge_dataset_get
-from server.knowledge.app.document_reads import document_chunks
-from server.knowledge.app.query import handle_knowledge_query
+from server.knowledge.app.document_reads import served_chunks
+from server.knowledge.app.query import dataset_slot, handle_knowledge_query
 from server.knowledge.domain import answer_plan as ap
 from server.knowledge.domain import datasets as ds
+from server.knowledge.domain import mark_notes
+from server.knowledge.domain.discussion import CitedSpan
+from server.llm import endpoint_posture
+from server.observability import degradations
 from server.observability.genai import llm_stage
 from server.settings.budgets import llm_max_tokens
 
@@ -43,10 +59,23 @@ async def handle_knowledge_synthesize(
     size, one LLM note per window with chunk citations, notes folded into the answer
     (hierarchically when they do not fit one call). With datasets, a calculation over
     them (`_calculate`) is one more note the answer cites. Cost-cap gated like memory.ask;
-    abstains, never guesses, when there is nothing to read, the namespace is capped, a
+    abstains, never guesses, when no server-side LLM runs (LOOM_LLM_PROVIDER=none, before
+    any read), there is nothing to read, the namespace is capped, a
     dataset's schema needs an answer, the model would need to ask first or proposes no
     plan that holds, or the answer is empty as written or once citations of what it did
     not read are removed."""
+    if any(d.kind == "facets" for d in input.datasets):  # before any read
+        raise ValidationError(
+            "knowledge.synthesize calculates over a source's datasets; "
+            "read a facets dataset with knowledge.query",
+            reason="facets_not_served",
+        )
+    if input.include_hidden:  # before any read
+        document_rules.require_person("include_hidden")
+    from server.settings import settings
+
+    if settings.llm_disabled():
+        return _abstain("llm_disabled")  # LOOM_LLM_PROVIDER=none: no model writes the answer
     plan = await source_access.prepare(input.org, [input.namespace])
     with private_work() if plan.marked else nullcontext():
         try:
@@ -95,24 +124,32 @@ async def _synthesize(
             plan,
             input.namespace,
             input.source_uris,
-            ordinary_chunks=document_chunks,
+            ordinary_chunks=functools.partial(served_chunks, include_hidden=input.include_hidden),
             model=get_embedder().model_name,
+            include_hidden=input.include_hidden,
         )
         chunks, docs, proofs = corpus.chunks, corpus.documents, corpus.proofs
+        hidden_omitted = corpus.hidden_omitted
     else:
-        chunks, docs = await _corpus_chunks(input)
+        chunks, docs, hidden_omitted = await _corpus_chunks(input)
     generation_llm = (
         source_corpus.CheckedLLM(llm, proofs) if proofs is not None and proofs.mirrored else llm
     )
     if not chunks and calculation is None:
         return _abstain("no_chunks")
+    chunks, code_states = await _marked(input.org, input.namespace, chunks)
     wins = cs.windows(chunks, window_chars=input.window_chars)
     truncated = len(wins) > input.max_windows
     wins = wins[: input.max_windows]
     note_tokens = max(256, min(2000, input.window_chars // 12))
 
-    notes += await _map_notes(input, generation_llm, wins, note_tokens)
-    answer, rounds = await _reduce(input, generation_llm, notes, note_tokens)
+    # A synthesis routed from memory.ask can read another collection's documents, and a
+    # mirrored copy's chunks are stored in its mirror: each call is judged by those too.
+    with endpoint_posture.carrying(
+        [input.namespace, *(c.stored_at[0] for w in wins for c in w.chunks if c.stored_at)]
+    ):
+        notes += await _map_notes(input, generation_llm, wins, note_tokens)
+        answer, rounds = await _reduce(input, generation_llm, notes, note_tokens)
     if proofs is not None:
         await proofs.check()
     # Grounded before the cut, so removed citations take no room; a kept citation the
@@ -126,7 +163,15 @@ async def _synthesize(
     # Punctuation or list markers left by the removed citations are no answer either.
     if not any(ch.isalnum() for ch in answer):
         answer = ""
-    located = _located(by_key, [k for k in cs.cited_chunks(cited, read) if k in by_key])
+    located = await _discussed(
+        input,
+        _located(
+            input.namespace,
+            by_key,
+            [k for k in cs.cited_chunks(cited, read) if k in by_key],
+            code_states,
+        ),
+    )
     from server.knowledge.app import source_publication
 
     source_publication.retain(proofs)
@@ -144,6 +189,7 @@ async def _synthesize(
         abstain_reason="" if answer else "empty_answer",
         calculations=[calculation] if calculation is not None else [],
         model=model,
+        hidden_omitted=hidden_omitted,
     )
 
 
@@ -231,17 +277,18 @@ async def _schemas(
     live is not found, as knowledge.query answers."""
     out = []
     for d in input.datasets:
+        source_uri, dataset_id = dataset_slot(d)
         got = await handle_knowledge_dataset_get(
             KnowledgeDatasetGetInput(
                 org=input.org,
                 namespace=input.namespace,
-                source_uri=d.source_uri,
-                dataset_id=d.dataset_id,
+                source_uri=source_uri,
+                dataset_id=dataset_id,
             )
         )
-        found = next((x for x in got.datasets if x.dataset_id == d.dataset_id), None)
+        found = next((x for x in got.datasets if x.dataset_id == dataset_id), None)
         if found is None:
-            raise NotFoundError(f"no live dataset {d.dataset_id!r} of {d.source_uri!r}")
+            raise NotFoundError(f"no live dataset {dataset_id!r} of {source_uri!r}")
         if found.schema_state == "needs_clarification":
             asks = ds.asks([c.model_dump() for c in found.clarifications])
             return _abstain(
@@ -366,28 +413,113 @@ def _evidence(
 
 
 def _located(
-    by_key: dict[tuple[str, int], CorpusChunk], chunks: list[tuple[str, int]]
+    namespace: str,
+    by_key: dict[tuple[str, int], CorpusChunk],
+    chunks: list[tuple[str, int]],
+    code_states: Mapping[tuple[str, int], SectionCodeState],
 ) -> list[_CitedChunk]:
-    """Each cited chunk with the revision it was written as and its locator, as read."""
-    return [
-        _CitedChunk(
+    """Each cited chunk with the revision it was written as, its locator, as read, and
+    the state of the code its section describes; and, off the wire, its place in the
+    document stored in `namespace` (a mirrored copy's in its mirror), which places its
+    `discussion`."""
+    located = []
+    for uri, idx in chunks:
+        chunk = by_key[(uri, idx)]
+        out = _CitedChunk(
             source_uri=uri,
             chunk_idx=idx,
-            revision=by_key[(uri, idx)].revision,
-            locator=by_key[(uri, idx)].locator,
+            revision=chunk.revision,
+            locator=chunk.locator,
+            code_state=code_states.get((uri, idx), ""),
         )
-        for uri, idx in chunks
-    ]
+        stored_ns, stored_uri = chunk.stored_at or (namespace, uri)
+        out._cited = CitedSpan(
+            namespace=stored_ns,
+            source_uri=stored_uri,
+            revision=chunk.revision,
+            doc_start=chunk.char_start,
+            doc_end=chunk.char_end,
+            narrow=None,
+            base=0,
+            limit=None,
+            kind=None,
+            title="",
+            source_link=None,
+            item_time=None,
+            link_source=None,  # with no kind, `_with_row` sets it from the document's row
+        )
+        located.append(out)
+    return located
 
 
-async def _corpus_chunks(input: KnowledgeSynthesizeInput) -> tuple[list[CorpusChunk], int]:
-    """Every served chunk of the named documents, in document order, and how
-    many of the documents had any."""
+async def _discussed(
+    input: KnowledgeSynthesizeInput, located: list[_CitedChunk]
+) -> list[_CitedChunk]:
+    """`located` with the `discussion` of each cited chunk of a meeting or chat
+    (`discussion_hits.attach_discussion`), its reads tagged as their own stage: the map
+    stage's tag is still the task's."""
+    with query_tag("knowledge.synthesize.discussion"):
+        await discussion_hits.attach_discussion(
+            input.org, located, include_turns=input.include_turns
+        )
+    return located
+
+
+async def _marked(
+    org: str, namespace: str, chunks: list[CorpusChunk]
+) -> tuple[list[CorpusChunk], dict[tuple[str, int], SectionCodeState]]:
+    """`chunks` with the first chunk of each section a demoting mark ranks lower led by
+    the line that says what changed (`mark_notes.synth_stale_line`), so the model reads
+    the section as possibly stale; and each chunk's code state ('' for a section that
+    tracks no code, `unknown` for every chunk when the marks could not be read). A
+    document's row and marks are read where it is stored: a mirrored copy's at its
+    mirror row."""
+    keys = sorted({c.stored_at or (namespace, c.source_uri) for c in chunks})
+    try:
+        rows, page = await asyncio.gather(
+            hit_documents.page_rows(org, keys), marks_read.marks_for(org, keys)
+        )
+    except Exception as e:  # noqa: BLE001 — a failed marks read leaves the windows unmarked, never fails the call
+        degradations.partial("knowledge.synthesize", "marks_unread", error_summary(e))
+        return chunks, {(c.source_uri, c.idx): "unknown" for c in chunks}
+    live = {(r["namespace"], r["source_uri"]): r for r in rows}
+    served = marks_read.served(page)
+    out: list[CorpusChunk] = []
+    states: dict[tuple[str, int], SectionCodeState] = {}
+    led: set[tuple[str, tuple[str, ...]]] = set()
+    for c in chunks:
+        key = c.stored_at or (namespace, c.source_uri)
+        row, doc = live.get(key), served.get(key)
+        if row is None or doc is None:
+            out.append(c)
+            continue
+        view = marks_read.section_view(
+            doc, c.section_path, live_sha256=row["content_sha256"], live_version=row["version"]
+        )
+        states[(c.source_uri, c.idx)] = (
+            "" if view.code_state == "not_applicable" else view.code_state
+        )
+        stale = next((m for m in view.marks if m.demotes), None)
+        if stale is not None and (c.source_uri, c.section_path) not in led:
+            led.add((c.source_uri, c.section_path))
+            c = replace(c, text=f"{mark_notes.synth_stale_line(stale)}\n{c.text}")
+        out.append(c)
+    return out, states
+
+
+async def _corpus_chunks(
+    input: KnowledgeSynthesizeInput,
+) -> tuple[list[CorpusChunk], int, int]:
+    """Every served chunk of the named documents, in document order, how many of the
+    documents had any, and how many chunks the original hid were left out."""
     chunks: list[CorpusChunk] = []
-    docs = 0
+    docs = omitted = 0
     for uri in input.source_uris:
-        doc_chunks = await document_chunks(input.org, input.namespace, uri)
+        doc_chunks, left_out = await served_chunks(
+            input.org, input.namespace, uri, include_hidden=input.include_hidden
+        )
+        omitted += left_out
         if doc_chunks:
             docs += 1
         chunks.extend(doc_chunks)
-    return chunks, docs
+    return chunks, docs, omitted

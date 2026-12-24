@@ -5,13 +5,24 @@ This page sets up a checkout for working on Loom's code. To evaluate Loom withou
 ## Prerequisites
 
 - **Python 3.12** for the server (the SDK supports 3.11 and later).
-- **A C compiler and Python headers.** The `dev` extra pulls in `lemmagen3` (the lexical
-  leg's lemmatizer), which has no wheel and compiles against `Python.h`:
-  `sudo apt-get install -y build-essential python3-dev` on Debian/Ubuntu,
-  `xcode-select --install` on macOS. A plain `pip install -e .` needs neither.
+- **A compiler and Python headers where `lemmagen3` has no wheel.** The `dev` extra
+  pulls in `lemmagen3` (the lexical leg's lemmatizer). The lockfile ships wheels for
+  Python 3.12 through 3.14 on macOS (arm64 and x86_64), Linux x86_64 (manylinux and
+  musllinux) and Windows. On a platform with no wheel, such as Linux arm64, install
+  `build-essential` and `python3-dev`
+  (`sudo apt-get install -y build-essential python3-dev` on Debian/Ubuntu). A plain
+  `pip install -e .` needs neither.
+- **JPEG and zlib headers** for `uv sync --locked --extra local-embedder`.
+  Use this command for the local embedder while its Pillow release is unavailable
+  on PyPI. The lockfile builds Pillow from source, so that install needs a C compiler
+  and Python headers (`build-essential` and `python3-dev` on Debian/Ubuntu,
+  `xcode-select --install` on macOS) plus `libjpeg-dev` and `zlib1g-dev` on
+  Debian/Ubuntu, or `jpeg-turbo` with Homebrew on macOS.
 - **Docker** with Compose 2.34 or later (the dev compose file pulls ClickHouse daily),
   for ClickHouse and the stacks.
-- **Node 22** (the version CI uses) for the dashboard and the TypeScript SDK.
+- **Node 22** (the version CI uses) for the dashboard and the TypeScript SDK; building the SDK
+  needs Node 22.22 or later on the 22.x line
+  ([TypeScript SDK](../reference/typescript-sdk.md#install)).
 - **Go** with `gofmt` on `PATH` for the Go SDK generator check in `make lint`.
 - **rustfmt** on `PATH` for the Rust SDK generator checks in `make lint`.
   Install with `sudo apt-get install rustfmt` on Debian/Ubuntu. With rustup,
@@ -24,32 +35,39 @@ This page sets up a checkout for working on Loom's code. To evaluate Loom withou
 
 ## Python environment
 
-The make targets run `.venv/bin/python` by default (`PYTHON ?= .venv/bin/python` in the
-[`Makefile`](../../Makefile)); CI overrides it with `PYTHON=python`.
+Every make target that runs Python runs `$(PYTHON)`, `.venv/bin/python` by default
+(`PYTHON ?= .venv/bin/python` in the [`Makefile`](../../Makefile)); the `bench-*` targets
+run it through `BENCH_PYTHON`, which puts the repository root first on `PYTHONPATH`. CI
+builds that `.venv` from `uv.lock`; `make <target> PYTHON=<interpreter>` picks another.
+The exceptions: `make server` and `make install` run the `python`, `uvicorn` and `pip` on
+`PATH`; `make bootstrap` runs the `python3` on `PATH` (a virtualenv's when one is active),
+and so do `dev`, `dev-cloud`, `down`, `down-all` and `clean`, which run `bootstrap` first;
+each SDK adapter target creates a venv with `uv venv` and runs that venv's python.
 
 ```bash
 git clone https://github.com/ClickHouse/loom.git && cd loom
 
-# with uv: the locked resolution CI installs
-uv sync --locked --python 3.12 --extra dev --extra code
+# with uv: the locked resolution CI installs, plus the CPU embedder the stock .env names
+uv sync --locked --python 3.12 --extra dev --extra code --extra local-embedder
 
 # or with pip
 python3.12 -m venv .venv && . .venv/bin/activate
-pip install -e ".[dev,code]"
+pip install -e ".[dev,code,local-embedder]"
 ```
 
-`make install` runs `pip install -e ".[dev]"` into the active interpreter.
+`make install` runs `pip install -e ".[dev,local-embedder]"` into the active interpreter, so it
+leaves out the `code` extra. The `uv sync` command above is the locked install CI uses.
 
-| Extra            | Adds                                                                                        |
-| ---------------- | ------------------------------------------------------------------------------------------- |
-| `dev`            | test, lint and type tools, the lemmatizer                                                   |
-| `code`           | tree-sitter grammars and numpy for the code index and its tests (CI installs `.[dev,code]`) |
-| `local-embedder` | the CPU embedder                                                                            |
-| `ingest`         | the S3 client `dev/loom_ingest.py` fetches an `s3://` source with                           |
+| Extra            | Adds                                                                              |
+| ---------------- | --------------------------------------------------------------------------------- |
+| `dev`            | test, lint and type tools, the lemmatizer                                         |
+| `code`           | tree-sitter grammars for the code index and its tests (CI installs `.[dev,code]`) |
+| `local-embedder` | the CPU embedder the stock `.env` names (`LOOM_EMBEDDING_MODEL=local`)            |
+| `ingest`         | the S3 client `dev/loom_ingest.py` fetches an `s3://` source with                 |
 
 ## A local ClickHouse
 
-Any ClickHouse 26.4 or later works ([ClickHouse requirements](../operations/deployment.md#clickhouse-requirements)); `loom ch-setup` prepares one Loom did not start. For a schema dump that matches CI, use the bundled config (the `loom_reader` user, the NLP flags, the Lemmagen3 dictionary and an embedded Keeper) through one of:
+Any ClickHouse 26.8.66.20 or later works ([ClickHouse requirements](../operations/deployment.md#clickhouse-requirements)); `loom ch-setup` prepares one Loom did not start. For a schema dump that matches CI, use the bundled config (the `loom_reader` user, the NLP flags, the Lemmagen3 dictionary and an embedded Keeper) through one of:
 
 ```bash
 # 1. the CI container: same image and config CI uses, on 8123 / 9000
@@ -60,19 +78,19 @@ make bootstrap    # creates .env and named_collections.xml from their templates
 docker compose --env-file .env -f compose.yaml -f dev/docker-compose.dev.yml --profile bundled up -d clickhouse
 ```
 
-Both listen on `localhost:8123` with user `loom`, password `loomdev` and database `loom`, matching `LOOM_CH_*` in `.env.example`. Both pin the same image, so a schema dump against either matches CI ([migrations](./migrations.md#schema-dump-and-check)).
+Both listen on `localhost:8123` with user `loom`, password `loomdev` and database `loom`, matching `LOOM_CH_*` in `.env.example`. Both pin the same image, so a schema dump against either matches CI once it is migrated from empty at the default width, `LOOM_EMBEDDING_DIM=3072 make migrate` ([migrations](./migrations.md#schema-dump-and-check)): the stock `.env` sets 384, and the dev stack's volume keeps the width of its first migrate until `make down-all`.
 
 Then apply the schema:
 
 ```bash
-make migrate          # python -m server.core.schema.migrate
+make migrate          # apply pending migrations; before a schema dump, LOOM_EMBEDDING_DIM=3072 make migrate
 make migrate-status   # applied and pending
 make migrate-dry      # what would apply
 ```
 
 ## Env files
 
-Settings are read once at startup from the environment and from the dotenv file named by `LOOM_ENV_FILE` (default `.env` in the working directory; empty reads none). `make bootstrap` creates `.env` from `.env.example`: `single-user` mode with fake providers, so no auth, no network, no key. The [configuration reference](../reference/configuration.md) lists every setting; [deployment](../operations/deployment.md) covers the essentials.
+Settings are read once at startup from the environment and from the dotenv file named by `LOOM_ENV_FILE` (default `.env` in the working directory; empty reads none). `make bootstrap` creates `.env` from `.env.example`: `single-user` mode with the local embedder and the fake LLM, so no auth and no key. The [configuration reference](../reference/configuration.md) lists every setting; [deployment](../operations/deployment.md) covers the essentials.
 
 Compose reads the `.env` in the first `-f` file's directory. With `compose.yaml` first that is the root one; the cloud stack, whose first file is under `dev/`, needs `--env-file .env`. The make targets pass the flag everywhere.
 
@@ -82,11 +100,13 @@ Compose reads the `.env` in the first `-f` file's directory. With `compose.yaml`
 make server     # uvicorn server.main:app on :7777 with --reload
 ```
 
+`make server` runs `python` and `uvicorn` from `PATH`, not `$(PYTHON)`, so activate the venv first (`. .venv/bin/activate`).
+
 `make server` sets `LOOM_INSTANCE_LABEL=dev:make-server:7777` unless you set one. A process outside the compose deployment refuses to boot unlabelled; the label keeps its ledger rows and spans apart from a deployment's on a shared ClickHouse. The server applies pending migrations at boot (`LOOM_BOOT_MIGRATE=true`) before it answers.
 
 `loom serve [--host] [--port] [--reload]` does the same through the CLI.
 
-**Running from a worktree or a second checkout.** uvicorn imports `server.main` from its `--app-dir`, which defaults to the current directory and wins over `PYTHONPATH`. A server started in one checkout with another's path on `PYTHONPATH` serves the first checkout's code. Start it from the checkout you mean, or pass `--app-dir`, with its own port and label:
+**Running from a worktree or a second checkout.** uvicorn imports `server.main` from its `--app-dir`, which defaults to the current directory and wins over `PYTHONPATH`. A server started in one checkout with another's path on `PYTHONPATH` serves the first checkout's code. The workers child and Loom Lite's children do not put the directory they start in on their module path. They import `server` from `PYTHONPATH` when it names a checkout, else from the environment's install; Lite's extractor child is given no `PYTHONPATH` and imports from the install alone. Give each checkout [its own environment](#python-environment) and keep other checkouts off `PYTHONPATH`. Start the server from the checkout you mean, or pass `--app-dir`, with its own port and label:
 
 ```bash
 LOOM_INSTANCE_LABEL=dev:$USER:7790 .venv/bin/uvicorn server.main:app \
@@ -106,13 +126,17 @@ npm --prefix frontend run test    # vitest (unit, component, axe)
 npm --prefix frontend run e2e     # Playwright specs in frontend/e2e/
 ```
 
+In a vitest spec a `findBy*` query or a `waitFor` from `frontend/src/test/rtl.tsx` waits up to the deadline `frontend/src/test/setup.ts` sets (`asyncUtilTimeout`), so a test passes no `timeout` of its own unless it needs a shorter or a longer wait; vitest's own `vi.waitFor` does not read that deadline and keeps its own 1 s default. `frontend/vitest.config.ts` sets no `testTimeout`, so a case has vitest's 5 s; a case whose own work takes about a second or more when its file runs alone passes its own test timeout, as the third argument of `it` or once for a file whose every case does that work (`vi.setConfig`), under a comment that names the work.
+
 Open `http://localhost:7777/` and paste a token (`loom mint-token … --save` writes `~/.loom/token`), or use it without one in `single-user` mode.
 
-## Fake providers
+## Stock providers
 
-The stock `.env` pins `LOOM_EMBEDDING_MODEL=fake-ngram-3072` and `LOOM_LLM_PROVIDER=fake`. The fake embedder is deterministic character n-grams at Loom's standard 3072-vector width; the fake LLM is a deterministic development/test client that can synthesize facts. The stack runs offline and tests are reproducible, but retrieval quality on it measures nothing. Benchmarks and quality gates need real providers ([running benchmarks](../benchmarks/running.md)). With fake providers, the adaptive similarity thresholds fall back to their scalar settings.
+The stock `.env` pins `LOOM_EMBEDDING_MODEL=local` (`LOOM_EMBEDDING_DIM=384`) and `LOOM_LLM_PROVIDER=fake`. The local embedder is bge-small on CPU: `make dev` builds the image, which carries its files, so the stack embeds offline. Under `make server` it needs the `local-embedder` extra (a server without it refuses to start and says so); the first embed fetches the files into `LOOM_LOCAL_EMBEDDING_MODEL_DIR`, or fetch them first with `python -m server.embedding.local_models fetch bge-small`. The fake LLM is a deterministic development and test client.
 
-For real providers, set the provider block in `.env` ([deployment](../operations/deployment.md#providers)). The embedder's width is fixed when the vector tables are created, so recreate the local database when you change it (`make down-all`, or a fresh `dev/ci_start_clickhouse.sh` container).
+`LOOM_EMBEDDING_MODEL=fake-ngram-<dim>` is the fake embedder the unit tests and CI run: deterministic character n-grams, no network, and a ranking that measures nothing. Benchmarks and quality gates need real providers ([running benchmarks](../benchmarks/running.md)). With a fake embedder, the adaptive similarity thresholds fall back to their scalar settings. A hosted embedder (`text-embedding-3-*`, `gemini-embedding-001`) without its key refuses to start.
+
+For other providers, set the provider block in `.env` ([deployment](../operations/deployment.md#providers)). The embedder's width is fixed when the vector tables are created, so recreate the local database when you change it (`make down-all`, or a fresh `dev/ci_start_clickhouse.sh` container).
 
 ## Make targets
 
@@ -138,6 +162,8 @@ Every target below exists in the [`Makefile`](../../Makefile).
 | `make bench OP=… C=… D=…`                        | concurrent load against one op (`scripts/ops/benchmark.py`)                                                                             |
 | `make bench-quick`, `bench-*`                    | quality and regression gates; need real providers ([benchmarks](../benchmarks/running.md))                                              |
 | `make clean`                                     | `down-all` and remove Python caches                                                                                                     |
+
+On an existing `.env` without `LOOM_SEALING_SECRET`, `make bootstrap` sets its `LOOM_JWT_SECRET` as one when auth is off; with auth on it says how to move the stored credentials to a sealing root first, and `loom up` stops there ([quickstart](../getting-started/quickstart.md#contributor-path-build-a-checkout)).
 
 Before a pull request, run `make format`, `make lint`, `make typecheck` and `make test-unit` ([testing](./testing.md)).
 

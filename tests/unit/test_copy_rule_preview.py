@@ -17,7 +17,10 @@ from typing import Any
 
 import pytest
 
+from server.auth import authz
+from server.core import label_scope
 from server.core.errors import AuthInsufficientError, NotFoundError, ValidationError
+from server.identity.app import restricted_access
 from server.memory.api.models_copy_rules import MemoryCopyRuleRunInput
 from server.memory.app import copy_rules
 from server.memory.app.pg_admission import ProjectionBehindError
@@ -144,7 +147,7 @@ def preview(monkeypatch: pytest.MonkeyPatch) -> Any:
         row = state.rules.get(rule_id) if (org, namespace) == (ORG, TEAM) else None
         return dict(row) if row else None
 
-    async def row_in_scope(org: str, namespace: str, role: Role) -> bool:
+    async def row_in_scope(org: str, namespace: str, role: Role, **_: Any) -> bool:
         state.asked.append((namespace, role))
         caller = copy_rules.current_auth()
         return caller is None or (namespace in caller.namespaces and max(caller.roles) >= role)
@@ -159,8 +162,11 @@ def preview(monkeypatch: pytest.MonkeyPatch) -> Any:
         yield
 
     monkeypatch.setattr(copy_rules.repo, "find", find)
-    monkeypatch.setattr(copy_rules, "row_in_scope", row_in_scope)
-    monkeypatch.setattr(copy_rules, "note_restricted_access", note_restricted_access)
+    # The handler's own checks, and those `named_namespaces` makes.
+    for module in (copy_rules, authz):
+        monkeypatch.setattr(module, "row_in_scope", row_in_scope)
+    for module in (copy_rules, restricted_access):
+        monkeypatch.setattr(module, "note_restricted_access", note_restricted_access)
     monkeypatch.setattr(copy_rules.pg_validation, "published_reads", published_reads)
     monkeypatch.setattr(copy_rules, "get_client", lambda: state.ch)
     monkeypatch.setattr(copy_rules, "naive_utc_now", lambda: NOW)
@@ -181,6 +187,9 @@ def _rule(**over: Any) -> dict[str, Any]:
         "updated_at": NOW,
         "tombstoned_at": None,
         "version": 7,
+        "schedule_hours": 0,
+        "schedule_revision": 0,
+        "schedule_consented_at": None,
     }
     return {**fields, **over}
 
@@ -224,6 +233,9 @@ async def test_a_preview_names_every_selected_row_in_key_order(preview: Any) -> 
         "revision": 3,
         "from_namespace": SOURCE,
         "conditions_sha256": copy_rules.hashlib.sha256(CONDITIONS.encode()).hexdigest(),
+        # A preview is refused to a caller who cannot read the source, so it withholds
+        # no count.
+        "source_counts": "served",
         "matched": 14,
         "would_apply": 3,
         "noop": 1,
@@ -245,6 +257,9 @@ async def test_a_preview_names_every_selected_row_in_key_order(preview: Any) -> 
         "applied": 0,
         "failed": 0,
         "pending": 0,
+        # A preview is no run: it records none and names no outcome.
+        "outcome": None,
+        "reason": None,
     }
     by_key = {(r.memory_key, r.agent): r for r in out.rows}
     # A row names its source memory, and the destination's copy where one is held.
@@ -346,7 +361,9 @@ async def test_the_destination_read_answers_two_rows_a_key_and_the_same_outcome(
         *_others("s/free", True, True, True),
     )
     keys = ["p/copied", "q/removed", "r/taken", "s/free"]
-    held = await copy_rules.memory_repo.rows_at_keys(ORG, TEAM, keys, ch=LocalCH(*setup))
+    held = await copy_rules.memory_repo.rows_at_keys(
+        ORG, TEAM, keys, label=label_scope.every_row(TEAM), ch=LocalCH(*setup)
+    )
     at_key: dict[str, list[dict[str, Any]]] = {key: [] for key in keys}
     for row in held:
         at_key[row["memory_key"]].append(row)
@@ -420,9 +437,8 @@ async def test_a_caller_who_cannot_read_the_source_is_refused_before_any_read(
 ) -> None:
     with pytest.raises(AuthInsufficientError) as refused:
         await run(OUTSIDER)
-    assert str(refused.value) == (
-        "the caller cannot read acme/alice-notes, the source of copy rule 'runbooks'"
-    )
+    # The source is named only to a reader of it.
+    assert str(refused.value) == "the caller cannot read the source of copy rule 'runbooks'"
     assert preview.asked == [(SOURCE, Role.VIEWER)]
     assert (preview.published, preview.restricted) == ([], [])
 

@@ -19,14 +19,17 @@ from server.settings import settings
 
 
 @pytest.fixture(autouse=True)
-def _key_axis_pinned(monkeypatch: pytest.MonkeyPatch):
+def _key_axis_and_codes_pinned(monkeypatch: pytest.MonkeyPatch):
     """The deployment default is "auto", which probes
     the namespace's key reuse through the client before the fact leg runs;
     these shape tests stub one statement, so they pin the axis off unless a
-    test sets it."""
+    test sets it. A codes-first fact read probes the table's patch parts through
+    the client first, so the reads are exact unless a test asks for
+    `codes_first_reads`."""
     from server.settings import settings as _pinned
 
     monkeypatch.setattr(_pinned, "memory_search_key_axis", "off")
+    monkeypatch.setattr(_pinned, "vector_search_quantized_codes", False)
     yield
 
 
@@ -35,7 +38,7 @@ class StubCH:
         self.query_all_calls: list[tuple[str, dict[str, Any]]] = []
         self.query_all_returns: list[list[dict[str, Any]]] = []
 
-    async def query_all(self, sql, params=None):
+    async def query_all(self, sql, params=None, *, external_data=None):
         self.query_all_calls.append((sql, params or {}))
         return self.query_all_returns.pop(0) if self.query_all_returns else []
 
@@ -131,6 +134,28 @@ async def test_optional_filters_thread_through() -> None:
 
 
 @pytest.mark.asyncio
+async def test_memory_types_filters_in() -> None:
+    ch = StubCH()
+    ch.query_all_returns.append([])
+    await vector_search(_q(memory_types=("decision", "hypothesis")), ch=ch)
+    sql, params = ch.query_all_calls[0]
+    assert "e.memory_type IN {types:Array(String)}" in sql
+    assert params["types"] == ["decision", "hypothesis"]
+    assert "non_searchable" not in params
+
+
+@pytest.mark.asyncio
+async def test_memory_type_wins_over_memory_types() -> None:
+    ch = StubCH()
+    ch.query_all_returns.append([])
+    await vector_search(_q(memory_type="decision", memory_types=("hypothesis",)), ch=ch)
+    sql, params = ch.query_all_calls[0]
+    assert "e.memory_type = {type:String}" in sql
+    assert "{types:Array(String)}" not in sql
+    assert params["type"] == "decision" and "types" not in params
+
+
+@pytest.mark.asyncio
 async def test_triple_match_filters_to_current_valid_triples() -> None:
     ch = StubCH()
     ch.query_all_returns.append([{"memory_key": "current_employer"}])
@@ -140,7 +165,6 @@ async def test_triple_match_filters_to_current_valid_triples() -> None:
         org="clickhouse",
         namespace="ns",
         query_triples=[("user", "works_at", "clickhouse")],
-        expand_synonyms=False,
     )
 
     sql, params = ch.query_all_calls[0]
@@ -152,48 +176,44 @@ async def test_triple_match_filters_to_current_valid_triples() -> None:
 
 
 @pytest.mark.asyncio
-async def test_triple_match_as_of_uses_interval_containment() -> None:
-    from datetime import datetime
-
-    ch = StubCH()
-    as_of = datetime(2024, 6, 1)
-    await fetch_triple_matched_memories(
-        ch,
-        org="clickhouse",
-        namespace="ns",
-        query_triples=[("user", "works_at", "acme")],
-        expand_synonyms=False,
-        as_of=as_of,
-    )
-
-    sql, params = ch.query_all_calls[0]
-    assert "t.valid_from IS NULL OR t.valid_from <= {as_of:DateTime}" in sql
-    assert "t.valid_to IS NULL OR t.valid_to >= {as_of:DateTime}" in sql
-    assert params["as_of"] == as_of
-
-
-@pytest.mark.asyncio
 async def test_entity_filter_adds_additive_boost_not_gating() -> None:
     """Entity match is additive: boost in the SELECT/rank_score, not the WHERE."""
     ch = StubCH()
     ch.query_all_returns.append([])
     await vector_search(_q(entity_filter=["Alice", "Bob"]), ch=ch)
     sql, params = ch.query_all_calls[0]
-    assert "arrayIntersect(e.entities, {ents:Array(String)})" in sql
+    assert "arrayCount(g -> hasAny(e.entities, g), {ent_groups:Array(Array(String))})" in sql
     where_clause = sql.split("WHERE")[1].split("ORDER")[0]
     assert "hasAny(e.entities" not in where_clause
-    assert params["ents"] == ["alice", "bob"]  # canonical lowercase
+    assert params["ent_groups"] == [["alice"], ["bob"]]  # canonical lowercase
 
 
 @pytest.mark.asyncio
 async def test_no_entity_filter_emits_zero_boost_expr() -> None:
-    """Without entity_filter the SQL must not reference {ents:...} (missing-param)."""
+    """Without entity_filter the SQL must not reference {ent_groups:...} (missing-param)."""
     ch = StubCH()
     ch.query_all_returns.append([])
     await vector_search(_q(entity_filter=[]), ch=ch)
     sql, params = ch.query_all_calls[0]
-    assert "{ents:Array(String)}" not in sql
-    assert "ents" not in params
+    assert "{ent_groups:Array(Array(String))}" not in sql
+    assert "ent_groups" not in params
+
+
+@pytest.mark.asyncio
+async def test_the_entity_boost_counts_a_cluster_once() -> None:
+    """The boost is the share of the filter's entities a row names: the names of one
+    cluster are one group, so a cluster of many names leaves the other asked name its
+    half of the boost. Fails when the boost divides by every bound name."""
+    ch = StubCH()
+    ch.query_all_returns.append([])
+    names = ["alice", "thomas", "tom", "tommy"]
+    groups = [["alice"], ["thomas", "tom", "tommy"]]
+    await vector_search(_q(entity_filter=names, entity_groups=groups), ch=ch)
+    _, params = ch.query_all_calls[0]
+    assert params["ent_groups"] == groups
+    assert dataclasses.replace(_q(), entity_filter=["Bob", "bob"]).entity_groups_lower() == [
+        ["bob"]
+    ]
 
 
 @pytest.mark.asyncio
@@ -216,12 +236,12 @@ async def test_chunk_entity_overlap_uses_noncorrelated_join() -> None:
     assert "= c.parent_memory_key" in sql  # only as the JOIN key, post-grouping
     overlap_block = sql.split("LEFT JOIN", 1)[1].split(") AS eo", 1)[0]
     assert "LIMIT" not in overlap_block
-    assert params["ent_filter"] == ["spotify"]
+    assert params["ent_groups"] == [["spotify"]]
 
 
 @pytest.mark.asyncio
 async def test_chunk_no_entity_filter_emits_no_entity_join() -> None:
-    """No entity_filter: omit the entity-overlap JOIN and {ent_filter:...} param;
+    """No entity_filter: omit the entity-overlap JOIN and {ent_groups:...} param;
     the unconditional parent-date JOIN stays."""
     from server.memory.app.retrieval.chunks import _search_memory_chunks
 
@@ -232,8 +252,8 @@ async def test_chunk_no_entity_filter_emits_no_entity_join() -> None:
     await _search_memory_chunks(ch, q, {"q": q.query_vec})
     sql, params = ch.query_all_calls[1]  # [0] is the stage-1 candidate read
     assert ") AS eo" not in sql
-    assert "{ent_filter:Array(String)}" not in sql
-    assert "ent_filter" not in params
+    assert "{ent_groups:Array(Array(String))}" not in sql
+    assert "ent_groups" not in params
     assert ") AS pd ON pd.pd_memory_key = c.parent_memory_key" in sql
     assert "coalesce(ss.session_date, pd.temporal_anchor, toDateTime(0))" in sql
 
@@ -304,15 +324,20 @@ def test_chunk_date_sql_switch() -> None:
     digest and coalesces it first; `parent` is the event anchor only."""
     from server.memory.app.retrieval.chunks import _chunk_date_sql
 
-    sel, join = _chunk_date_sql("session")
+    params: dict[str, Any] = {}
+    sel, join = _chunk_date_sql(_q(), params, "session")
     assert "ss.session_date" in sel and "loom.session_summaries" in join
     assert "pd.pd_memory_key = c.parent_memory_key" in join
-    sel_p, join_p = _chunk_date_sql("parent")
+    # The digest's table carries no label column: its namespace is the bound `ns`.
+    assert "{ns:String}" in join
+    params_p: dict[str, Any] = {}
+    sel_p, join_p = _chunk_date_sql(_q(), params_p, "parent")
     assert "ss.session_date" not in sel_p and "session_summaries" not in join_p
     assert "pd.temporal_anchor" in sel_p
-    # The clauses bind only parameters every chunk query already carries.
-    for clause in (join, join_p):
-        assert "{org:String}" in clause and "{ns:String}" in clause
+    # The parents' dates are read under the search's label condition, bound in `params`.
+    for clause, bound in ((join, params), (join_p, params_p)):
+        assert "{org:String}" in clause and "(namespace = {ls_t0:String})" in clause
+        assert bound == {"ls_t0": _q().namespace}
 
 
 @pytest.mark.asyncio
@@ -398,7 +423,9 @@ async def test_semantic_mode_orders_by_bare_cosine() -> None:
     # pinned per request).
     await vector_search(_q(search_mode="semantic", key_axis=True), ch=ch)
     sql, _ = ch.query_all_calls[0]
-    assert "cosineDistance(e.embedding, {q:Array(Float32)}) AS value_distance" in sql
+    assert (
+        "cosineDistance(e.embedding, {q:Array(Float32)} AS query_vector) AS value_distance" in sql
+    )
     assert "ORDER BY value_distance ASC" in sql
     assert "ORDER BY distance ASC" not in sql
     assert "least(" in sql
@@ -437,6 +464,7 @@ async def test_vector_search_trace_exposes_entity_boost_and_rank_score() -> None
                 "entity_boost": 0.5,
                 "rank_score": 1.62,
                 "version": 7,
+                "content_sha256": "c" * 64,
                 "agent": "a",
                 "user_id": "u",
                 "session_id": "s",
@@ -450,15 +478,33 @@ async def test_vector_search_trace_exposes_entity_boost_and_rank_score() -> None
     assert h.entity_boost == 0.5
     assert h.rank_score == 1.62
     # What the Postgres authority's check reads (`trace._served`).
-    assert (h.version, h.identity) == (7, ("a", "u", "s"))
+    assert (h.version, h.content_sha256, h.identity) == (7, "c" * 64, ("a", "u", "s"))
     sql = " ".join(ch.query_all_calls[0][0].split())
-    for column in ("agent", "user_id", "session_id"):
+    for column in ("version", "content_sha256", "agent", "user_id", "session_id"):
         assert f"e.{column} AS {column}" in sql
 
 
 @pytest.mark.asyncio
-async def test_include_top_n_unmatched_fetches_recency_pool() -> None:
-    """include_top_n_unmatched adds a bounded fallback pool after primary miss."""
+@pytest.mark.parametrize(
+    ("asked", "order"),
+    [
+        (
+            {"search_mode": "rrf"},
+            "ORDER BY reinforcement_count DESC, confidence DESC, freshness DESC",
+        ),
+        ({"search_mode": "semantic"}, "ORDER BY confidence DESC, freshness DESC"),
+        (
+            {"search_mode": "rrf", "personalization": "none"},
+            "ORDER BY confidence DESC, freshness DESC",
+        ),
+    ],
+    ids=["by_use", "semantic_takes_no_priors", "personalization_none_takes_no_priors"],
+)
+async def test_include_top_n_unmatched_fetches_recency_pool(
+    asked: dict[str, str], order: str
+) -> None:
+    """include_top_n_unmatched adds a bounded fallback pool after primary miss, sorted by
+    use first unless the query ranks on relevance alone."""
     ch = StubCH()
     ch.query_all_returns.extend(
         [
@@ -481,14 +527,14 @@ async def test_include_top_n_unmatched_fetches_recency_pool() -> None:
     )
 
     out = await vector_search(
-        _q(query_text="", include_top_n_unmatched=1, search_mode="semantic"),
+        _q(query_text="", include_top_n_unmatched=1, **asked),
         ch=ch,
     )
 
     assert [h.memory_key for h in out] == ["older_but_useful"]
     assert out[0].score_components["unmatched_confidence"] > 0
     unmatched_sql, unmatched_params = ch.query_all_calls[-1]
-    assert "ORDER BY reinforcement_count DESC, confidence DESC, freshness DESC" in unmatched_sql
+    assert order in unmatched_sql
     assert unmatched_params["unmatched_limit"] == 1
 
 
@@ -865,7 +911,7 @@ def _rank_score_expr(sql: str) -> str:
 # query field that makes each one non-trivial.
 _BOOST_FRAGMENTS = {
     "preference (pref_fallback)": "has(e.tags, 'preference')",
-    "entity_boost": "arrayIntersect(e.entities",
+    "entity_boost": "hasAny(e.entities, g)",
     "recency_boost": "0.25 /",
     "confidence prior": "e.confidence",
     "reinforcement_boost": "reinf_cap",
@@ -927,7 +973,7 @@ async def test_bare_ranking_is_noop_for_non_semantic_modes(monkeypatch) -> None:
         await vector_search(q, ch=ch)
         sql, _ = ch.query_all_calls[0]
         expr = _rank_score_expr(sql)
-        assert "arrayIntersect(e.entities" in expr, f"{mode} lost entity_boost"
+        assert "hasAny(e.entities, g)" in expr, f"{mode} lost entity_boost"
         assert "has(e.tags, 'preference')" in expr, f"{mode} lost preference"
         assert "0.25 /" in expr, f"{mode} lost recency_boost"
 
@@ -1042,8 +1088,130 @@ async def test_key_axis_off_never_names_the_key_vector_column() -> None:
     sql, _ = ch.query_all_calls[0]
     assert "memory_key_embedding" not in sql
     assert "least(" not in sql.split("AS distance")[0]
-    assert "cosineDistance(e.embedding, {q:Array(Float32)}) AS distance" in sql
+    assert "value_distance AS distance" in sql
     assert "ORDER BY value_distance ASC" in sql
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode", ["semantic", "hybrid", "bm25_hybrid", "rrf", "graph", "temporal", "lexical", "related"]
+)
+@pytest.mark.parametrize("key_axis", [False, True])
+async def test_the_fact_statement_names_the_query_vector_once(mode: str, key_axis: bool) -> None:
+    """Every mode selects `value_distance`, the one place the vector is named; the key
+    distance and bm25_hybrid's neighbour filter read the aliases."""
+    ch = StubCH()
+    await vector_search(_q(search_mode=mode, key_axis=key_axis, query_text="deploy"), ch=ch)
+    sql = next(s for s, _ in ch.query_all_calls if "{internal_limit:UInt32}" in s)
+    assert sql.count("{q:Array(Float32)}") == 1
+    assert "AS value_distance," in sql
+    assert sql.count("cosineDistance(") == (2 if key_axis else 1)
+    if mode == "bm25_hybrid":
+        assert "OR value_distance < 0.6)" in sql
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key_axis", [False, True])
+async def test_in_a_large_namespace_bm25_hybrid_asks_its_neighbour_test_of_the_nearest_rows(
+    monkeypatch: pytest.MonkeyPatch, codes_first_reads: None, key_axis: bool
+) -> None:
+    """A distance in the fact read's WHERE is the exact distance of every row of the scope,
+    so the read takes nothing from the codes. A search that reads whole a namespace past
+    `memory_search_bm25_codes_min_rows`, on a codes-first read, asks "within 0.6" of the
+    nearest rows, which the codes serve; every other search keeps the distance in the
+    WHERE."""
+    from server.core.vectors import codes_state, patch_parts
+    from server.memory.app import scan_ceiling
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "memory_search_bm25_codes_min_rows", 10)
+    coded = {f"{patch_parts.TABLE}.embedding"}
+    codes_state.set_coded(coded)
+
+    async def statement(vector_rows: int, mode: str = "bm25_hybrid", **narrowed: Any) -> str:
+        filters = {"agent": "*", **narrowed}
+        q = _q(search_mode=mode, key_axis=key_axis, query_text="deploy", **filters)
+        scan_ceiling._keep((q.org, q.namespace), vector_rows)
+        ch = StubCH()
+        await vector_search(q, ch=ch)
+        sql = next(s for s, _ in ch.query_all_calls if "{internal_limit:UInt32}" in s)
+        lines = [ln for ln in sql.splitlines() if not ln.lstrip().startswith("--")]
+        return " ".join(" ".join(lines).split())
+
+    cut = " ORDER BY value_distance ASC LIMIT {internal_limit:UInt32} SETTINGS "
+    in_where = await statement(10)  # at the bound, not past it
+    read, tail = in_where.split(cut)
+    assert read.endswith(
+        "OR hasAnyTokens(e.content_excerpt_lemma, {query_lemma_tokens:Array(String)}) "
+        "OR value_distance < 0.6)"
+    )
+    assert tail.startswith(
+        "merge_tree_min_rows_for_concurrent_read = "
+        f"{settings.vector_scan_concurrent_read_min_rows}, "
+        "vector_search_index_fetch_multiplier = "
+    )
+    assert in_where.count("{q:Array(Float32)}") == 1
+
+    # past it: the statement is that one with the distance test replaced by a set, the
+    # rows within 0.6 among the scope's nearest LIMIT rows
+    past = await statement(11)
+    scope, predicate = read.split(" WHERE ", 1)[1].rsplit(" AND (hasAnyTokens(", 1)
+    nearest = (
+        "(e.agent, e.user_id, e.session_id, e.memory_key) IN ( "
+        "SELECT agent, user_id, session_id, memory_key FROM ( "
+        "SELECT e.agent AS agent, e.user_id AS user_id, e.session_id AS session_id, "
+        "e.memory_key AS memory_key, "
+        "cosineDistance(e.embedding, query_vector) AS value_distance "
+        "FROM loom.memory_embeddings AS e FINAL "
+        "PREWHERE e.org = {org:String} AND e.namespace IN {lk_n:Array(String)} AND e.scope = {scope:String} "
+        f"WHERE {scope} "
+        "ORDER BY value_distance ASC LIMIT {internal_limit:UInt32} ) "
+        "WHERE value_distance < 0.6)"
+    )
+    assert "hasAnyTokens(" not in scope and "value_distance" not in scope
+    assert past == in_where.replace("OR value_distance < 0.6)", f"OR {nearest})")
+    # the inner read names the vector the outer statement bound: one copy of it
+    assert past != in_where and past.count("{q:Array(Float32)}") == 1
+
+    # a search narrowed to an agent, a user or a session reads its own rows
+    for narrowed in ({"agent": "bot"}, {"user_id": "u"}, {"session_id": "s"}):
+        assert await statement(11, **narrowed) == await statement(10, **narrowed)
+    # a search at another time ranks the heads of then, not the namespace
+    then = {"as_of_set": ("SELECT 1", {})}
+    assert await statement(11, **then) == await statement(10, **then)
+    # the other modes' fact reads test no distance, and ask for no count of the namespace
+    for mode in ("semantic", "hybrid", "rrf"):
+        assert await statement(11, mode) == await statement(10, mode)
+        scan_ceiling.reset()
+        other = _q(search_mode=mode, agent="*", query_text="deploy")
+        await vector_search(other, ch=StubCH())
+        # no count runs, and none ran: a finished one, failed too, is kept
+        assert not scan_ceiling._refreshing
+        assert scan_ceiling._counts.get((other.org, other.namespace)) is None
+    # the bound at 0 is off
+    monkeypatch.setattr(settings, "memory_search_bm25_codes_min_rows", 0)
+    assert await statement(11) == in_where
+    monkeypatch.setattr(settings, "memory_search_bm25_codes_min_rows", 10)
+    # a column that carries no codes, or one never read: the flag serves nothing there
+    for reading in (set(), None):
+        codes_state.set_coded(reading)
+        assert await statement(11) == in_where
+    codes_state.set_coded(coded)
+    # a patch part on the table under the pinned mode: ClickHouse skips the codes there
+    monkeypatch.setattr(settings, "memory_search_fact_codes_first", "on")
+    patch_parts.set_reading(1)
+    assert await statement(11) == in_where
+    patch_parts.set_reading(0)
+    assert await statement(11) == past
+    # an exact read, whose sort computes every row's distance either way
+    monkeypatch.setattr(settings, "vector_search_quantized_codes", False)
+    exact = await statement(11)
+    assert exact.split(cut)[0] == in_where.split(cut)[0]
+    assert exact.split(cut)[1].startswith(
+        "merge_tree_min_rows_for_concurrent_read = "
+        f"{settings.vector_scan_concurrent_read_min_rows}, "
+        "query_plan_direct_read_from_text_index = 0"
+    )
 
 
 @pytest.mark.asyncio
@@ -1121,22 +1289,22 @@ async def test_graph_mode_structural_boosts_ride_under_the_prior_cap() -> None:
     sql, params = ch.query_all_calls[0]
     expr = _rank_score_expr(sql)
     assert "least({prior_cap:Float32}, (" in expr
-    assert "arrayIntersect(e.entities" in expr and "triple_keys" in expr
+    assert "hasAny(e.entities, g)" in expr and "triple_keys" in expr
     assert params["prior_cap"] == 0.08
-    # the query-entity boost (0.5 × overlap with {ents}) is INSIDE the capped
-    # group, not a free term beside cosine.
+    # the query-entity boost (0.5 × the share of {ent_groups} a row names) is INSIDE
+    # the capped group, not a free term beside cosine.
     inside = expr[expr.index("least({prior_cap:Float32}, (") :]
     inside = inside[: inside.index("+ if(has(e.tags")] if "+ if(has(e.tags" in inside else inside
-    assert "{ents:Array(String)}" in inside
+    assert "{ent_groups:Array(Array(String))}" in inside
     head = expr[: expr.index("least({prior_cap:Float32}, (")]
-    assert "{ents:Array(String)}" not in head
+    assert "{ent_groups:Array(Array(String))}" not in head
 
     ch2 = StubCH()
     ch2.query_all_returns.append([])
     await vector_search(dataclasses.replace(base, prior_cap=0.0), ch=ch2)
     sql2, _ = ch2.query_all_calls[0]
     assert "least({prior_cap:Float32}, (" not in _rank_score_expr(sql2)
-    assert "arrayIntersect(e.entities" in _rank_score_expr(sql2)
+    assert "hasAny(e.entities, g)" in _rank_score_expr(sql2)
 
 
 @pytest.mark.asyncio

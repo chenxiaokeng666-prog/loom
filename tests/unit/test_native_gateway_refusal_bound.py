@@ -31,11 +31,18 @@ class RefusalBody(httpx.AsyncByteStream):
                 self.cancelled = True
         if self.kind == "success":
             self.chunks += 1
-            answer = {
-                "choices": [{"delta": {"content": "answer"}, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
-            }
-            yield b"data: " + json.dumps(answer).encode() + b"\n\ndata: [DONE]\n\n"
+            # The OpenAI provider's Responses API events, in one chunk.
+            frames = [
+                {"type": "response.output_text.delta", "output_index": 0, "delta": "answer"},
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "status": "completed",
+                        "usage": {"input_tokens": 1, "output_tokens": 1},
+                    },
+                },
+            ]
+            yield b"".join(b"data: " + json.dumps(f).encode() + b"\n\n" for f in frames)
         elif self.kind == "oversized":
             for _ in range(8):
                 self.chunks += 1
@@ -84,8 +91,8 @@ async def native_response(monkeypatch: pytest.MonkeyPatch, body: RefusalBody) ->
     )
     monkeypatch.setattr(agent_http, "get_model_client", _http.get_model_client)
 
-    async def request(*_: object) -> tuple[str, dict, dict]:
-        return "https://gateway.example/v1/chat/completions", {"X-Agent": "test"}, {"model": "m"}
+    async def request(*_: object) -> tuple[str, dict, dict, list]:
+        return "https://gateway.example/v1/responses", {"X-Agent": "test"}, {"model": "m"}, []
 
     monkeypatch.setattr(agent_http.HTTPAgentModel, "_request", request)
     try:
@@ -146,3 +153,45 @@ def test_native_short_identity_wait_is_never_replayed(
     assert deferred.value.to_detail()["retry_after_s"] == 1
     assert body.closed and body.chunks == 1
     assert gateway._held
+
+
+def _refused(agent: str) -> httpx.Response:
+    request = httpx.Request(
+        "POST",
+        "https://gateway.example/v1/chat/completions",
+        headers={"X-Agent": agent},
+        json={"model": "m"},
+    )
+    return httpx.Response(403, request=request)
+
+
+def test_a_released_hold_lets_the_identitys_next_call_out(
+    gateway_settings: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hold lives until its own end; `_release` drops it, and the identity goes once
+    its last route is released."""
+    import time
+
+    now = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(settings, "inference_refusal_cooldown_seconds", 30.0)
+    response = _refused("a")
+    gateway._hold(response, {"code": "agent_denied"}, wait=False)
+    identity = gateway.identity_of(response.request.headers)
+    assert identity in gateway._held
+    gateway._release(identity, gateway._route(response.request))
+    assert identity not in gateway._held
+    gateway._hold(_refused("b"), {"code": "agent_denied"}, wait=False)
+    now[0] += 30.1  # the hold's end: the entry goes with it
+    assert gateway.identity_of(_refused("b").request.headers) not in gateway._held
+
+
+def test_past_its_cap_the_least_recently_held_identity_goes(
+    gateway_settings: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "inference_refusal_cooldown_seconds", 30.0)
+    monkeypatch.setattr(gateway._held, "_maxsize", 2)
+    for agent in ("a", "b", "c"):
+        gateway._hold(_refused(agent), {"code": "agent_denied"}, wait=False)
+    held = [gateway.identity_of(_refused(a).request.headers) in gateway._held for a in "abc"]
+    assert held == [False, True, True]

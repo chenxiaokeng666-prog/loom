@@ -3,9 +3,16 @@ digests behind a namespace, as portable rows."""
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from typing import Annotated
 
+from pydantic import BaseModel, Field, model_validator
+
+from server.core.content_tag import CONTENT
+from server.core.read_envelope import AudienceEcho, AudienceInput
 from server.memory.domain.okf_evidence import IMPORT_MAX_ITEMS
+from server.operations.arguments import PerItemInput
+from server.operations.base import LEDGER_WITHHELD
+from server.operations.reply_shape import ReplyResume
 
 
 class EvidenceChunk(BaseModel):
@@ -19,7 +26,7 @@ class EvidenceChunk(BaseModel):
     user_id: str = "-"
     parent_memory_key: str = ""
     # memory_chunk_sources links: the memory keys this chunk is evidence for.
-    memory_keys: list[str] = Field(default_factory=list)
+    memory_keys: list[str] = Field(default_factory=list, fail_fast=True)
     line_start: int = 0
     line_end: int = 0
     created_at: str = ""
@@ -28,28 +35,29 @@ class EvidenceChunk(BaseModel):
 
 class EvidenceDigest(BaseModel):
     session_id: str
-    summary_text: str
+    summary_text: Annotated[str, CONTENT]
     agent: str = "-"
     user_id: str = "-"
-    key_facts: list[str] = Field(default_factory=list)
-    derived_from: list[str] = Field(default_factory=list)
+    key_facts: Annotated[list[str], CONTENT] = Field(default_factory=list, fail_fast=True)
+    derived_from: list[str] = Field(default_factory=list, fail_fast=True)
     valid_at: str = ""
     created_at: str = ""
 
 
 class EvidenceEdge(BaseModel):
-    """One live `loom.operator_edges` row: a typed link the
-    bundle writes as `relates_to` and the importer re-creates with memory.link."""
+    """One live typed link of `loom.operator_edges`, once whichever authors hold it: the
+    bundle writes it as `relates_to` and the importer re-creates it with memory.link. Under
+    `own` it is the caller's row of the link, with that row's fields."""
 
     from_key: str
     to_key: str
     relation: str
     confidence: float = 1.0
-    explanation: str = ""
+    explanation: Annotated[str, CONTENT] = ""
     created_at: str = ""
 
 
-class MemoryExportEvidenceInput(BaseModel):
+class MemoryExportEvidenceInput(ReplyResume, PerItemInput, AudienceInput):
     org: str
     namespace: str
     # `edges` pages the namespace's live operator_edges.
@@ -61,9 +69,19 @@ class MemoryExportEvidenceInput(BaseModel):
     # Include high chunks and history-held digests. A digest still needs complete,
     # current, eligible source proof; this flag never overrides that requirement.
     include_high: bool = False
+    # With `kind: edges`: True lists only the links the caller holds a live row of (one
+    # its token's subject authored), each with that row's fields, and leaves out a link
+    # only other authors hold. Default False: every live link, once.
+    own: bool = False
+
+    @model_validator(mode="after")
+    def _own_reads_edges(self) -> MemoryExportEvidenceInput:
+        if self.own and self.kind != "edges":
+            raise ValueError("own lists the caller's typed links: send it with kind edges")
+        return self
 
 
-class MemoryExportEvidenceOutput(BaseModel):
+class MemoryExportEvidenceOutput(AudienceEcho):
     # `kind: chunks`: live chunks ordered by session then chunk index, each with its links.
     chunks: list[EvidenceChunk] = Field(default_factory=list)
     # `kind: digests`: the latest live digest per session, ordered by session id.
@@ -76,6 +94,9 @@ class MemoryExportEvidenceOutput(BaseModel):
     next_cursor: str = ""
     # Chunks or digests of this page left out as 'high' (see `include_high`).
     held_high: int = 0
+    # True when `edges` holds the caller's own rows alone, as `own` asked. An answer
+    # without it lists every author's links.
+    own: bool = False
 
 
 class MemoryImportEvidenceInput(BaseModel):
@@ -86,10 +107,14 @@ class MemoryImportEvidenceInput(BaseModel):
     # Chunks to re-embed and insert (≤256); empty-content or session-less ones are skipped,
     # one that reads as high is inserted without a vector, and a key cut between
     # two calls' chunks is not found.
-    chunks: list[EvidenceChunk] = Field(default_factory=list, max_length=IMPORT_MAX_ITEMS)
+    chunks: Annotated[list[EvidenceChunk], LEDGER_WITHHELD] = Field(
+        default_factory=list, max_length=IMPORT_MAX_ITEMS
+    )
     # Session digests to re-embed and insert (≤256); only exact extractive summaries
     # with complete, currently eligible source proof are written.
-    digests: list[EvidenceDigest] = Field(default_factory=list, max_length=IMPORT_MAX_ITEMS)
+    digests: Annotated[list[EvidenceDigest], LEDGER_WITHHELD] = Field(
+        default_factory=list, max_length=IMPORT_MAX_ITEMS
+    )
     # Stamped into memory_chunks.source_url when the chunk carries none.
     source_trace: str = Field(default="okf-import", max_length=512)
 
@@ -114,3 +139,11 @@ class MemoryImportEvidenceOutput(BaseModel):
     # long for its regexes; sent in a smaller request they are checked, unless one is
     # too long alone, which must be shortened.
     unchecked: int = 0
+    # Chunks left out because they hold a text a previous deletion refuses, each as
+    # `session_id:chunk_index` and counted in `skipped`; two sent chunks can share an id,
+    # which is listed once for each one left out.
+    forgotten_chunks: list[str] = Field(default_factory=list)
+    # Digests left out because they hold a text a previous deletion refuses, each as its
+    # `session_id` and counted in `skipped`; two sent digests can share a session id, which
+    # is listed once for each one left out.
+    forgotten_digests: list[str] = Field(default_factory=list)

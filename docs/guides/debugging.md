@@ -20,12 +20,12 @@ flowchart TD
 
 Every HTTP response carries:
 
-| Header                            | Meaning                                                                                                                                                                                  |
-| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `X-Request-Id`                    | The request's id. Send your own (1 to 64 letters, digits, `.`, `_` or `-`) and Loom echoes it, so your log and Loom's rows share one key; any other value is replaced by a generated id. |
-| `X-Trace-Id`                      | The OpenTelemetry trace id of the request's span tree.                                                                                                                                   |
-| `Server-Timing`                   | `app` (handler time) and `ch` (ClickHouse time, statement count, bytes read) on success.                                                                                                 |
-| `X-Loom-Hint`, `X-Loom-Hint-Code` | The mentor's hint for this call, when it has one; the SDKs log it.                                                                                                                       |
+| Header                            | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `X-Request-Id`                    | The request's id. Send your own (1 to 64 letters, digits, `.`, `_` or `-`) and Loom echoes it, so your log and Loom's rows share one key; any other value is replaced by a generated id.                                                                                                                                                                                                                                                   |
+| `X-Trace-Id`                      | The OpenTelemetry trace id of the request's span tree.                                                                                                                                                                                                                                                                                                                                                                                     |
+| `Server-Timing`                   | `app` (the request's time from the outermost ASGI layer), `handler` (the handler's part of it, with the restricted-access audit row written after the handler) and `provider` (its waits on model providers and live sources, which its budget leaves out of `app`) on success, with `ch` (ClickHouse time, statement count, bytes read) and `pg` (pooled Postgres time and statement count) for a request that reads the whole namespace. |
+| `X-Loom-Hint`, `X-Loom-Hint-Code` | The mentor's hint for this call, when it has one; the SDKs log it.                                                                                                                                                                                                                                                                                                                                                                         |
 
 ```bash
 curl -si "$LOOM_BASE_URL/v1/memory.search" -H "Authorization: Bearer $LOOM_API_KEY" \
@@ -34,9 +34,22 @@ curl -si "$LOOM_BASE_URL/v1/memory.search" -H "Authorization: Bearer $LOOM_API_K
   | grep -iE '^(x-request-id|x-trace-id|server-timing)'
 ```
 
-`Server-Timing` often answers "why was it slow". A large `ch` duration or byte count
-points at the query. A large `app` with a small `ch` points at a provider call
-(embedding, rerank, LLM).
+`Server-Timing` often answers "why was it slow". A large `ch` duration or byte count points
+at the query. A large `pg` duration or statement count points at the Postgres statements: a
+row lock, a long commit, many round trips ([how `pg` is
+counted](../architecture/storage-authority.md#pooled-connections)); the ledger row's
+`out_pg_wait_ms` is the time getting a pooled connection, opening one included. An `app`
+much larger than `handler` points at the time before the handler: a busy event loop
+(`loom.event_loop.lag_ms`), the body read or a gate's read. A large `provider` is the model
+calls (embedding, rerank, LLM), which count in `app` but not against the budget. A large
+`handler` with a small `provider`, `ch` and `pg` points at the local embedder's inference,
+which runs in Loom's process, or at a Postgres connection outside the pool, such as a source
+write waiting for its source's lock. A call over MCP gets no header, and a request that
+reads below the whole namespace (a token pinned to a user, or an `own_user` or
+`own_session`
+[read scope](../concepts/identities-and-namespaces.md#read-scope-inside-a-namespace)) gets
+no `ch` or `pg` part; every request's ledger row carries the same figures as
+`out_provider_wait_ms`, `out_ch_*`, `out_pg_statements` and `out_pg_elapsed_ms`.
 
 ## 2. Join the request across systems
 
@@ -67,8 +80,10 @@ Spans go to `default.otel_traces` (in `LOOM_CLICKSTACK_DATABASE` when it is set)
 [Langfuse](../features/integrations/langfuse.md).
 
 > **Note:** the ledger never stores query text. `loom.agent_events` replaces every
-> free-text argument with a `sha256:<16 hex>/<length>` shape. To see what was asked, use
-> the search trace log below or your own client log.
+> free-text argument with a `sha256:<16 hex>/<length>` shape, and keeps only the length,
+> under `_withheld`, of a document's text, a memory value or a text that reads as high
+> ([security](../architecture/security.md#secrets)). To see what was asked, use the search
+> trace log below or your own client log.
 
 ## 3. Explain a search answer
 
@@ -76,7 +91,9 @@ Spans go to `default.otel_traces` (in `LOOM_CLICKSTACK_DATABASE` when it is set)
 to each served hit: the ranking signals and, after a reranker, its move (`rerank_from`,
 `rerank_pos`, `rerank_delta`) and, when the reranker changed the order, its own fused score
 (`rank_score_pre_rerank`). A row moved down because its linked code changed carries the
-places it moved (`code_changed_places`).
+places it moved (`code_changed_places`). A key's newest row served in the place of a
+better-ranked row of that key carries `newest_of_key` and, in `newest_of_key_lift`, how
+far the place's score is above its own.
 
 ```python
 out = await agent.call("memory.search", {"query": "refund window", "explain": True})
@@ -106,8 +123,9 @@ alone (no fusion, assembly or reranker), returning, per hit, `similarity`, `dist
 | `pending_extraction`                      | Deferred `set_from_messages` batches not yet extracted; above 0, an empty answer is not proof of absence.                                  |
 | `namespaces_searched`, `candidates_total` | Whether the search reached the namespaces and rows you expected.                                                                           |
 
-`calibration.get` shows the thresholds in effect for a namespace and which tier
-(namespace, cluster, scalar) produced them.
+`calibration.get` shows the thresholds calibration gives a namespace and which tier
+(namespace, cluster, scalar) produced them; a search's `min_similarity`, or the
+namespace's default for it, outranks the noise floor shown.
 [Retrieval and ranking](../concepts/retrieval-and-ranking.md) explains each term.
 
 **What did an agent search, over time?** Needs `LOOM_SEARCH_TRACE_LOG_ENABLED=true`
@@ -142,6 +160,9 @@ SELECT request_id, trace_id, operation, latency_ms, response_tokens,
        args['out_lesson_chars'] AS lesson_chars,
        args['out_lesson_rows_omitted'] AS omitted_lessons,
        args['out_ch_elapsed_ms'] AS ch_ms,
+       args['out_ch_refused'] AS ch_refused,
+       args['out_ch_share_wait_ms'] AS share_wait_ms,
+       args['out_ch_share_peak'] AS share_peak,
        args['out_stage_ms'] AS stages
 FROM loom.agent_events
 WHERE org = 'acme' AND namespace = 'repository'
@@ -195,7 +216,7 @@ retrieval. Successful delivery does not establish relevance or correct use.
 - **The audit trail.** `audit.list(event_type=, since=)` reads `loom.audit_log`: who
   changed what, with a per-row content hash. Every write that creates or changes memory
   leaves a hash-only row ([audit](../features/observability/audit.md)).
-- **A run's view.** `run.get(run_id)` returns what a run recalled (`recalled_keys`), what
+- **A run's view.** `run.get(run_id)` returns what a run was served (`recalled_keys`), what
   it wrote, its turns and its cost ([trace and resume](trace-and-resume.md)).
 
 ## Related

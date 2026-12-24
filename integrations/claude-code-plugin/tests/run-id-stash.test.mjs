@@ -10,7 +10,15 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { appendRecalledStash, readRunState, recalledStashPath, sessionRunId, writeRunBegun } from "../lib/run-hook.mjs";
+import {
+  appendRecalledStash,
+  keepRunBegin,
+  readRunState,
+  recalledStashPath,
+  sessionRunId,
+  writeRunBegun,
+} from "../lib/run-hook.mjs";
+import { appendChecks } from "../lib/run-checks.mjs";
 import { STALE_STATE_MS, sessionStatePath, sweepStaleStateFiles, writeJsonFile } from "../lib/tmp-state.mjs";
 import { recallBody } from "../lib/prompt-recall.mjs";
 import { sessionMemoryBody } from "../lib/session-memory.mjs";
@@ -23,10 +31,10 @@ function freshTmp() {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "loom-runid-")));
 }
 
-function runHook(event, payload, { tmp, url }) {
+function runHook(event, payload, { tmp, url, args = [], env = {} }) {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [HOOK, event], {
-      env: hostEnv({ PATH: process.env.PATH, HOME: tmp, TMPDIR: tmp, LOOM_BASE_URL: url, LOOM_API_KEY: "t" }),
+    const child = spawn(process.execPath, [HOOK, event, ...args], {
+      env: hostEnv({ PATH: process.env.PATH, HOME: tmp, TMPDIR: tmp, LOOM_BASE_URL: url, LOOM_API_KEY: "t", ...env }),
       stdio: ["pipe", "ignore", "ignore"],
     });
     child.on("close", resolve);
@@ -34,8 +42,8 @@ function runHook(event, payload, { tmp, url }) {
   });
 }
 
-// A fake server: run.begin answers `beginRunId` after `delayMs`, calling
-// `onBegin` when it arrives; every request is recorded.
+// A fake server: run.begin calls `onBegin` when it arrives, awaits what it
+// returns, and answers `beginRunId` after `delayMs`; every request is recorded.
 async function withServer(
   { beginRunId, delayMs = 0, beginStatus = 200, firstBeginDelayMs = 0, completeDelayMs = 0, onBegin },
   fn,
@@ -47,15 +55,15 @@ async function withServer(
     req.on("data", (c) => {
       raw += c;
     });
-    req.on("end", () => {
+    req.on("end", async () => {
       const entry = { url: req.url, body: raw ? JSON.parse(raw) : {}, at: Date.now() };
       seen.push(entry);
       res.on("close", () => {
         entry.closedAt = Date.now();
       });
-      if (onBegin && req.url.endsWith("/run.begin")) onBegin();
       const answer = req.url.endsWith("/run.begin") ? { run_id: beginRunId } : {};
       const first = req.url.endsWith("/run.begin") && begins++ === 0;
+      if (req.url.endsWith("/run.begin")) await onBegin?.();
       setTimeout(
         () => {
           if (req.url.endsWith("/run.begin")) res.statusCode = beginStatus;
@@ -161,14 +169,25 @@ test("a begin answered after SessionEnd closed the run does not mark it begun ag
 test("a begin answered after a SessionEnd that got no answer does not mark the run begun", async () => {
   const tmp = freshTmp();
   const payload = { session_id: "s4c", cwd: tmp, prompt: "p" };
+  // As under Claude Code: the hook kept the begin, and a detached copy on a job file asks it,
+  // with a bound the session's end is well inside.
+  keepRunBegin(payload, () => scope, { tmp });
+  const detached = { args: ["-", "job.json"], env: { LOOM_HOOK_TIMEOUT_MS: "60000" } };
   let asked;
+  let ended;
   const firstBegin = new Promise((resolve) => (asked = resolve));
-  // The prompt's begin is answered at 1,300 ms, inside its own bound. The session ends
-  // meanwhile: its begin, capped at 400 ms, has given up by then, so it closes nothing.
-  await withServer({ beginRunId: "0a1b2c3d", delayMs: 1300, onBegin: () => asked() }, async (url, seen) => {
-    const prompt = runHook("UserPromptSubmit", payload, { tmp, url });
+  const sessionEnd = new Promise((resolve) => (ended = resolve));
+  // No begin is answered before the session has ended: SessionEnd's own, capped at 400 ms,
+  // has given up by then, so it closes nothing.
+  const onBegin = () => {
+    asked();
+    return sessionEnd;
+  };
+  await withServer({ beginRunId: "0a1b2c3d", onBegin }, async (url, seen) => {
+    const prompt = runHook("UserPromptSubmit", payload, { tmp, url, ...detached });
     await firstBegin;
     await runHook("SessionEnd", { ...payload, reason: "exit" }, { tmp, url });
+    ended();
     await prompt;
     assert.equal(seen.filter((r) => r.url.endsWith("/run.complete")).length, 0, "nothing was closed");
   });
@@ -284,76 +303,91 @@ test("a run whose begin is asked again at SessionEnd closes with the keys the se
   });
 });
 
+/** loom-run's SessionEnd for the session `sid`, whose begin was asked with no
+ *  answer, on a clock that only the fake requests and the close's preparation
+ *  move: run.begin takes 200 ms, writing the closed run's state
+ *  `preparationMs` and each run.complete `closeMs`. A run.complete with checks
+ *  is refused for the run's limit of check ids when `refuseChecks`. Each
+ *  request's op, timeout bound, start and whether it carried checks. */
+async function sessionEndOnClock(tmp, sid, { preparationMs = 0, closeMs = 0, refuseChecks = false } = {}) {
+  withTmpdir(tmp, () =>
+    writeJsonFile(sessionStatePath("run", sid), {
+      attempted: true,
+      body: { run_id: `cc-${sid}`, goal: "test", user_request: "test" },
+    }),
+  );
+  const script = `
+    import fs from "node:fs";
+    import http from "node:http";
+    import { Readable } from "node:stream";
+    let now = 0;
+    let bound;
+    let prepared = false;
+    const requests = [];
+    const write = fs.writeSync;
+    fs.writeSync = (file, value, ...options) => {
+      if (value === '{"run_id":"r-budget"}') {
+        now += ${preparationMs};
+        prepared = true;
+      }
+      return write(file, value, ...options);
+    };
+    Date.now = () => now;
+    AbortSignal.timeout = (ms) => {
+      bound = ms;
+      return new AbortController().signal;
+    };
+    const limit = { detail: { code: "RUN_CHECKS_LIMIT", message: "past 2000", limit: 2000, held: 2000 } };
+    http.request = (url, options, answered) => {
+      const op = String(url).split("/").at(-1);
+      const end = (sent) => {
+        const checks = "checks" in JSON.parse(String(sent || "{}"));
+        requests.push({ op, bound, at: now, checks });
+        if (op === "run.begin") now += 200;
+        if (op === "run.complete") now += ${closeMs};
+        const refused = ${refuseChecks} && op === "run.complete" && checks;
+        const body = Buffer.from(JSON.stringify(refused ? limit : { run_id: "r-budget" }));
+        answered(Object.assign(Readable.from([body]), { statusCode: refused ? 409 : 200, headers: {} }));
+      };
+      return { on() {}, destroy() {}, end };
+    };
+    process.on("exit", () => fs.writeSync(1, JSON.stringify({ requests, now, prepared })));
+    process.argv = [process.execPath, ${JSON.stringify(HOOK)}, "SessionEnd"];
+    await import(${JSON.stringify(pathToFileURL(HOOK).href)});
+  `;
+  const result = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--input-type=module", "--eval", script], {
+      env: hostEnv({
+        PATH: process.env.PATH,
+        HOME: tmp,
+        TMPDIR: tmp,
+        LOOM_BASE_URL: "http://127.0.0.1:1",
+        LOOM_API_KEY: "t",
+      }),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (part) => {
+      out += part;
+    });
+    child.stderr.on("data", (part) => {
+      err += part;
+    });
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, out, err }));
+    child.stdin.end(JSON.stringify({ session_id: sid, cwd: tmp, reason: "exit" }));
+  });
+  assert.equal(result.code, 0, result.err);
+  return JSON.parse(result.out);
+}
+
 test("close admission deducts preparation from the shared deadline", async (t) => {
   for (const preparationMs of [0, 650, 750]) {
     await t.test(`preparation ${preparationMs} ms`, async () => {
-      const tmp = freshTmp();
-      withTmpdir(tmp, () =>
-        writeJsonFile(sessionStatePath("run", "budget"), {
-          attempted: true,
-          body: { run_id: "cc-budget", goal: "test", user_request: "test" },
-        }),
-      );
-      const script = `
-        import fs from "node:fs";
-        import http from "node:http";
-        import { Readable } from "node:stream";
-        let now = 0;
-        let bound;
-        let prepared = false;
-        const requests = [];
-        const write = fs.writeSync;
-        fs.writeSync = (file, value, ...options) => {
-          if (value === '{"run_id":"r-budget"}') {
-            now += ${preparationMs};
-            prepared = true;
-          }
-          return write(file, value, ...options);
-        };
-        Date.now = () => now;
-        AbortSignal.timeout = (ms) => {
-          bound = ms;
-          return new AbortController().signal;
-        };
-        http.request = (url, options, answered) => {
-          const op = String(url).split("/").at(-1);
-          requests.push({ op, bound, at: now });
-          if (op === "run.begin") now += 200;
-          const body = Buffer.from('{"run_id":"r-budget"}');
-          const answer = Object.assign(Readable.from([body]), { statusCode: 200, headers: {} });
-          return { on() {}, destroy() {}, end: () => answered(answer) };
-        };
-        process.on("exit", () => fs.writeSync(1, JSON.stringify({ requests, now, prepared })));
-        process.argv = [process.execPath, ${JSON.stringify(HOOK)}, "SessionEnd"];
-        await import(${JSON.stringify(pathToFileURL(HOOK).href)});
-      `;
-      const result = await new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, ["--input-type=module", "--eval", script], {
-          env: hostEnv({
-            PATH: process.env.PATH,
-            HOME: tmp,
-            TMPDIR: tmp,
-            LOOM_BASE_URL: "http://127.0.0.1:1",
-            LOOM_API_KEY: "t",
-          }),
-          stdio: ["pipe", "pipe", "pipe"],
-        });
-        let out = "";
-        let err = "";
-        child.stdout.on("data", (part) => {
-          out += part;
-        });
-        child.stderr.on("data", (part) => {
-          err += part;
-        });
-        child.on("error", reject);
-        child.on("close", (code) => resolve({ code, out, err }));
-        child.stdin.end(JSON.stringify({ session_id: "budget", cwd: tmp, reason: "exit" }));
-      });
-      assert.equal(result.code, 0, result.err);
-      const observed = JSON.parse(result.out);
+      const observed = await sessionEndOnClock(freshTmp(), "budget", { preparationMs });
       assert.equal(observed.prepared, true, "the clock advances at close preparation");
-      assert.deepEqual(observed.requests[0], { op: "run.begin", bound: 400, at: 0 });
+      assert.deepEqual(observed.requests[0], { op: "run.begin", bound: 400, at: 0, checks: false });
       const closes = observed.requests.filter((request) => request.op === "run.complete");
       if (preparationMs >= 700) {
         assert.deepEqual(closes, [], "an expired budget admits no close request");
@@ -362,6 +396,23 @@ test("close admission deducts preparation from the shared deadline", async (t) =
         assert.ok(closes[0].bound > 0);
         assert.ok(closes[0].at + closes[0].bound <= 900, "preparation cannot extend the shared deadline");
       }
+    });
+  }
+});
+
+test("a close the check limit refuses goes again only inside the shared deadline", async (t) => {
+  for (const closeMs of [300, 750]) {
+    await t.test(`first close ${closeMs} ms`, async () => {
+      const tmp = freshTmp();
+      const check = { check_id: "toolu_1:0", name: "pytest", result: "fail", ran_at: new Date().toISOString() };
+      appendChecks("limit", [check], { tmp });
+      const observed = await sessionEndOnClock(tmp, "limit", { closeMs, refuseChecks: true });
+      const closes = observed.requests.filter((request) => request.op === "run.complete");
+      assert.deepEqual(
+        closes.map((close) => close.checks),
+        closeMs < 700 ? [true, false] : [true],
+      );
+      for (const close of closes) assert.ok(close.bound > 0 && close.at + close.bound <= 900, JSON.stringify(close));
     });
   }
 });

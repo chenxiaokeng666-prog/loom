@@ -9,6 +9,7 @@ registry the source of truth: a new `llm_stage("x")`, `@staged("x")` or
 
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
@@ -22,14 +23,93 @@ _PATTERNS = (
 )
 
 
-def stage_literals() -> dict[str, list[str]]:
+# Only these sites use `stage` for a record, a candidate order or a memory's stage: a
+# constructor's keyword, or an assignment to an object's attribute (`hit.stage`).
+_NOT_LLM = {
+    ("last_touched", "server/code/app/why.py"): "CodeBlameRangeInput",
+    ("decided", "server/tasks/app/questions.py"): "DecisionRecordInput",
+    ("proposed", "server/memory/app/decision_extract.py"): "DecisionRecordInput",
+    ("undecided", "server/memory/app/search/guidance.py"): "hit.stage",
+}
+
+
+def _site_stages(node: ast.AST, name: str, site: str) -> set[tuple[int, int, str]]:
+    """Where `node` writes the literal `name` at `site`: the `stage` keyword of a call of the
+    constructor `site`, or the target of `site = "name"` when `site` is an attribute."""
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == site:
+        return {(kw.lineno, kw.col_offset, name) for kw in node.keywords if kw.arg == "stage"}
+    if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)):
+        return set()
+    return {
+        (target.end_lineno, target.end_col_offset - len("stage"), name)
+        for target in node.targets
+        if isinstance(target, ast.Attribute)
+        and isinstance(target.value, ast.Name)
+        and f"{target.value.id}.{target.attr}" == site
+    }
+
+
+def _exempt_sites(text: str, rel: str) -> set[tuple[int, int, str]]:
+    """Positions of exempt sites, so a model call in the same file still counts."""
+    exempt = {name: site for (name, file), site in _NOT_LLM.items() if file == rel}
+    if not exempt:
+        return set()
+    return {
+        found
+        for node in ast.walk(ast.parse(text))
+        for name, site in exempt.items()
+        for found in _site_stages(node, name, site)
+    }
+
+
+def stage_literals(root: Path = ROOT) -> dict[str, list[str]]:
     found: dict[str, list[str]] = {}
-    for path in sorted(ROOT.rglob("*.py")):
+    for path in sorted(root.rglob("*.py")):
         text = path.read_text(encoding="utf-8", errors="replace")
+        rel = str(path.relative_to(root.parent))
+        ignored = _exempt_sites(text, rel)
         for pat in _PATTERNS:
             for m in pat.finditer(text):
-                found.setdefault(m.group(1), []).append(str(path.relative_to(ROOT.parent)))
+                if ignored:
+                    line = text.count("\n", 0, m.start()) + 1
+                    start = text.rfind("\n", 0, m.start()) + 1
+                    if (line, len(text[start : m.start()].encode()), m.group(1)) in ignored:
+                        continue
+                found.setdefault(m.group(1), []).append(rel)
     return found
+
+
+def test_a_decision_stage_does_not_hide_a_model_stage(tmp_path: Path) -> None:
+    target = tmp_path / "server/memory/app/decision_extract.py"
+    target.parent.mkdir(parents=True)
+    target.write_text(
+        'DecisionRecordInput(stage="proposed" if is_pr else value)\n'
+        '_call(stage="proposed")\n'
+        'with llm_stage("proposed"):\n    pass\n'
+    )
+    assert stage_literals(tmp_path / "server") == {
+        "proposed": ["server/memory/app/decision_extract.py"] * 2
+    }
+
+
+def test_a_memory_stage_does_not_hide_a_model_stage(tmp_path: Path) -> None:
+    target = tmp_path / "server/memory/app/search/guidance.py"
+    target.parent.mkdir(parents=True)
+    target.write_text(
+        'hit.stage = "undecided"\n'
+        'row.stage = "undecided"\n'
+        '_call(stage="undecided")\n'
+        'with llm_stage("undecided"):\n    pass\n'
+    )
+    assert stage_literals(tmp_path / "server") == {
+        "undecided": ["server/memory/app/search/guidance.py"] * 3
+    }
+
+
+def test_each_listed_non_llm_literal_is_still_in_its_file() -> None:
+    for (literal, rel), site in _NOT_LLM.items():
+        written = f'{site} = "{literal}"' if "." in site else f'stage="{literal}"'
+        assert written in (ROOT.parent / rel).read_text(), (literal, rel)
 
 
 def test_every_stage_literal_is_registered() -> None:

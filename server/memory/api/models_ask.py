@@ -4,16 +4,28 @@ the memory keys it cites."""
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
     Field,
+    PrivateAttr,
+    SerializerFunctionWrapHandler,
+    model_serializer,
     model_validator,
 )
 
+from server.core.content_tag import CONTENT
+from server.core.read_envelope import AudienceEcho, AudienceInput, Coverage
 from server.memory.api.models_common import _Identity
-from server.memory.api.models_search import SEARCH_BODY_BUDGET_MAX, _MemorySearchHit
+from server.memory.api.models_search import (
+    SEARCH_BODY_BUDGET_MAX,
+    SEARCH_BODY_BUDGET_MIN,
+    _MemorySearchHit,
+)
+from server.operations.arguments import PerItemInput
+from server.operations.base import MCP_HIDDEN
+from server.operations.reply_shape import ReplyChars
 
 # ============================================================
 # memory.ask — grounded synthesis over recalled memories
@@ -36,7 +48,7 @@ class _RecentMessage(BaseModel):
     timestamp: str = Field(default="", max_length=40)
 
 
-class MemoryAskInput(_Identity):
+class MemoryAskInput(_Identity, ReplyChars, PerItemInput, AudienceInput):
     """Ask a question and get a grounded answer synthesized from the caller's
     recalled memories (or, with allow_synthesis=False, just the memories)."""
 
@@ -70,7 +82,9 @@ class MemoryAskInput(_Identity):
     bodies: Literal["full", "excerpt", "none", "unit", "source"] | None = None
     # Token budget for whole bodies on the retrieval leg; None = the
     # memory.search default. Only matters with `bodies` "unit" or "source".
-    body_budget_tokens: int | None = Field(default=None, ge=200, le=SEARCH_BODY_BUDGET_MAX)
+    body_budget_tokens: int | None = Field(
+        default=None, ge=SEARCH_BODY_BUDGET_MIN, le=SEARCH_BODY_BUDGET_MAX
+    )
     # bodies="source": 0 serves the whole linked passage, N an N-character
     # window around the extracted span. Forwarded only when > 0.
     source_span_chars: int = Field(default=0, ge=0, le=20000)
@@ -128,21 +142,20 @@ class MemoryAskInput(_Identity):
     # Same semantics as memory.search.personalization; the retrieval leg of an
     # ask runs with it so the answer can be compared with and without priors.
     personalization: Literal["full", "none"] = "full"
-    # As-of temporal anchor. When set, retrieval is replay-filtered to memories
-    # known by then (coalesce(valid_at, created_at) <= as_of, the same filter
-    # memory.search applies) AND synthesis treats `as_of` as "now" — it reports
-    # the state as of that instant and does not assert events dated after it.
-    # This is what a time-anchored question needs ("status of PR X as of the
-    # 3rd", reproducing a past decision) and it stops a corpus that already
-    # holds later facts from leaking them into an answer about an earlier time.
-    # Unset (the default) = answer from everything known.
+    # Record time: answer from the text that was recorded at that instant, searched as
+    # memory.search searches it with the same field, with a `coverage` block. None =
+    # what is held now.
+    known_as_of: datetime | None = Field(default=None, json_schema_extra=MCP_HIDDEN)
+    # World time: among the versions held at `known_as_of` (now when it is not sent),
+    # answer from those whose content held on that date, and synthesis treats that
+    # date as "now". None = no world-time question.
     as_of: datetime | None = None
-    # Which time axis `as_of` replays: "valid_time" (default) = state true as of
-    # the anchor; "knowledge_time" = only what loom had learned by the anchor
-    # (created_at cutoff, incremental-ingest knowledge-cutoff semantics). Use knowledge_time
-    # for "what did we know at T" — it never grounds on a fact recorded later,
-    # even one backdated to an earlier valid_at.
+    # "knowledge_time" makes `as_of` the record time, as `known_as_of` is; not with
+    # `known_as_of` (422 AS_OF_AMBIGUOUS). No effect when `as_of` is unset.
     as_of_basis: Literal["valid_time", "knowledge_time"] = "valid_time"
+    # With a time field: leave out a memory whose world start was not stated by its
+    # writer (the coverage counts it). Refused without a time field.
+    stated_dates_only: bool = Field(default=False, json_schema_extra=MCP_HIDDEN)
     # Forwarded to the retrieval leg; the retired rows then
     # stay in the synthesis window, each line labelled `[superseded <date>;
     # replaced by <key>]`, so the answer can say what a value was before and
@@ -271,9 +284,26 @@ class MemoryAskInput(_Identity):
     gh_items_fallback: bool | None = None
 
 
-class MemoryAskOutput(BaseModel):
+class MemoryAskOutput(AudienceEcho):
+    @model_serializer(mode="wrap")
+    def _omit_absent_coverage(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # `coverage` only on an answer to a request that sent a time field.
+        data: dict[str, Any] = handler(self)
+        if self.coverage is None:
+            data.pop("coverage", None)
+        if not self.upstream_changed_keys:
+            data.pop("upstream_changed_keys", None)
+        return data
+
+    # Not on the wire: the hits whose passage the knowledge block given to the model
+    # held, for the read receipts (`knowledge_hits` is a count).
+    _knowledge_passages: list[Any] = PrivateAttr(default_factory=list)
+
     # The synthesized answer; empty when the ask abstained or ran retrieval_only.
     answer: str = ""
+    # What an answer for another time covers and what it may leave out; only on an
+    # answer to a request that sent a time field.
+    coverage: Coverage | None = None
     # "record": answered from an exact record (the GitHub-items index or the
     # tracker) instead of LLM synthesis.
     # "precedent": the earlier synthesized answer to this question+shape,
@@ -283,12 +313,23 @@ class MemoryAskOutput(BaseModel):
     )
     # True when retrieval abstained and no record answered: `answer` is empty.
     abstain: bool = False
-    # Carries the retrieval abstain reason, or "budget_capped" when synthesis
-    # was skipped because the namespace is over its cost cap.
+    # Carries the retrieval abstain reason, "budget_capped" when synthesis
+    # was skipped because the namespace is over its cost cap, or "llm_disabled" when
+    # no server-side LLM job runs (LOOM_LLM_PROVIDER=none) and it answered retrieval_only.
     abstain_reason: str = ""
     # Citations: the memory_keys the answer drew on (all recalled keys in
     # retrieval_only mode).
     memory_keys: list[str] = Field(default_factory=list)
+    # The version of each key of `memory_keys`, in the same order, as decimal text: the
+    # version this answer's read receipt records for the row, which can differ from the
+    # `version` its hit in `results` prints. "0" when the answer holds no row version
+    # for the key (cited from a passage of the row, or a row of another namespace).
+    # Send it beside the key in run.complete's `used_versions`.
+    memory_key_versions: list[str] = Field(default_factory=list)
+    # The keys of `memory_keys` whose memory rests on another that changed after it was
+    # written or last confirmed (its hit in `results` has `upstream_changed`); the
+    # synthesis read them as such. Left out when there is none.
+    upstream_changed_keys: list[str] = Field(default_factory=list)
     # The raw retrieved memories, so callers still see the sources.
     results: list[_MemorySearchHit] = Field(default_factory=list)
     # The sessions the cited memories were written under: the `session_id` of every hit
@@ -368,11 +409,11 @@ class MemoryAskOutput(BaseModel):
     # scaffold (option block, "reply with the letter", stamped date) that was
     # split off for the synthesizer. Empty when nothing was
     # split — the common case.
-    retrieval_query: str = ""
+    retrieval_query: Annotated[str, CONTENT] = ""
     # Facet completion: on a count question, the attribute
     # facets pulled (`age`, `location`) and how many in-scope memories they
     # added to the synthesis window beyond similarity retrieval.
-    facets: list[str] = Field(default_factory=list)
+    facets: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # In-scope memories the facet pull added to the window beyond
     # similarity retrieval; 0 when it did not run.
     facet_memories_added: int = 0
@@ -385,7 +426,7 @@ class MemoryAskOutput(BaseModel):
     # (1 + P_entail - P_contradict) / 2, 0 to 1; 0 when the check did not run.
     consistency_score: float = 0.0
     # The cited memory and phrase a contradiction turns on; empty otherwise.
-    consistency_note: str = ""
+    consistency_note: Annotated[str, CONTENT] = ""
     # Identifier chase: hops walked from the question's
     # identifiers through the identifiers the reached memories name, and the
     # memories those hops added to the window. 0 / 0 when the question named
@@ -399,10 +440,10 @@ class MemoryAskOutput(BaseModel):
     # that memory and a one-line note ("question presupposes: ...; [key]
     # records: ..."); the synthesizer was told to hold the trusted fact and
     # correct the premise. Empty when no conflict, no trusted rows, or off.
-    premise_conflict: str = ""
+    premise_conflict: Annotated[str, CONTENT] = ""
     # One line naming the presupposition and what the trusted memory records;
     # empty when no conflict was found.
-    premise_note: str = ""
+    premise_note: Annotated[str, CONTENT] = ""
     # The synthesizer's premise verdict (supported / unsupported / "").
     premise_verdict: str = ""
     # "fired" when the computed attribution note rode
@@ -420,7 +461,7 @@ class MemoryAskOutput(BaseModel):
     deep_fired: bool = False
     # The sub-questions retrieved on their own; empty when the
     # question was retrieved whole.
-    decomposed: list[str] = Field(default_factory=list)
+    decomposed: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # How many sub-questions that was (0 = retrieved whole). The list above is
     # text and never reaches the ledger; this count rides it as
     # out_decomposed_parts, so the arm's firing rate is one GROUP BY away.
@@ -432,7 +473,7 @@ class MemoryAskOutput(BaseModel):
     # superseded row.
     stale_sentences_masked: int = 0
     # Bridge entities the second hop followed.
-    entity_followed: list[str] = Field(default_factory=list)
+    entity_followed: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # Dated raw turns the second synthesis read (0 = no fallback).
     when_evidence_turns: int = 0
     # Sub-question retrievals that raised and were skipped

@@ -26,7 +26,6 @@ import asyncio
 import functools
 import inspect
 import threading
-import time
 import weakref
 from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import Future
@@ -34,6 +33,9 @@ from types import TracebackType
 from typing import Any, Concatenate, ParamSpec, TypeVar
 
 from loom.agent import Agent
+from loom.audience import DEFAULT_MEMBERSHIP_CACHE_S, AudienceCoverage, AudienceScope
+from loom.credentials import StoredLogin
+from loom.machine import MachineLogin
 from loom.retry import RetryPolicy
 from loom.run import _ACTIVE_RUN, RunClient, RunScope
 from loom.session_protection import SessionProtection
@@ -57,8 +59,10 @@ _CLIENT_ATTRS: tuple[str, ...] = (
     "profile",
     "grants",
     "erasure",
+    "instance",
     "cost",
     "audit",
+    "compliance",
     "facts",
     "namespaces",
     "procedure",
@@ -68,10 +72,16 @@ _CLIENT_ATTRS: tuple[str, ...] = (
     # block like every other client; `a.run_scope(...)` is the `with` form.
     "run",
     "tasks",
+    # Questions a run asks a person: `sa.questions.wait(question_id)` blocks.
+    "questions",
     "code",
     "policy",
     "decision",
     "tracker",
+    # Tokens that read as a person: `sa.delegation.token_for(person)` blocks.
+    "delegation",
+    # Named live operations: `sa.live.query(calls=[...])`.
+    "live",
 )
 
 _P = ParamSpec("_P")
@@ -186,6 +196,20 @@ def _blocking(
     return method
 
 
+def _blocking_scope(
+    fn: Callable[Concatenate[RunScope, _P], Awaitable[_R]],
+) -> Callable[Concatenate[SyncRunScope, _P], _R]:
+    """The `RunScope` coroutine method `fn` as a blocking `SyncRunScope` method, run
+    on the agent's loop."""
+
+    @functools.wraps(fn)
+    def method(self: SyncRunScope, /, *args: _P.args, **kwargs: _P.kwargs) -> _R:
+        out: _R = self._owner._run(fn(self, *args, **kwargs))
+        return out
+
+    return method
+
+
 def _proxied(
     fn: Callable[Concatenate[Agent, _P], object],
 ) -> Callable[Concatenate[SyncAgent, _P], Any]:
@@ -225,8 +249,10 @@ class SyncAgent:
     profile: _SyncClientProxy
     grants: _SyncClientProxy
     erasure: _SyncClientProxy
+    instance: _SyncClientProxy
     cost: _SyncClientProxy
     audit: _SyncClientProxy
+    compliance: _SyncClientProxy
     facts: _SyncClientProxy
     namespaces: _SyncClientProxy
     procedure: _SyncClientProxy
@@ -234,10 +260,13 @@ class SyncAgent:
     context: _SyncClientProxy
     run: _SyncClientProxy
     tasks: _SyncClientProxy
+    questions: _SyncClientProxy
     code: _SyncClientProxy
     policy: _SyncClientProxy
     decision: _SyncClientProxy
     tracker: _SyncClientProxy
+    delegation: _SyncClientProxy
+    live: _SyncClientProxy
 
     def __init__(
         self,
@@ -247,7 +276,7 @@ class SyncAgent:
         *,
         base_url: str | None = None,
         api_key: str | None = None,
-        timeout_s: float = 60.0,
+        timeout_s: float | None = None,
         pacing: bool = True,
         coalesce_sets: bool = True,
         ratelimit_max_wait_s: float | None = None,
@@ -258,6 +287,10 @@ class SyncAgent:
         mentor_brief: bool | None = None,
         profile: str | None = None,
         session_protection: SessionProtection | None = None,
+        declare_session_protection: bool = False,
+        auth: StoredLogin | MachineLogin | None = None,
+        audience: str | None = None,
+        membership_cache_s: float = DEFAULT_MEMBERSHIP_CACHE_S,
     ) -> None:
         self._closed = False
         self._close_lock = threading.Lock()
@@ -288,6 +321,10 @@ class SyncAgent:
                     mentor_brief=mentor_brief,
                     profile=profile,
                     session_protection=session_protection,
+                    declare_session_protection=declare_session_protection,
+                    auth=auth,
+                    audience=audience,
+                    membership_cache_s=membership_cache_s,
                 )
 
             self._agent: Agent = self._submit(_build()).result(_CLOSE_TIMEOUT_S)
@@ -300,6 +337,7 @@ class SyncAgent:
             client = getattr(self._agent, name, None)
             if client is not None:
                 setattr(self, name, _SyncClientProxy(self, client))
+        self._membership = _SyncClientProxy(self, self._agent.audience)
 
     # --- identity passthrough (parity with Agent) ----------------------
     @property
@@ -340,6 +378,20 @@ class SyncAgent:
     def mentor_brief(self) -> bool:
         return self._agent.mentor_brief
 
+    @property
+    def coverage(self) -> AudienceCoverage:
+        """See `Agent.coverage`."""
+        return self._agent.coverage
+
+    @property
+    def audience(self) -> _SyncClientProxy:
+        """`Agent.audience`, whose `check_members` blocks."""
+        return self._membership
+
+    def with_audience(self, audience: str) -> AudienceScope:
+        """See `Agent.with_audience`; the `with` block holds in the thread that enters it."""
+        return self._agent.with_audience(audience)
+
     # --- the generic call and the probe (parity with Agent) --
     def identity(self, **scope: Any) -> dict[str, str]:
         """See `Agent.identity`."""
@@ -353,10 +405,14 @@ class SyncAgent:
     probe = _blocking(Agent.probe)
     capabilities = _blocking(Agent.capabilities)
     can_call = _blocking(Agent.can_call)
+    published_only = _blocking(Agent.published_only)
     # A `Session` / `AgentTools` whose coroutine methods block;
     # `with sa.session(...) as s:` flushes on exit.
     session = _proxied(Agent.session)
     tools = _proxied(Agent.tools)
+    # A `Publication` whose writes block; `with sa.publication(...) as pub:` completes it
+    # on a clean exit.
+    publication = _proxied(Agent.publication)
 
     def run_scope(self, **begin_kwargs: Any) -> SyncRunScope:
         """One agent execution as a `with` block — the blocking counterpart
@@ -405,28 +461,50 @@ class SyncAgent:
         self.close(failed=exc_type is not None)
 
 
-class SyncRunScope:
-    """Blocking `with` form of :class:`loom.run.RunScope`.
+class SyncRunScope(RunScope):
+    """Blocking `with` form of :class:`loom.run.RunScope`, and the scope its block holds.
 
     The run is opened and closed on the SyncAgent's loop; the active-run
     ContextVar is set in the *calling* thread, which is the context
     `run_coroutine_threadsafe` copies into every call the thread makes, so
     `memory.set` / `memory.search` / `memory.ask` from that thread stamp the
-    run_id and `ask` credits its cited keys. Yields the underlying RunScope
-    (`used()`, `final_response`, `confidence`, `outcome`, `status`, `completed`)."""
+    run_id and `ask` credits its cited keys. Yields itself, the run's RunScope
+    (`used()`, `misled()`, `final_response`, `confidence`, `outcome`, `status`, `completed`),
+    whose `progress()`, `check()`, `intent()`, `note()`, `append_note()`, `trace()` and
+    `ask()` block. A question `ask()` returns is waited for with
+    `sa.questions.wait(q.question_id, inbox=q.inbox)`."""
+
+    # RunScope's own signatures and docstrings, blocking. Each runs on the loop, so
+    # `progress` takes the scope's next signal and waits for the entry report as the
+    # async form does. They are built under private names first, since mypy infers a
+    # call assigned to an inherited name from the inherited type, the coroutine.
+    _progress = _blocking_scope(RunScope.progress)
+    _check = _blocking_scope(RunScope.check)
+    _intent = _blocking_scope(RunScope.intent)
+    _note = _blocking_scope(RunScope.note)
+    _append_note = _blocking_scope(RunScope.append_note)
+    _trace = _blocking_scope(RunScope.trace)
+    _ask = _blocking_scope(RunScope.ask)
+    progress = _progress  # type: ignore[assignment]
+    check = _check  # type: ignore[assignment]
+    intent = _intent  # type: ignore[assignment]
+    note = _note  # type: ignore[assignment]
+    append_note = _append_note  # type: ignore[assignment]
+    trace = _trace  # returns Any, which the override check accepts
+    ask = _ask  # type: ignore[assignment]
 
     def __init__(self, owner: SyncAgent, **begin_kwargs: Any) -> None:
+        super().__init__(owner._agent.run, **begin_kwargs)
         self._owner = owner
-        self._scope = RunScope(owner._agent.run, **begin_kwargs)
-        self._token: Any = None
 
-    def __enter__(self) -> RunScope:
-        scope = self._scope
-        res = self._owner._run(scope._client.begin(**scope._begin_kwargs))
-        scope.run_id = str(res.get("run_id") or scope.run_id)
-        scope._t0 = time.perf_counter()
-        self._token = _ACTIVE_RUN.set(scope)
-        return scope
+    def __enter__(self) -> SyncRunScope:
+        turn = self._opened(self._owner._run(self._client.begin(**self._begin_kwargs)))
+        # Set in this thread first: the loop runs the turn report in a copy of this
+        # thread's context, so it carries the run's label; only a report of the block's
+        # own waits on it.
+        self._token = _ACTIVE_RUN.set(self)
+        self._turn = self._owner._submit(turn)
+        return self
 
     def __exit__(
         self,
@@ -437,6 +515,6 @@ class SyncRunScope:
         if self._token is not None:
             _ACTIVE_RUN.reset(self._token)
             self._token = None
-        # RunScope.__aexit__ completes the run (its own token is unset here,
-        # so it touches no ContextVar) and never masks the block's exception.
-        self._owner._run(self._scope.__aexit__(exc_type, exc_val, exc_tb))
+        # RunScope.__aexit__ completes the run (the token is unset here, so it
+        # touches no ContextVar) and never masks the block's exception.
+        self._owner._run(self.__aexit__(exc_type, exc_val, exc_tb))

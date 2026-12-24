@@ -19,7 +19,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from server.core import request_work
+from server.core import governance_journal, request_work
 from server.core.diagnostics import public_diagnostics
 from server.knowledge.api.models_gaps import (
     KnowledgeGapsListInput,
@@ -27,7 +27,7 @@ from server.knowledge.api.models_gaps import (
     _KnowledgeGap,
 )
 from server.knowledge.app.people import one_person, token_person
-from server.knowledge.domain.gaps import normalize_query
+from server.knowledge.domain.gaps import RECORDED_RULE_MIRROR, normalize_query
 from server.knowledge.store import gaps as gaps_store
 from server.memory.domain.sensitivity import detect_sensitivity, reads_high
 from server.observability.genai import current_capture_level, current_operation
@@ -93,6 +93,9 @@ def record_miss(
             "user_id": end_user or "-",
             "asker": asker,
             "normalized": normalized,
+            # The first return above is the rule the mark states: no request that read
+            # a mirror reaches this row.
+            "recorded_rule": RECORDED_RULE_MIRROR,
         }
         if recordings.in_flight >= settings.knowledge_gaps_max_in_flight:
             recordings.dropped += 1
@@ -150,34 +153,53 @@ async def _insert(row: dict[str, Any], started_s: int) -> None:
         # Read again once the row is visible: an erasure that began meanwhile may have run
         # its step before the row landed.
         if await erasure_since(org, namespace, started_s, reaching):
-            await gaps_store.delete_miss(org, namespace, miss_id)
+            with governance_journal.not_journalled("erasure.fence"):
+                await gaps_store.delete_miss(org, namespace, miss_id)
     except Exception as e:  # noqa: BLE001 — a miss is telemetry; it never fails a search
         log.warning("knowledge gap miss not recorded: %s", e)
     finally:
         recordings.in_flight -= 1
 
 
-async def erasure_since(org: str, namespace: str, since_s: int, askers: set[str] | None) -> bool:
+async def erasure_since(
+    org: str,
+    namespace: str,
+    since_s: int,
+    askers: set[str] | None,
+    *,
+    links: bool = False,
+    conn: Any = None,
+) -> bool:
     """Whether an erasure that may have deleted what was read was unfinished at `since_s`
     or has finished since. The namespace's erasure, or a list naming it, always counts. A
     user erasure counts when it names one of the askers' spellings, or always when
     `askers` is None: one directory read per asker, lower-cased, however many erasures
-    are open. An unreadable ledger or directory counts as one."""
+    are open. A speaker erasure counts only for a reader of mention links (`links`), in
+    the namespaces its entity step reaches (`scopes.may_cover_links`). An unreadable
+    ledger or directory counts as one. Under the Postgres authority a caller inside a
+    transaction passes its connection (`conn`) for the ledger and directory reads."""
     from server.auth.aliases import spellings
     from server.erasure.app import ledger_reads
-    from server.erasure.domain.scopes import may_cover
+    from server.erasure.domain.scopes import may_cover, may_cover_links
 
+    covers = may_cover_links if links else may_cover
     try:
         # An abandoned saga stays unfinished for good: counting it would stop every build
         # and recording in the org, while a resumed one is in progress again.
         rows = await ledger_reads.unfinished_reaching(
-            org, namespace, None, since_s, ledger_reads.LEDGER_CLOCK_MARGIN_S, skip_abandoned=True
+            org,
+            namespace,
+            None,
+            since_s,
+            ledger_reads.LEDGER_CLOCK_MARGIN_S,
+            skip_abandoned=True,
+            conn=conn,
         )
         asker_spellings: set[str] | None = None
         for r in rows:
             value = str(r["scope_value"])
             if r["scope_type"] != "user_id":
-                if may_cover(str(r["scope_type"]), value, namespace):
+                if covers(str(r["scope_type"]), value, namespace):
                     return True
                 continue
             if askers is None:
@@ -186,7 +208,8 @@ async def erasure_since(org: str, namespace: str, since_s: int, askers: set[str]
                 # Read once, on the first user erasure; the directory matches any case.
                 asker_spellings = set()
                 for asker in {a.lower() for a in askers}:
-                    asker_spellings |= {sp.lower() for sp in await spellings(org, asker)}
+                    found = await spellings(org, asker, conn=conn)
+                    asker_spellings |= {sp.lower() for sp in found}
             if value.lower() in asker_spellings:
                 return True
     except Exception as e:  # noqa: BLE001 — unknown ledger: counted as an erasure, fail closed

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from functools import partial
-from typing import Any
+from typing import Any, ClassVar
 
 import httpx
 
 from server.clients import bedrock
+from server.clients._retry import call_budget, unavailable_after_retries
 from server.llm import customer, traits
 from server.llm.client import LLMResult
 from server.llm.json_text import strip_code_fence
@@ -43,11 +44,12 @@ def _result(model: str, data: dict[str, Any], *, json_mode: bool) -> LLMResult:
 
 def _record(span: Any, result: LLMResult, system: str, user: str) -> None:
     try:
-        from server.observability.cost_accumulator import is_priced, report_llm
+        from server.observability.cost_accumulator import is_priced, named_price, report_llm
 
         read, written = result.cached_input_tokens, result.cache_write_input_tokens
+        price = named_price("bedrock", result.model)
         report_llm(
-            result.model,
+            price,
             result.tokens_in - read - written,
             result.tokens_out,
             cache_read=read,
@@ -56,7 +58,7 @@ def _record(span: Any, result: LLMResult, system: str, user: str) -> None:
         span.record_usage(
             result.tokens_in,
             result.tokens_out,
-            priced=is_priced(result.model),
+            priced=is_priced(price),
             cached_input_tokens=read,
             cache_write_5m_tokens=written,
         )
@@ -66,6 +68,8 @@ def _record(span: Any, result: LLMResult, system: str, user: str) -> None:
 
 
 class BedrockLLMClient:
+    # The module that reports this client's usage (usage meter).
+    usage_reporter: ClassVar[str] = "server.llm.bedrock"
     provider = "bedrock"
 
     def __init__(self, model: str) -> None:
@@ -95,15 +99,20 @@ class BedrockLLMClient:
         if system:
             payload["system"] = [{"text": system}]
         with generation_span(provider=self.provider, model=self.model) as span:
-            with recording("bedrock:messages"):
+            # One retry budget for both sends: a refused-field resend gets no second one.
+            with (
+                unavailable_after_retries(self.provider, self.model),
+                recording("bedrock:messages"),
+                call_budget(settings.llm_retry_total_s),
+            ):
                 send = partial(
                     bedrock.call,
                     "converse",
                     payload,
                     who,
                     request_timeout_s=settings.llm_request_timeout_s,
-                    attempts=settings.llm_retry_attempts,
-                    max_wait_s=settings.llm_retry_max_wait_s,
+                    total_s=settings.llm_retry_total_s,
+                    upstream=self.provider,
                     on_attempt=span.note_attempt,
                 )
                 async with asyncio.timeout(settings.llm_request_timeout_s):

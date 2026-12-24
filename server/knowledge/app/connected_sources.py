@@ -22,6 +22,7 @@ from server.knowledge.api.models_sources import (
     KnowledgeSourceUpdateInput,
     KnowledgeSourceUpdateOutput,
 )
+from server.knowledge.app import catalog_admin, source_draw, source_gates
 from server.knowledge.app import connected_accounts as accounts
 from server.knowledge.app import sources as source_ops
 from server.knowledge.domain import sources as domain
@@ -80,11 +81,15 @@ async def add(
     config: dict[str, Any],
     items: list[dict[str, Any]],
     sent: list[str],
+    budget: dict[str, Any],
 ) -> KnowledgeSourceAddOutput:
+    """A connected source's add; `budget` is its checked declared rate, {} for none."""
     if not request_work.mark_mirrored():
         raise accounts.unavailable()
     with private_work():
-        return await _add(input, name=name, kind=kind, config=config, items=items, sent=sent)
+        return await _add(
+            input, name=name, kind=kind, config=config, items=items, sent=sent, budget=budget
+        )
 
 
 async def _add(
@@ -95,6 +100,7 @@ async def _add(
     config: dict[str, Any],
     items: list[dict[str, Any]],
     sent: list[str],
+    budget: dict[str, Any],
 ) -> KnowledgeSourceAddOutput:
     set_query_tag("knowledge.connected_sources.add")
     accounts.client(kind)  # An unconfigured provider refuses before credential access.
@@ -108,6 +114,8 @@ async def _add(
             "not every process enforces connected-source ownership yet; retry after the rollout",
             retry_after_s=30,
         )
+    if not input.dry_run:
+        await source_gates.require_fleet(source_gates.gate_of(kind, items, {}, config))
     org, owner = await accounts.own_subject(current_auth())
     if org != input.org:
         raise accounts.unavailable()
@@ -130,13 +138,17 @@ async def _add(
             credential_mode="connected",
             owner_subject=owner,
             connection_id=account.connection_id,
+            rate_budget=budget,
+            discover_org_wide=bool(input.discover_org_wide),
             created_by=owner,
         )
     deadline = time.monotonic() + settings.knowledge_source_probe_timeout_s
     access = await accounts.checked_for(source, deadline=deadline, pending=True)
-    items = domain.unique_items(await source_ops._resolved(kind, items, access))
-    source_ops._require_count(kind, items, sent)
-    probe, items = await source_ops._probe_items(kind, items, config, access)
+    # The probes draw from the connection's budget, which the source's turns share.
+    with source_draw.live_scope(source):
+        items = domain.unique_items(await source_ops._resolved(kind, items, access))
+        source_ops._require_count(kind, items, sent)
+        probe, items = await source_ops._probe_items(kind, items, config, access)
     source = dataclasses.replace(source, items=items)
     await access.check()
     out = KnowledgeSourceAddOutput(
@@ -145,7 +157,7 @@ async def _add(
         namespace=input.namespace,
         items=items,
         include=source_ops._answered_include(source),
-        config=domain.id_list_config(source) or {},
+        config=domain.answered_config(source),
         probe=KnowledgeSourceProbe(checked=probe.checked, sampled=probe.sampled),
         dry_run=input.dry_run,
         access_rule=source_ops._access_rule(source, items_shown=True),
@@ -157,8 +169,16 @@ async def _add(
         async with source_ops.sources_lease(org, input.namespace):
             await access.check()
             await source_ops._require_free(org, input.namespace, name, owner_subject=owner)
-            await source_store.write_state(org, input.namespace, name, state_value="", detail={})
+            await source_store.write_state(
+                org,
+                input.namespace,
+                name,
+                source_id=source.source_id,
+                state_value="",
+                detail={},
+            )
             await source_store.insert_source(source)
+    catalog_admin.start_index(source)
     return out
 
 
@@ -171,7 +191,7 @@ async def check(source: KnowledgeSource) -> KnowledgeSourceCheckOutput:
     with private_work():
         deadline = time.monotonic() + settings.knowledge_source_probe_timeout_s
         authority = await accounts.resolve_probe(source, deadline=deadline)
-        checked = source_probes.sample(source.items)
+        checked = source_probes.sample(source.items, source.kind)
         if authority.requester != source.owner_subject:
             # An administrator may check source-level credential standing. Reading
             # the owner's selected items would make item failures an existence oracle.
@@ -179,7 +199,9 @@ async def check(source: KnowledgeSource) -> KnowledgeSourceCheckOutput:
             return KnowledgeSourceCheckOutput(
                 name=source.name,
                 reachable=True,
-                summary="the connected credential was accepted",
+                summary=await source_ops.standing_summary(
+                    source, "the connected credential was accepted"
+                ),
                 checked_at=source_ops._now_iso(),
             )
 
@@ -203,6 +225,8 @@ async def check(source: KnowledgeSource) -> KnowledgeSourceCheckOutput:
                 summary="the connected source is unavailable",
                 checked_at=checked_at,
             )
+        # The owner's probe reads the API the source's turns call.
+        await source_ops.release_disabled(source, checked_at)
         return KnowledgeSourceCheckOutput(
             name=source.name,
             reachable=True,
@@ -238,13 +262,15 @@ async def update(
                 name=source.name,
                 items=source.items,
                 include=source_ops._answered_include(source),
-                config=domain.id_list_config(source) or {},
+                config=domain.answered_config(source),
             )
-        change = source_ops._updated(source, plan.added, plan.removed, plan.include)
-        async with accounts.publication_guard(source):
+        async with accounts.publication_guard(source) as current:
             # The guard retains exactly the registration used by the probe, including
             # its items and config; a replacement cannot inherit that result.
             await authority.validate()
+            # Written over the row as it is now, so a pause, a switch or a budget another
+            # write stored during the probe is carried, as a native update carries it.
+            change = source_ops._updated(current, plan.added, plan.removed, plan.include)
             from server.knowledge.app.source_push import retire
 
             await retire(source)
@@ -257,7 +283,7 @@ async def update(
             name=source.name,
             items=change.source.items,
             include=source_ops._answered_include(change.source),
-            config=domain.id_list_config(change.source) or {},
+            config=domain.answered_config(change.source),
             added=change.added,
             removed=change.removed,
             probe=KnowledgeSourceProbe(checked=plan.probe.checked, sampled=plan.probe.sampled),

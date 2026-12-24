@@ -1,6 +1,7 @@
 """The classification lookup is an authorization input: one
 statement per org, a short TTL, the last good snapshot on error, and a raise
-— never an empty set — when there is nothing to serve."""
+— never an empty set — when there is nothing to serve. The same statement notes
+the org's closed rows, which a refusal's join hint leaves out."""
 
 from __future__ import annotations
 
@@ -25,6 +26,10 @@ class _Client:
         return list(self.rows)
 
 
+def _row(namespace: str, *, restricted: bool = True, closed: bool = False) -> dict:
+    return {"namespace": namespace, "restricted": restricted, "closed": closed}
+
+
 @pytest.fixture(autouse=True)
 def _fresh():
     nc.reset()
@@ -36,7 +41,7 @@ def _fresh():
 async def test_one_statement_per_org_within_ttl(monkeypatch) -> None:
     import server.core.ch as ch
 
-    client = _Client(rows=[{"namespace": "code-example-private"}, {"namespace": ""}])
+    client = _Client(rows=[_row("code-example-private"), _row("")])
     monkeypatch.setattr(ch, "get_client", lambda: client)
     assert await nc.restricted_set("clickhouse") == frozenset({"code-example-private"})
     assert await nc.restricted_set("clickhouse") == frozenset({"code-example-private"})
@@ -47,7 +52,7 @@ async def test_one_statement_per_org_within_ttl(monkeypatch) -> None:
 async def test_error_serves_last_good_snapshot(monkeypatch) -> None:
     import server.core.ch as ch
 
-    client = _Client(rows=[{"namespace": "tracker-ops-restricted"}])
+    client = _Client(rows=[_row("tracker-ops-restricted")])
     monkeypatch.setattr(ch, "get_client", lambda: client)
     assert await nc.restricted_set("clickhouse") == frozenset({"tracker-ops-restricted"})
     client.fail = True
@@ -62,6 +67,21 @@ async def test_error_without_snapshot_raises(monkeypatch) -> None:
     monkeypatch.setattr(ch, "get_client", lambda: _Client(fail=True))
     with pytest.raises(ClassificationUnavailable):
         await nc.restricted_set("clickhouse")
+
+
+@pytest.mark.asyncio
+async def test_both_reads_refuse_with_the_kind_of_the_failure(monkeypatch) -> None:
+    """With no snapshot, the read of one org and the read of several refuse with one
+    text, `caller_text` of the failure: for an error that is not Loom's, its kind and
+    none of its text."""
+    import server.core.ch as ch
+
+    monkeypatch.setattr(ch, "get_client", lambda: _Client(fail=True))
+    with pytest.raises(ClassificationUnavailable) as one:
+        await nc.restricted_set("clickhouse")
+    with pytest.raises(ClassificationUnavailable) as several:
+        await nc.restricted_sets(["clickhouse", "acme"])
+    assert str(one.value) == str(several.value) == "RuntimeError"
 
 
 @pytest.mark.asyncio
@@ -91,3 +111,56 @@ async def test_note_restricted_updates_a_live_snapshot(monkeypatch) -> None:
     nc.note_restricted("clickhouse", "new-ns")
     assert "new-ns" in await nc.restricted_set("clickhouse")
     nc.note_restricted("acme", "x")  # no snapshot: nothing to update, no error
+
+
+@pytest.mark.asyncio
+async def test_note_code_join_updates_a_live_snapshot(monkeypatch) -> None:
+    """Fails when a code namespace's new join rule waits out the TTL on the process that
+    wrote it, whose branch rules would read the old one."""
+    import server.core.ch as ch
+
+    row = {**_row("code-app"), "kind": "code", "join_policy": "closed"}
+    monkeypatch.setattr(ch, "get_client", lambda: _Client(rows=[row]))
+    await nc.restricted_set("clickhouse")
+    assert nc.code_join_policy("clickhouse", "code-app") == "closed"
+    nc.note_code_join("clickhouse", "code-app", "approval")
+    assert nc.code_join_policy("clickhouse", "code-app") == "approval"
+    nc.note_code_join("acme", "code-app", "open")  # no snapshot: the next read has the rule
+    assert nc.code_join_policy("acme", "code-app") is None
+
+
+@pytest.mark.asyncio
+async def test_the_read_notes_the_closed_rows(monkeypatch) -> None:
+    """A closed row may be closed and an open one is not; a row both restricted and
+    closed is both. With no snapshot of the org the rule is unknown, and after a failed
+    read the last good snapshot still answers."""
+    import server.core.ch as ch
+
+    client = _Client(
+        rows=[
+            _row("code-closed", restricted=False, closed=True),
+            _row("code-private", closed=True),
+            _row("code-restricted"),
+        ]
+    )
+    monkeypatch.setattr(ch, "get_client", lambda: client)
+    assert nc.may_be_closed("clickhouse", "code-open")
+    assert await nc.restricted_set("clickhouse") == frozenset({"code-private", "code-restricted"})
+    assert [
+        nc.may_be_closed("clickhouse", ns)
+        for ns in ("code-closed", "code-private", "code-restricted", "code-open")
+    ] == [True, True, False, False]
+    client.fail = True
+    nc._cache["clickhouse"] = (0.0, nc._cache["clickhouse"][1])  # expire
+    await nc.restricted_set("clickhouse")
+    assert nc.may_be_closed("clickhouse", "code-closed")
+    assert not nc.may_be_closed("clickhouse", "code-open")
+
+
+@pytest.mark.asyncio
+async def test_a_process_that_never_connected_holds_no_closed_row(monkeypatch) -> None:
+    import server.core.ch as ch
+
+    monkeypatch.setattr(ch, "get_client", lambda: type("_Unconnected", (), {"_client": None})())
+    assert await nc.restricted_set("clickhouse") == frozenset()
+    assert not nc.may_be_closed("clickhouse", "code-open")

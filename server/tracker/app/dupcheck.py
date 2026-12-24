@@ -8,7 +8,7 @@ version and mentions as the query; a confidence per fused candidate comes
 from the namespace's stored logistic fit (`server/tracker/app/dupcheck_fit.py`),
 and the verdict is the thresholds' (settings, on the probability scale).
 Two things outrank the score: the relation the tracker graph already records
-between the filed item (`issue_number`) and a candidate — `related_to` is
+between the filed item (`issue_number`) and a candidate — `references` is
 never promoted to `duplicate` — and the draft's code paths a candidate's
 fix PR touched (`fix_path`, one edge read and one file read per call when
 the draft carries paths). Without a fit the op still answers — `related`
@@ -21,12 +21,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
 from server.code.domain.index.repos import registry_unread
-from server.core.llm_free import reads_llm_free
+from server.core.datetimes import utc_now
+from server.core.llm_free import no_llm_call
+from server.core.past_time import KindCoverage, todays_coverage
+from server.core.ttl_cache import MISS, TtlCache
 from server.llm import customer
 from server.observability import degradations
 from server.settings import settings
@@ -73,7 +77,6 @@ async def prepare_duplicate_check(input: TrackerDuplicateCheckInput) -> Duplicat
     # A registry read may discover more bindings; resolve before remembering an answer.
     registry_read = not registry_unread()
     with degradations.unit():
-        input = common._with_default_org(input)
         requested = list(input.namespaces or [])
         explicit = tracker_namespace(input.org, input.namespace) is not None and not requested
         linked = [] if explicit else await common.linked_trackers(input.org, input.namespace)
@@ -133,7 +136,7 @@ async def execute_duplicate_check(plan: DuplicateCheckPlan) -> TrackerDuplicateC
         try:
             inputs = [input.model_copy(update={"namespace": ns}) for ns in plan.targets] or [input]
             out = await _checked(inputs, wall, int(input.top_k))
-            return await _with_links(
+            out = await _with_links(
                 out,
                 input.org,
                 inputs[0].namespace,
@@ -142,11 +145,31 @@ async def execute_duplicate_check(plan: DuplicateCheckPlan) -> TrackerDuplicateC
                 plan.code_namespace,
                 title,
                 cache=plan.cache,
+                read=[i.namespace for i in inputs],
             )
+            return out if wall is None else _walled(out, wall, str(input.namespace or ""))
         finally:
             dl.end_deadline(deadline)
             if pr_task is not None and not pr_task.done():
                 pr_task.cancel()
+
+
+# Why a walled answer is at `identified`, not `exact`.
+_WALLED = "which items existed and whether each was closed are as of the instant"
+
+
+def _walled(out: Any, wall: datetime, namespace: str) -> Any:
+    """`out` with the coverage block of a replay walled at `wall`: the candidates are the
+    items created before it, each with its open or closed state then, and their titles,
+    texts, vectors and the thresholds are today's. On a copy: `out` may be remembered."""
+    block = todays_coverage(
+        wall,
+        namespace=namespace,
+        kind=KindCoverage(kind="tracker", level="identified", reason=_WALLED),
+        todays=["ranking", "vectors", "access", "title"],
+        now=utc_now(),
+    )
+    return out.model_copy(update={"coverage": block})
 
 
 def _start_pr_check(org: str, code_ns: str, title: str, body: str) -> Any:
@@ -181,11 +204,13 @@ async def _with_links(
     title: str = "",
     *,
     cache: bool = True,
+    read: Sequence[str] = (),
 ) -> TrackerDuplicateCheckOutput:
     """Every issue row shown carries its linked PRs and the release its fix ships in; on
     none / related the PRs that may already address the draft ride along; and one sentence
     leads the answer. Each read fails open to the answer as it was, noted; an answer with a
-    note is not remembered for `recent_answer`."""
+    note is not remembered for `recent_answer`, and one remembered is replayed only while
+    the namespaces it `read` keep their scope."""
     from server.tracker.app import dupcheck_links as dl
 
     if out is None or getattr(out, "tracker_unavailable", False):
@@ -224,7 +249,7 @@ async def _with_links(
         update={k: d.get(k) for k in ("items", "closest", "nearest", "related_prs", "answer")},
     )
     if wall is None and code_ns and cache and degradations.keepable():
-        remember_answer(org, code_ns, title, final)  # a degraded answer is not replayed
+        remember_answer(org, code_ns, title, final, read=read)  # a degraded answer is not replayed
     return final
 
 
@@ -242,12 +267,19 @@ async def _links_and_releases(
 
 
 # Recent full answers, so bisect's own check on a report the session already checked costs
-# nothing. Per process (a uvicorn worker), keyed by the draft's words; entries live
-# `tracker_dupcheck_recent_ttl_s`. An answer spans every tracker record its caller could
-# read and links fixes in one code namespace, so it is served back only to the same
-# principal asking about the same code namespace.
-_RECENT: dict[str, tuple[float, frozenset[str], Any]] = {}
-_RECENT_MAX = 256
+# nothing. Per process (a uvicorn worker), each live `tracker_dupcheck_recent_ttl_s`. An
+# answer spans every tracker record its caller could read and links fixes in one code
+# namespace, so it is served back only to the same principal asking about the same code
+# namespace: the key is that scope (org, principal, code namespace), and the value its
+# newest _RECENT_MAX answers as (answered at, the draft's words, the scope digest of each
+# tracker namespace it read, the answer), oldest first. A digest that changed since, an
+# audience or a repository list edited, retires the answer. The cap counts scopes, so one
+# busy scope never drops another's answers.
+_RECENT_MAX = 16
+_Remembered = tuple[float, frozenset[str], tuple[tuple[str, str], ...], Any]
+_RECENT: TtlCache[tuple[str, str, str], tuple[_Remembered, ...]] = TtlCache(
+    lambda: settings.tracker_dupcheck_recent_ttl_s, name="tracker.dupcheck_recent", maxsize=256
+)
 _RECENT_JACCARD = 0.7
 
 
@@ -257,38 +289,51 @@ def _words(text: str) -> frozenset[str]:
     return frozenset(w for w in _re.findall(r"[a-z0-9_]{3,}", text.lower()))
 
 
-def _recent_scope(org: str, code_ns: str) -> str:
+def _recent_scope(org: str, code_ns: str) -> tuple[str, str, str]:
     from server.auth.context import current_caller
 
-    return f"{org}|{current_caller()[0]}|{code_ns}|"
+    return org, current_caller()[0], code_ns
 
 
-def remember_answer(org: str, code_ns: str, text: str, out: Any) -> None:
+def _scope_key(org: str, namespace: str) -> str:
+    """The tracker namespace's scope digest now; "" for one that is not configured."""
+    from server.tracker.domain.namespaces import tracker_namespace
+
+    ns = tracker_namespace(org, namespace)
+    return ns.scope_key if ns is not None else ""
+
+
+def remember_answer(
+    org: str, code_ns: str, text: str, out: Any, *, read: Sequence[str] = ()
+) -> None:
     words = _words(text)
     if len(words) < 3:
         return
     now = time.monotonic()
-    for k in [k for k, v in _RECENT.items() if now - v[0] > settings.tracker_dupcheck_recent_ttl_s]:
-        _RECENT.pop(k, None)
-    if len(_RECENT) >= _RECENT_MAX:
-        _RECENT.pop(min(_RECENT, key=lambda k: _RECENT[k][0]), None)
-    _RECENT[_recent_scope(org, code_ns) + " ".join(sorted(words))] = (now, words, out)
+    scope = _recent_scope(org, code_ns)
+    ttl = settings.tracker_dupcheck_recent_ttl_s
+    keys = tuple((ns, _scope_key(org, ns)) for ns in dict.fromkeys(read))
+    kept = [a for a in _RECENT.get(scope, ()) if now - a[0] <= ttl and a[1] != words]
+    kept.append((now, words, keys, out))
+    _RECENT.put(scope, tuple(kept[-_RECENT_MAX:]))
 
 
 def recent_answer(org: str, code_ns: str, title: str, body: str) -> Any:
     """The freshest answer remembered for this principal and code namespace whose draft
-    shares ≥ 70% of its words (Jaccard) with this report's title, or None."""
+    shares ≥ 70% of its words (Jaccard) with this report's title, and whose tracker
+    namespaces read under the scope they have now, or None."""
     words = _words(title)
     if len(words) < 3:
         return None
     now = time.monotonic()
-    scope = _recent_scope(org, code_ns)
     best, best_j = None, 0.0
-    for key, (at, w, out) in list(_RECENT.items()):
-        if not key.startswith(scope) or now - at > settings.tracker_dupcheck_recent_ttl_s:
+    for at, w, keys, out in _RECENT.get(_recent_scope(org, code_ns), ()):
+        if now - at > settings.tracker_dupcheck_recent_ttl_s:
             continue
         j = len(words & w) / max(1, len(words | w))
-        if j >= _RECENT_JACCARD and j > best_j:
+        if j < _RECENT_JACCARD or j <= best_j:
+            continue
+        if all(_scope_key(org, ns) == key for ns, key in keys):
             best, best_j = out, j
     return best
 
@@ -583,14 +628,14 @@ def _draft_text(input: Any, run: dict[str, Any]) -> tuple[str, str]:
 
 
 async def _rerank_call(input: Any, cands: list[dict[str, Any]]) -> Any:
-    """One model call over `cands`, under its timeout; None on no candidates or
-    while reads are LLM-free."""
+    """One model call over `cands`, under its timeout; None on no candidates, while
+    reads are LLM-free, or under LOOM_LLM_PROVIDER=none."""
     import asyncio as _aio
 
     from server.llm.client import get_llm_client_for_model
     from server.tracker.app import dup_rerank as dr
 
-    if not cands or reads_llm_free():
+    if not cands or no_llm_call():
         return None
     title, body = str(input.title or "").strip(), str(input.body or "").strip()
     model = str(settings.tracker_dupcheck_rerank_model) or None
@@ -627,20 +672,22 @@ def _row_view(r: dict[str, Any], wall: datetime | None) -> dict[str, Any]:
 # the stored fit, read once per namespace per TTL
 # ---------------------------------------------------------------------------
 
-_FIT_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any] | None]] = {}
+_FIT_CACHE: TtlCache[tuple[str, str], dict[str, Any] | None] = TtlCache(
+    lambda: settings.tracker_dupcheck_fit_ttl_s, name="tracker.dupcheck_fits", maxsize=10_000
+)
 
 
 async def cached_fit(org: str, ns: str) -> dict[str, Any] | None:
     from server.tracker.app import dupcheck_fit as df
 
     now = time.monotonic()
-    hit = _FIT_CACHE.get((org, ns))
-    if hit is not None and hit[0] > now:
-        return hit[1]
+    hit = _FIT_CACHE.get((org, ns), MISS)
+    if hit is not MISS:
+        return hit
     fit = await df.stored_fit(df.state_repo(), org, ns)
     if fit is None:
         fit = await _borrowed_fit(df, org, ns)
-    _FIT_CACHE[(org, ns)] = (now + settings.tracker_dupcheck_fit_ttl_s, fit)
+    _FIT_CACHE.put((org, ns), fit, started=now)
     return fit
 
 
@@ -650,13 +697,13 @@ async def _borrowed_fit(df: Any, org: str, ns: str) -> dict[str, Any] | None:
     serves the fit of the org's standard tracker namespace (the same features over the same
     record shape; coefficients carry no row of either record), marked
     `borrowed_from`. A standard namespace with no fit borrows nothing."""
-    from server.tracker.domain.namespaces import configured_namespaces, tracker_namespace
+    from server.tracker.domain.namespaces import org_namespaces, tracker_namespace
 
     own = tracker_namespace(org, ns)
     if own is None or not own.restricted:
         return None
-    for name, cfg in sorted(configured_namespaces().items()):
-        if cfg.org != org or cfg.restricted or name == ns:
+    for name, cfg in sorted(org_namespaces(org).items()):
+        if cfg.restricted or name == ns:
             continue
         fit = await df.stored_fit(df.state_repo(), org, name)
         if fit is not None:

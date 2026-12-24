@@ -258,3 +258,99 @@ async def test_a_get_by_id_is_held_to_the_audited_budget_only_when_it_audits(
     assert current_budget_shape() == shape
     # the caller that only names the row reads no high value, so nothing is audited
     assert env.audits == (["memory.sensitive_read"] if shape else [])
+
+
+@pytest.mark.asyncio
+async def test_include_shared_says_whether_the_namespace_shares_the_key(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a read cannot tell a key the namespace shares from one it does not: the
+    drawer then offers Stop sharing on every memory. The copy is keyed as memory.demote
+    keys it, and a demoted one is no share."""
+    from server.core.errors import PastTimeUnsupportedError
+
+    asked: list[tuple[str, str, str]] = []
+    copy: dict[str, Any] | None = None
+
+    async def fetch_shared(org: str, namespace: str, key: str, **kw: Any) -> Any:
+        asked.append((org, namespace, key))
+        return copy
+
+    monkeypatch.setattr(mem, "fetch_shared", fetch_shared)
+    out = await mem.handle_memory_get(_input())
+    assert out.shared is None and "shared" not in out.model_dump() and asked == []
+    assert (await mem.handle_memory_get(_input(include_shared=True))).shared is False
+    copy = {"tombstoned_at": datetime(2026, 9, 13)}
+    assert (await mem.handle_memory_get(_input(include_shared=True))).shared is False
+    copy = {"tombstoned_at": None}
+    out = await mem.handle_memory_get(_input(include_shared=True))
+    assert out.shared is True and out.model_dump()["shared"] is True
+    assert asked == [("o", "ns", "k")] * 3
+    with pytest.raises(PastTimeUnsupportedError, match="include_shared"):
+        await mem.handle_memory_get(_input(include_shared=True, known_as_of=datetime.now(UTC)))
+
+
+@pytest.mark.asyncio
+async def test_include_embedding_models_names_the_models_holding_a_vector_of_the_served_text(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a read cannot tell which embedding models hold a vector of the row it
+    serves: an operator cannot check that an import or a re-embed left the row searchable.
+    The vectors are those of the served row's own key and text, read only on request; none
+    answers an empty list, and a time field refuses the flag."""
+    from server.core.errors import PastTimeUnsupportedError
+    from server.core.hashing import served_content_sha256
+
+    asked: list[tuple[Any, ...]] = []
+    models: list[str] = []
+
+    async def vector_models(org: str, namespace: str, ident: Any, sha: str) -> list[str]:
+        asked.append((org, namespace, ident, sha))
+        return list(models)
+
+    monkeypatch.setattr(mem, "vector_models", vector_models)
+    out = await mem.handle_memory_get(_input())
+    assert out.embedding_models is None and "embedding_models" not in out.model_dump()
+    assert asked == []
+    out = await mem.handle_memory_get(_input(include_embedding_models=True))
+    assert out.model_dump()["embedding_models"] == []
+    models.append("m1")
+    out = await mem.handle_memory_get(_input(include_embedding_models=True))
+    assert out.model_dump()["embedding_models"] == ["m1"]
+    sha = served_content_sha256({"text": "deploys on Tuesday"})
+    assert out.content_sha256 == sha
+    assert asked == [("o", "ns", ("a", "-", "-", "k"), sha)] * 2
+    with pytest.raises(PastTimeUnsupportedError, match="include_embedding_models"):
+        await mem.handle_memory_get(
+            _input(include_embedding_models=True, known_as_of=datetime.now(UTC))
+        )
+
+
+@pytest.mark.asyncio
+async def test_include_embedding_models_reads_no_vector_for_an_answer_without_the_field(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when the flag reads the row's vectors for an answer that carries no
+    `embedding_models`: a miss, an unchanged poll and a field list that leaves the field
+    out pay no read and answer no field."""
+    from server.memory import store as memory_repo
+
+    asked: list[str] = []
+
+    async def vector_models(*args: Any) -> list[str]:
+        asked.append("read")
+        return ["m1"]
+
+    monkeypatch.setattr(mem, "vector_models", vector_models)
+    polled = await mem.handle_memory_get(_input(include_embedding_models=True, if_version=7))
+    assert polled.unchanged and "embedding_models" not in polled.model_dump()
+    projected = await mem.handle_memory_get(_input(include_embedding_models=True, fields=["value"]))
+    assert projected.value is not None and "embedding_models" not in projected.model_dump()
+
+    async def none(identity: Any, key: str, **kw: Any) -> Any:
+        return None
+
+    monkeypatch.setattr(memory_repo, "get_by_key", none)
+    missed = await mem.handle_memory_get(_input(include_embedding_models=True))
+    assert not missed.found and "embedding_models" not in missed.model_dump()
+    assert asked == []

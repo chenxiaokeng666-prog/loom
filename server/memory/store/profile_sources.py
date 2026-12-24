@@ -1,10 +1,13 @@
 """The memories a user's profile is built from, and whether a profile is behind them.
 
 Both profile builders read the same rows: the user's current facts, nothing
-superseded, rejected, proposed, a duplicate, past its stated end or TTL, nothing about
-someone else, no stored request to forget, and never a `high` row (readable by
-key only, never folded into a profile). The free-text fold also keeps to
-facts the extractor keyed on the user (`user_…`).
+superseded, rejected, in status `proposed` (not a fact yet), a duplicate, past its
+stated end or TTL, nothing about someone else, nothing undecided (a decision recorded
+as proposed, or a coding capture's idea nobody decided, `memory_stage`), no refuted or
+set-aside row (`record_kinds`), no stored request to forget, and never a `high` row
+(readable by key only, never folded into a profile). A fact's value is served without
+the hedge it was stored with while nobody had decided it (`memory_stage.decided_value`).
+The free-text fold also keeps to facts the extractor keyed on the user (`user_…`).
 
 A structured profile carries its tags (`profile_tags`): the hash of the schema
 it was built under, the digest of the rows it was built from (`SOURCES_DIGEST`,
@@ -22,13 +25,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from server.core import label_scope
 from server.core.ch import statement_timeout
 from server.core.repo_base import _CHClient, _default_client
 from server.identity.domain.read_scope import ReadFilters, scope_and
+from server.memory.domain import fact_scope, memory_stage, record_kinds, served_label
+from server.memory.domain.excerpt import readable_json
 from server.memory.store.lifecycle import served_rows
 
-# `{types:Array(String)}` is the caller's parameter.
-CURRENT_FACTS = """
+# `{types:Array(String)}` is the caller's parameter, so the string is no f-string.
+CURRENT_FACTS = (
+    """
     tombstoned_at IS NULL
     -- a high row is readable by key only, never folded into the profile
     AND sensitivity != 'high'
@@ -40,7 +47,21 @@ CURRENT_FACTS = """
     AND NOT arrayExists(t -> startsWith(t, 'attribute:'), tags)
     AND NOT has(tags, 'about:other')
     AND NOT has(tags, 'forget')
+    -- an undecided memory (a decision recorded as proposed, an idea a coding session
+    -- floated) was put forward, not chosen: no standing fact yet
 """
+    + "    AND NOT "
+    + memory_stage.UNDECIDED_SQL
+    + "\n"
+    # a refuted or set-aside row stays findable but is no current fact
+    + "    AND NOT "
+    + record_kinds.NOT_CURRENT_SQL
+    + "\n"
+    # a memory kept for one session, branch or person: a profile is the same everywhere
+    + "    AND NOT "
+    + fact_scope.SCOPED_SQL
+    + "\n"
+)
 
 # The memory types a structured profile reads.
 STRUCTURED_TYPES = ["semantic", "preference", "decision"]
@@ -150,6 +171,10 @@ async def user_facts(
         """,
         params=params,
     )
+    for r in rows:
+        r["value"] = served_label.served_json(
+            readable_json(str(r["value"] or "")), memory_stage.decided_value
+        )
     return await served_rows(rows)
 
 
@@ -161,23 +186,23 @@ async def sources_digest(
     scope: ReadFilters,
     ch: _CHClient | None = None,
 ) -> tuple[str, int]:
-    """The user's sources digest and count now; ('', 0) when there are none."""
+    """The user's sources digest and count now; ('', 0) when there are none. A fact
+    compared with the digest the profile was built at, which the worker reads over every
+    source: it is read by the namespace's names alone, and serves no source."""
     ch = ch or _default_client()
-    params: dict[str, Any] = {
-        "org": org,
-        "ns": namespace,
-        "uid": user_id,
-        "types": STRUCTURED_TYPES,
-    }
-    row = await ch.query_one(
+    params: dict[str, Any] = {"org": org, "uid": user_id, "types": STRUCTURED_TYPES}
+    sql = await label_scope.filled(
         f"""
         SELECT {SOURCES_DIGEST} AS digest, count() AS n
         FROM loom.memory FINAL
-        WHERE org = {{org:String}} AND namespace = {{ns:String}}
+        WHERE org = {{org:String}} AND /*key*/
           AND user_id = {{uid:String}} AND {CURRENT_FACTS}{scope_and(scope, params)}
         """,
-        params=params,
+        params,
+        org=org,
+        targets=[namespace],
     )
+    row = await ch.query_one(sql, params=params)
     if not row or not int(row["n"]):
         return "", 0
     return str(row["digest"]), int(row["n"])
@@ -197,17 +222,17 @@ async def profile_row(
     ch = ch or _default_client()
     params: dict[str, Any] = {
         "org": org,
-        "ns": namespace,
         "uid": user_id,
         "label": label,
         "actor": WORKER_ACTOR,
     }
+    names = await label_scope.where(params, org=org, targets=[namespace])
     row: dict[str, Any] | None = await ch.query_one(
         f"""
         SELECT toString(memory_id) AS memory_id, version, value, tags, valid_at,
                pinned, lock_mode, lock_until, sensitivity
         FROM loom.memory FINAL
-        WHERE org = {{org:String}} AND namespace = {{ns:String}} AND user_id = {{uid:String}}
+        WHERE org = {{org:String}} AND {names} AND user_id = {{uid:String}}
           AND {_LIVE_PROFILE}{scope_and(scope, params)}
         LIMIT 1
         """,

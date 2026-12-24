@@ -226,6 +226,7 @@ async def tracker_section_rows(
     from server.tracker.app.facts import fact_of, tracker_fact_line
     from server.tracker.app.source import tracker_source
     from server.tracker.domain import bisect as bi
+    from server.tracker.domain.contract import REL_BACKPORT_OF, REL_CAUSED_BY, REL_FIXES
 
     await refresh_overrides()  # the links as of the refresh interval, branches included
     tracker_ns = tracker_namespace_for(org, ns)
@@ -242,7 +243,7 @@ async def tracker_section_rows(
             org,
             tracker_ns,
             [f"{rows[pr_number]['repo']}#{pr_number}"],
-            ["fixes", "caused_by", "backports"],
+            [REL_FIXES, REL_CAUSED_BY, REL_BACKPORT_OF],
         )
         if rows.get(pr_number)
         else []
@@ -319,11 +320,14 @@ async def _envelope_line(
         remaining = [p for p in paths if p and p not in covered]
         if remaining:
             covered |= await repo.scip_covered_paths(org, ns, remaining)
+        # a file marked stale may hold a caller no edge shows
+        marked = await repo.scip_stale_sample(org, ns, limit=1)
         env = envelope(
             unresolved=unresolved,
             ambiguous=ambiguous,
             seed_paths=paths,
             scip_paths=covered,
+            scip_stale=bool(marked),
         )
     except Exception:  # noqa: BLE001 — a pack line degrades to absence
         return ""

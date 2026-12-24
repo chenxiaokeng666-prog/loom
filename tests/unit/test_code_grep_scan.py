@@ -281,7 +281,7 @@ def test_code_grep_prices_files_message_and_lead() -> None:
 
     op = OPERATIONS_BY_NAME["code.grep"]
     assert op.budget_p99_ms == 600
-    assert op.shape_budgets_p99_ms == {"files": 600, "lead": 1000, "message": 2000}
+    assert op.shape_budgets_p99_ms == {"files": 600, "group": 3500, "lead": 1000, "message": 2000}
 
 
 @pytest.mark.parametrize("mode,shape", [("files", "files"), ("matches", "")])
@@ -304,6 +304,7 @@ def test_the_handler_notes_the_mode_it_served(monkeypatch, mode, shape) -> None:
         with (
             patch.object(grep, "CodeRepo", return_value=CodeRepo(_CH())),
             patch.object(grep, "index_as_of", new=_empty),
+            patch("server.code.app.common.index_as_of", new=_empty),
         ):
             await grep.handle_code_grep(
                 CodeGrepInput(org=ORG, namespace=NS, pattern="parseInput", mode=mode)
@@ -396,6 +397,7 @@ def test_as_of_runs_beside_the_chunk_read(monkeypatch) -> None:
         with (
             patch.object(grep, "CodeRepo", return_value=_Repo(_CH())),
             patch.object(grep, "index_as_of", new=slow_as_of),
+            patch("server.code.app.common.index_as_of", new=slow_as_of),
         ):
             return await grep.handle_code_grep(
                 CodeGrepInput(org=ORG, namespace=NS, pattern="parseInput")

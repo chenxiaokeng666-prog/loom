@@ -4,9 +4,9 @@
 // page hides (./conversations.ts).
 import { create } from "zustand";
 import { isAuthDisabled, isProxyMode, storedToken } from "../../api";
-import { type ChatMessage, type Support, streamAssistantChat } from "../../api/assistantChat";
+import { type ChatMessage, type Step, type Support, streamAssistantChat } from "../../api/assistantChat";
 import { ApiError, isLostConnection } from "../../lib/errors";
-import { humanizeError } from "../../lib/errorWords";
+import { ERROR_CODE_PREFIXES, humanizeError, joinSentence } from "../../lib/errorWords";
 import type { Owner } from "../../lib/assistantStorage";
 import { chatOff, useDock } from "../../lib/assistantDock";
 import { claimReason } from "../../lib/assistantClaims";
@@ -17,7 +17,8 @@ import type { useStore } from "../../lib/state";
 import { NOT_CHECKED, supportLabel } from "./Sources";
 import { MAX_MESSAGE_CHARS, withContext, type AskContext, type Asked } from "./pageContext";
 import type { TurnCard } from "./cards/types";
-import { tokenReadScope } from "./tokenScope";
+import { failingKind } from "./readiness";
+import { tokenReadScope } from "../../lib/readScope";
 import {
   ConversationDeleted,
   StorageRefused,
@@ -49,8 +50,7 @@ export function refusalReason(e: unknown): AssistantReason | null {
   const reason = typeof e.detail.reason === "string" ? e.detail.reason : "";
   if (e.code === "MODEL_CALLS_DISABLED") return { kind: "model_calls_off" };
   if (e.code === "ASSISTANT_UNAVAILABLE") {
-    if (reason === "auth_off" || reason === "failing") return { kind: reason };
-    return { kind: reason === "not_configured" ? "not_configured" : "failing" };
+    return { kind: reason === "not_configured" ? "not_configured" : failingKind(reason) };
   }
   if (e.code === "AUTH_INSUFFICIENT") {
     if (reason === "org_wide") return { kind: "org_wide" };
@@ -61,6 +61,29 @@ export function refusalReason(e: unknown): AssistantReason | null {
         : { kind: "token_expires_soon" };
   }
   return null;
+}
+
+/** What a person without read on the namespace the panel asks about reads in place of
+ *  Loom's next step for a token that cannot read (that the setup is wrong would be false
+ *  for them): their own missing grant. A turn line, never a reason state, which would
+ *  follow them to namespaces they can read. */
+export const NO_READ_WORDS = "You can't read this namespace; ask one of its admins for access.";
+
+const isNoRead = (e: ApiError) => e.code === "AUTH_INSUFFICIENT" && e.detail.reason === "no_read";
+
+/** Loom's next step for an assistant failure (`detail.next_step`, one fixed sentence per
+ *  reason, server/assistant/domain/outcomes.py), with the request id when the response
+ *  carried one; null when it carries none (a server of the previous release, a lost
+ *  connection, an error of another route), and for a refused credential (a 401): that
+ *  is this tab's session, which `humanizeError` words, not a setup to blame. Loom keeps
+ *  the one copy of those sentences: the dashboard shows them as sent and maps no code to
+ *  words of its own. */
+export function nextStepWords(e: unknown): string | null {
+  if (!(e instanceof ApiError) || e.status === 401) return null;
+  const sent = typeof e.detail.next_step === "string" ? e.detail.next_step.trim() : "";
+  const step = sent && isNoRead(e) ? NO_READ_WORDS : sent;
+  if (!step) return null;
+  return e.requestId ? `${step} Request id ${e.requestId}.` : step;
 }
 
 const isAbort = (e: unknown) => e instanceof DOMException && e.name === "AbortError";
@@ -86,22 +109,24 @@ const MAX_HISTORY = 50;
 
 /** The messages a new question goes with: the turns shown, but a question refused before
  *  any answer (it was never answered, and the person asks again) and no empty answer; the
- *  newest `MAX_HISTORY`, each cut to `MAX_MESSAGE_CHARS`. Each question is sent as it was
- *  asked: with the context line it carried. A starter chosen without asking the assistant
- *  (its card alone) was never asked. */
+ *  newest `MAX_HISTORY`, each cut to `MAX_MESSAGE_CHARS` and labelled with who said it (the
+ *  server fits them into its history budget). Each question is sent as it was asked: with
+ *  the context line it carried. A starter chosen without asking the assistant (its card
+ *  alone) was never asked. */
 export function conversation(turns: Turn[], question: string, context: AskContext | null = null): ChatMessage[] {
   const history: ChatMessage[] = [];
   for (const t of turns) {
     if (t.state === "refused" || t.state === "card") continue;
-    const sent = sentQuestion(t.question, t.withSources);
-    history.push({ role: "user", content: withContext(sent, t.context).slice(0, MAX_MESSAGE_CHARS) });
-    if (t.answer.trim()) history.push({ role: "assistant", content: t.answer.slice(0, MAX_MESSAGE_CHARS) });
+    const sent = withContext(sentQuestion(t.question, t.withSources), t.context);
+    history.push({ role: "user", content: sent.slice(0, MAX_MESSAGE_CHARS), speaker: "asker" });
+    if (t.answer.trim())
+      history.push({ role: "assistant", content: t.answer.slice(0, MAX_MESSAGE_CHARS), speaker: "assistant" });
   }
   return [...history.slice(-MAX_HISTORY), { role: "user", content: withContext(question, context) }];
 }
 
 interface ChatState {
-  /** Whose conversations these are; null until the panel knows (or with auth off). */
+  /** Whose conversations these are; null until the panel knows (or for a whoami that names no subject). */
   owner: Owner | null;
   /** The conversation shown; null for a new one nothing has been asked in. */
   id: string | null;
@@ -282,11 +307,12 @@ export function storedChanged(): void {
 }
 
 /** The owner the conversations are keyed by: the person, the org, the token's read scope
- *  and read user. Behind a proxy, whoami's subject (no token). With auth off, none: nothing
- *  is stored. */
+ *  and read user. Behind a proxy, or with auth off (the server's single user), whoami's
+ *  subject: there is no token. */
 export function ownerOf(whoami: ReturnType<typeof useStore.getState>["whoami"]): Owner | null {
-  if (isAuthDisabled() || !whoami?.subject) return null;
-  if (isProxyMode()) return { subject: whoami.subject, org: whoami.org ?? "", scope: "-", user: "-" };
+  if (!whoami?.subject) return null;
+  if (isProxyMode() || isAuthDisabled())
+    return { subject: whoami.subject, org: whoami.org ?? "", scope: "-", user: "-" };
   const scope = tokenReadScope(storedToken());
   return {
     subject: whoami.subject,
@@ -320,10 +346,15 @@ export function newConversationLine(now: string, old: string): string {
   return isCollectionName(old) ? `New chat in ${now}.` : `New chat in ${now}; the one about ${old} is in History.`;
 }
 
-/** The words of the answer's latest step while it streams, or null before the first. */
+/** What the answer read: its steps but the server's own (`host`), such as starting the text. */
+export function readSteps(t: Turn): Step[] {
+  return (t.steps ?? []).filter((s) => s.origin !== "host");
+}
+
+/** The label of the answer's latest step while it streams, or null before the first. */
 export function latestStep(t: Turn): string | null {
   const steps = t.steps ?? [];
-  return steps.length > 0 ? steps[steps.length - 1].text : null;
+  return steps.length > 0 ? steps[steps.length - 1].label : null;
 }
 
 /** Start a new conversation in `header` when the one shown is about another namespace and
@@ -555,7 +586,7 @@ async function answer(
           if (controller === mine) keptBack = null;
           update((t) => ({ answer: t.answer + text }));
         },
-        onCitations: (citations, landed, unknownNames, read) => {
+        onCitations: (citations, landed, unknownNames, read, scope, coverage) => {
           support = landed;
           allFound = landed === "supported" && citations.every((c) => c.verified);
           labelled = supportLabel(landed, citations, unknownNames)?.text ?? "";
@@ -566,6 +597,8 @@ async function answer(
             citations,
             support: landed,
             unknownNames,
+            scope,
+            ...(coverage ? { coverage } : {}),
             ...(read.listed ? { steps: read.steps, stepsCut: read.cut } : {}),
           }));
         },
@@ -582,6 +615,8 @@ async function answer(
           saidDone = seen(turnId);
           if (saidDone) announceAssistant("The answer is complete.");
         },
+        // Display only: the cost and time line under the answer is not said.
+        onDone: (completion) => update(() => ({ completion })),
       },
       mine.signal,
     );
@@ -626,22 +661,30 @@ async function answer(
   }
 }
 
-/** How the panel and the search's card word an answer that failed: one sentence that says
- *  what happened and that the question is kept (the turn keeps it, Retry asks it again),
- *  for the ends the dashboard can name surely (the stream cut short, the connection lost,
- *  the model stopping inside the stream); any other failure in the server's words. */
+/** How the panel and the search's card word an answer that failed. The dashboard names the
+ *  ends it sees itself, where Loom sent nothing (the stream cut short, the connection
+ *  lost), and that the question is kept (the turn keeps it, Retry asks it again). Any other
+ *  failure is Loom's next step with the request id (`nextStepWords`); from a server that
+ *  sends none, a failure of the answer inside the stream (`ASSISTANT_UPSTREAM_FAILED`) and
+ *  any other are in the server's words. */
 export function turnFailure(e: unknown, refusedBefore: boolean): string {
   const inStream = !refusedBefore;
   const code = e instanceof ApiError ? e.code : "";
   const raw = e instanceof Error ? e.message : String(e);
-  const lead =
+  const said = e instanceof ApiError ? e.serverMessage : "";
+  const ended =
     code === "STREAM_ENDED"
       ? "The answer stopped before it finished."
-      : inStream && code === "ASSISTANT_UPSTREAM_FAILED"
-        ? "The model stopped before the answer finished."
-        : !(e instanceof ApiError) && isLostConnection(raw)
-          ? "The connection to Loom was lost before the answer finished."
-          : null;
+      : !(e instanceof ApiError) && isLostConnection(raw)
+        ? "The connection to Loom was lost before the answer finished."
+        : null;
+  if (ended) return `${ended} Your question is kept.`;
+  const step = nextStepWords(e);
+  if (step) return step;
+  const lead =
+    inStream && code === "ASSISTANT_UPSTREAM_FAILED"
+      ? joinSentence(ERROR_CODE_PREFIXES.ASSISTANT_UPSTREAM_FAILED, said)
+      : null;
   return lead ? `${lead} Your question is kept.` : humanizeError(e, { read: true });
 }
 
@@ -690,7 +733,7 @@ function putBack(
       ? "No new answer came: the answer before it stays."
       : reason
         ? `Ask AI can't answer: ${SHORT_REASON[reason.kind]}. The answer before it stays.`
-        : `Not asked again: ${humanizeError(e, { read: true, bare: true })}`;
+        : `Not asked again: ${nextStepWords(e) ?? humanizeError(e, { read: true, bare: true })}`;
   // Try again asks it again: a refusal the panel shows, and an edit, whose words are
   // nowhere else once the field holds other text.
   const again = reason || question !== previous.question;
@@ -812,8 +855,10 @@ function cardAlone(
 ): void {
   if (controller !== mine) return;
   // A reason the panel shows in its short words; anything else (busy, over the cost cap, a
-  // failure) in the route's own words, so a wait and try again is said.
-  const why = reason ? SHORT_REASON[reason.kind] : humanizeError(e, { read: true, bare: true }).replace(/\.$/, "");
+  // failure) in Loom's next step, else the route's own words, so a wait and try again is said.
+  const why = reason
+    ? SHORT_REASON[reason.kind]
+    : (nextStepWords(e) ?? humanizeError(e, { read: true, bare: true })).replace(/\.$/, "");
   useChat.setState((st) => ({
     turns: st.turns.map((t) =>
       t.id === turnId && t.card

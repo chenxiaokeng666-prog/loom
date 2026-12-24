@@ -12,8 +12,9 @@ from typing import Any
 from server.core.vectors.private_first import best_similarity, each, search_private_first
 from server.identity.app import namespace_visibility
 from server.memory.api.models_search import _MemorySearchHit
-from server.memory.app.search.context import SearchContext
-from server.memory.app.search.filters import read_filters
+from server.memory.app.search import date_window
+from server.memory.app.search.context import SearchContext, entities_for, entity_groups_for
+from server.memory.app.search.filters import leg_input, read_filters
 from server.memory.app.search.graph import _graph_via_path
 from server.memory.app.search.knobs import (
     _recency_pool_weight,
@@ -46,7 +47,12 @@ def _plane_fields(h: Any) -> dict[str, Any]:
 def _search_query_for(ctx: SearchContext, ns: str) -> Any:
     from server.memory.app.retrieval import SearchQuery
 
-    input = ctx.input
+    input = leg_input(ctx.input, ns)
+    # Under `reviewed_only` or a date window a record or a chunk is never served, and one
+    # in the read's window would take the place of a row the check has yet to judge: the
+    # plan holds no record plane (`_plan_retrieval`), and chunk hits leave before the cut
+    # (`cap_chunk_share` at zero), after a long row's own chunks folded onto it.
+    rows_only = bool(getattr(input, "reviewed_only", False)) or date_window.asked(input)
     return SearchQuery(
         org=input.org,
         namespace=ns,
@@ -55,7 +61,8 @@ def _search_query_for(ctx: SearchContext, ns: str) -> Any:
         query_vec=ctx.query_vec,
         top_k=ctx.pool_top_k,
         key_axis=getattr(input, "key_axis", None),
-        entity_filter=ctx.effective_entity_filter,
+        entity_filter=entities_for(ctx, ns),
+        entity_groups=entity_groups_for(ctx, ns),
         query_text=input.query,
         search_mode=input.search_mode,
         alpha=input.alpha,
@@ -80,7 +87,8 @@ def _search_query_for(ctx: SearchContext, ns: str) -> Any:
         reinforcement_half_life_days=_reinforcement_half_life(input),
         reinforcement_half_life_use_scale=_reinforcement_half_life_use_scale(input),
         recency_pool_weight=_recency_pool_weight(input),
-        chunk_max_share=getattr(input, "chunk_max_share", None),
+        chunk_max_share=0.0 if rows_only else getattr(input, "chunk_max_share", None),
+        overlay=ctx.overlays.get(ns),
     )
 
 
@@ -89,6 +97,8 @@ def _leg_wanted(input: Any, leg: str) -> bool:
     field) means every leg. A caller that cannot show a session digest (the Memories page)
     leaves the session-summary leg out, which saves most of that request's read (~24 of 63 MB
     and 800 ms in one measured keystroke)."""
+    if leg == "sessions" and getattr(input, "reviewed_only", False):
+        return False  # a session digest is no memory row: the review check serves none
     legs = getattr(input, "legs", None)
     return legs is None or leg in legs
 
@@ -120,6 +130,7 @@ async def _search_one(ctx: SearchContext, ns: str) -> tuple[str, list[Any]]:
         # can see the answer was drawn from less than the store holds.
         log.warning("memory.search vector leg failed open on fresh-part error (ns=%s): %s", ns, e)
         _degradations.partial("clickhouse", "vector_leg_empty", "fresh-part code 10 after retries")
+        ctx.looked.failed.append(ns)
         return ns, []
 
 
@@ -201,6 +212,9 @@ async def _run_vector_legs(
             span=functools.partial(traced, "ch.query.memory_embeddings", top_k=input.top_k),
         )
 
+    reached = {ns for ns, _ in results_per_ns}
+    ctx.looked.unreached = tuple(ns for ns in ctx.namespaces if ns not in reached)
+
     # Join the entity-store ANN task launched before the vector legs.
     if entity_boost_task is not None:
         try:
@@ -212,7 +226,7 @@ async def _run_vector_legs(
     # Cross-namespace ordering is pure score-rank: private-first is already
     # enforced upstream (the private pass runs alone when it has a strong
     # hit), so when public rows are present we WANT a strong public hit to
-    # outrank noisy private rows, which score-rank does.
+    # outrank noisy rows of private namespaces, which score-rank does.
 
     # Each hit carries its RAW per-arm rank_score in
     # score_components["rank_score_raw"]; the ANN boost is recorded but not
@@ -299,6 +313,8 @@ def _stamp_row_fields[HitT](leg_hit: Any, wire_hit: HitT) -> HitT:
         _stamp_row_tags(wire_hit, getattr(leg_hit, "tags", None))
     if (identity := getattr(leg_hit, "identity", None)) is not None:
         wire_hit._row_identity = identity  # type: ignore[attr-defined]
+    if digest := getattr(leg_hit, "content_sha256", ""):
+        wire_hit._row_content_sha256 = digest  # type: ignore[attr-defined]
     if (chunk := getattr(leg_hit, "chunk", None)) is not None:
         wire_hit._row_chunk = chunk  # type: ignore[attr-defined]
     if "folded_from_chunk" in (getattr(leg_hit, "score_components", None) or {}):

@@ -9,7 +9,7 @@ import pytest
 from server.auth.answer_tokens import ANSWER_JTI_PREFIX
 from server.auth.jwt import AuthInfo
 from server.core.errors import (
-    AuthInsufficientError,
+    BackendUnavailableError,
     SessionProtectionRequiredError,
     ValidationError,
 )
@@ -214,7 +214,7 @@ async def test_no_routes_is_unavailable_only_after_the_administrator_check(monke
     "error",
     [
         SessionProtectionRequiredError(),
-        AuthInsufficientError("a personal signed-in identity is required"),
+        approval.connected_accounts.no_own_session(),
         approval.connected_accounts.unavailable(),
         approval.connected_accounts.OwnerUnavailable(),
     ],
@@ -238,3 +238,19 @@ async def test_another_validation_error_is_not_answered_as_a_refusal(monkeypatch
     monkeypatch.setattr(approval.connected_accounts, "own_subject", AsyncMock(side_effect=error))
     with pytest.raises(ValidationError):
         await approval.require_worker_setup_admin(admin.auth, "org", "team")
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_protection_proof_is_not_answered_as_a_refusal(monkeypatch) -> None:
+    """Fails when worker setup answers a protection proof that was not read as its plain
+    refusal, which a caller does not resend."""
+    admin = _Admin(monkeypatch)
+    error = BackendUnavailableError(
+        "Session protection state could not be confirmed; retry shortly",
+        operation="session_protection",
+        retry_after_s=5,
+    )
+    monkeypatch.setattr(approval.session_admission, "require", AsyncMock(side_effect=error))
+    with pytest.raises(BackendUnavailableError) as unread:
+        await approval.require_worker_setup_admin(admin.auth, "org", "team")
+    assert unread.value is error

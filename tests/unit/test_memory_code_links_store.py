@@ -1,15 +1,18 @@
 """The link store's statements against a recording client: an insert drops its rows
 again for memories an erasure removed meanwhile, writes that follow a read take the
 version after it, and each read is scoped as its callers rely on. Which memories the
-drop counts as holding no links is real SQL on clickhouse-local."""
+drop counts as holding no links, and what a backfill page returns, are real SQL on
+clickhouse-local."""
 
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from typing import Any
 
 import pytest
 
+from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.memory.store import code_links as store
 from server.settings import settings
 from tests.unit import clickhouse_local
@@ -70,6 +73,54 @@ async def test_an_insert_reads_no_memory_where_nothing_is_being_erased() -> None
 
 def test_a_link_row_types_every_column_the_store_writes() -> None:
     assert store.LinkRow.__required_keys__ == set(store.LINK_COLS)
+
+
+def test_link_columns_are_unchanged() -> None:
+    # the follow columns come from the engine's FollowRow, the rest from LinkRow: a row
+    # written by either build carries the same columns and defaults
+    assert store.LINK_COLS == {
+        "org": "",
+        "code_namespace": "",
+        "path": "",
+        "qualified_name": "",
+        "namespace": "",
+        "memory_id": "",
+        "memory_key": "",
+        "agent": "",
+        "user_id": "-",
+        "session_id": "-",
+        "inputs_hash": "",
+        "complete": 1,
+        "body_hash": "",
+        "checked_hash": "",
+        "start_line": 0,
+        "end_line": 0,
+        "state": "fresh",
+        "checked_commit": "",
+        "checked_path": "",
+        "anchored_commit": "",
+        "anchored_path": "",
+        "anchored_hash": "",
+        "anchored_name": "",
+        "baseline_commit": "",
+        "baseline_path": "",
+        "baseline_name": "",
+        "changed_since": "",
+        "former": [],
+        "policy_due": 0,
+        "suggestion": "",
+        "judged_hash": "",
+        "carried": 0,
+        "fingerprint_version": "",
+        "checked_at": None,
+        "changed_at": datetime(1970, 1, 1),
+        "deps_changed": [],
+        "deps_more": 0,
+        "deps_checked_commit": "",
+        "tombstoned_at": None,
+        "version": 0,
+        "covered": 0,
+    }
 
 
 @pytest.mark.asyncio
@@ -137,9 +188,10 @@ async def test_reads_are_scoped_as_their_callers_rely_on() -> None:
     assert await store.policy_due("o", "c", "v", limit=50, ch=ch) == ["m"]
     assert ch.sql[-1][1]["lim"] == 50
     assert await store.code_namespaces(ch=ch) == [("o", "c")]
-    assert await store.served_heads("o", [], ch=ch) == []
-    await store.served_heads("o", [("n", "k"), ("n", "k")], ch=ch)
-    assert ch.sql[-1][1]["keys"] == [("n", "k")]
+    assert await store.served_heads("o", [], scope=WHOLE_NAMESPACE, ch=ch) == []
+    ident = ("n", "a", "-", "-", "k")
+    await store.served_heads("o", [ident, ident], scope=WHOLE_NAMESPACE, ch=ch)
+    assert ch.sql[-1][1]["idents"] == [ident]
     assert await store.queue_horizon(ch=ch) == 7
     assert await store.queue_tail(ch=ch) == (1, 2, "o", "n", "a", "-", "-", "k")
     assert await store.for_identities([], ch=ch) == []
@@ -189,11 +241,13 @@ async def test_the_queue_is_read_after_the_cursor_up_to_the_cutoff() -> None:
     assert (positions, cutoff[0], heads[0]["pos"]) == ([pos], 100, pos)
     sql, params = ch.sql[1]
     assert "> {after:" in sql and params["cut"] == 100
-    # only the heads of memories that may name code: a repo: tag, a code namespace, a link
+    # only the heads of memories that may name code: a repo: tag, a code namespace, a link,
+    # or a PR or issue ref, which a memory of no repository any more must lose
     read, params = ch.sql[2]
     assert "startsWith(t, 'repo:')" in read and params["cns"] == ["code-a"]
-    # a link is looked for only under the page's identities, not the org's every link
-    assert read.count("memory_key) IN {ident:") == 2
+    assert "FROM loom.memory_event_refs WHERE" in read
+    # a link or a ref is looked for only under the page's identities, not the org's every one
+    assert read.count("memory_key) IN {ident:") == 3
 
 
 @pytest.mark.asyncio
@@ -202,18 +256,39 @@ async def test_a_backfill_page_reads_after_its_last_identity() -> None:
         "org": "o",
         "namespace": "n",
         "agent": "a",
-        "user_id": "-",
-        "session_id": "-",
+        "user_id": "u",
+        "session_id": "s",
         "memory_key": "k",
     }
     ch = _CH({"UNION DISTINCT": [[key]], "FROM loom.memory FINAL": [[key]]})
-    idents, heads = await store.backfill_page(("o", "n", "a", "-", "-", "j"), 50, ["code-a"], ch=ch)
-    assert idents == [("o", "n", "a", "-", "-", "k")] and heads == [key]
+    cursor = ("o", "n", "a", "u", "s", "j")
+    idents, heads = await store.backfill_page(cursor, 50, ["code-a"], ch=ch)
+    assert idents == [("o", "n", "a", "u", "s", "k")] and heads == [key]
     sql, params = ch.sql[0]
     assert (params["cns"], params["lim"]) == (["code-a"], 50)
-    # the cursor bound column by column, which loom.memory's primary index can use
-    assert "org >= {a0:String} AND (org > {a0:String} OR (namespace >= {a1:String}" in sql
-    assert "memory_key > {a5:String}" in sql and params["a5"] == "j"
+    # Each leg must apply the sort-key bound before it takes its page.
+    predicate = (
+        "(org > {a0:String} OR (org = {a0:String} AND "
+        "(namespace > {a1:String} OR (namespace = {a1:String} AND "
+        "(agent > {a2:String} OR (agent = {a2:String} AND "
+        "(user_id > {a3:String} OR (user_id = {a3:String} AND "
+        "(session_id > {a4:String} OR (session_id = {a4:String} AND "
+        "memory_key > {a5:String}))))))))))"
+    )
+    page = "ORDER BY org, namespace, agent, user_id, session_id, memory_key LIMIT {lim:UInt32}"
+    flat = " ".join(sql.split())
+    bound = f"{predicate} {page}"
+    assert flat.endswith(f") {page}")  # the union's own page, which `backfill` counts
+    # DISTINCT in each leg: a leg's LIMIT counts memories; one that counts a key's links or
+    # unmerged versions returns fewer, and the page's cursor passes the ones it left out.
+    leg = "SELECT DISTINCT org, namespace, agent, user_id, session_id, memory_key FROM"
+    assert (
+        f"{leg} loom.memory WHERE tombstoned_at IS NULL AND (arrayExists(t -> startsWith(t, "
+        f"'repo:'), tags) OR namespace IN {{cns:Array(String)}}) AND {bound}"
+    ) in flat
+    assert f"{leg} loom.memory_code_links FINAL WHERE tombstoned_at IS NULL AND {bound}" in flat
+    assert tuple(params[f"a{i}"] for i in range(len(cursor))) == cursor
+    assert ch.sql[1][1] == {"ident": idents}  # heads of the page's identities alone
     ch = _CH(
         {"namespace, code_change_policy": [[{"namespace": "n", "code_change_policy": "flag"}]]}
     )
@@ -359,7 +434,7 @@ async def test_lesson_excerpts_are_read_only_from_the_lesson_namespaces() -> Non
     memory = ("me", "a", "-", "-", "k", str(uuid.uuid4()))
     await code_plane_reads.served_excerpts("o", ["team", "me"], [memory], limit=3, ch=ch)
     ((sql, params),) = ch.sql
-    assert "namespace IN {nss:Array(String)}" in sql and params["nss"] == ["me", "team"]
+    assert "namespace IN {ls_g0:Array(String)}" in sql and params["ls_g0"] == ["me", "team"]
     assert await code_plane_reads.served_excerpts("o", [], [memory], limit=3, ch=ch) == []
     assert len(ch.sql) == 1
 
@@ -392,6 +467,82 @@ async def test_the_drop_takes_the_links_of_a_raw_tool_observation_and_of_a_memor
             "namespace, memory_id, memory_key, agent, state, version) VALUES ('o', 'c', "
             f"'src/flask/app.py', 'f', 'n', '{ids[name]}', '{keys[name]}', 'a', 'fresh', 1)"
         )
-    assert await store.drop_unlinkable("o", set(ids.values()), ch=ch) == 3
+    assert await store._drop_unlinkable(ch, {"o": set(ids.values())}) == 3
     left = await ch.query_all(f"SELECT memory_key {store._LIVE} ORDER BY memory_key")
     assert [r["memory_key"] for r in left] == [keys["lesson"]]
+
+
+@pytest.mark.skipif(clickhouse_local.CLICKHOUSE is None, reason="clickhouse binary not installed")
+@pytest.mark.asyncio
+async def test_a_backfill_page_counts_memories_not_their_links_or_versions(tmp_path) -> None:
+    ch = clickhouse_local.KeptCH(
+        tmp_path, clickhouse_local.ddl("memory"), clickhouse_local.ddl("memory_code_links")
+    )
+    # "m1" twice, as two unmerged versions; "l1" with three links: each counts once.
+    for key, version in (("m1", 1), ("m1", 2), ("m2", 1)):
+        await ch.execute(
+            "INSERT INTO loom.memory (org, namespace, agent, user_id, session_id, memory_key, "
+            "memory_id, value, status, tags, version) VALUES "
+            f"('o', 'n', 'a', '-', '-', '{key}', '{uuid.uuid4()}', '\"v\"', 'active', "
+            f"['repo:r'], {version})"
+        )
+    ids = {"l1": uuid.uuid4(), "l2": uuid.uuid4()}
+    for key, name in (("l1", "f"), ("l1", "g"), ("l1", "h"), ("l2", "f")):
+        await ch.execute(
+            "INSERT INTO loom.memory_code_links (org, code_namespace, path, qualified_name, "
+            "namespace, memory_id, memory_key, agent, state, version) VALUES ('o', 'c', "
+            f"'p.py', '{name}', 'n', '{ids[key]}', '{key}', 'a', 'fresh', 1)"
+        )
+    links, _ = await store.backfill_page(None, 2, [], ch=ch)
+    assert [i[-1] for i in links] == ["l1", "l2"]
+    memories, _ = await store.backfill_page(links[-1], 2, [], ch=ch)
+    assert [i[-1] for i in memories] == ["m1", "m2"]
+
+
+def _marked(state: str, since: str = "c2", **over: Any) -> store.LinkRow:
+    """A link row read back, checked on the 2nd; `over` its other columns."""
+    read = {"state": state, "changed_since": since, "checked_at": datetime(2026, 1, 2)}
+    return _row("m") | store.LINK_COLS | {"version": 4} | read | over  # type: ignore[return-value]
+
+
+FIRST, LATER = datetime(2026, 1, 1), datetime(2026, 2, 1)
+
+
+def test_the_time_of_a_mark_stays_while_its_state_and_commit_do(monkeypatch) -> None:
+    monkeypatch.setattr(store, "naive_utc_now", lambda: LATER)
+    held = _marked("changed", changed_at=FIRST)
+    # checked again, moved, found to be due: the mark is the one made on the 1st
+    for fields in ({"checked_at": LATER}, {"path": "b.py"}, {"policy_due": 1}):
+        assert store.link_row(held, follows=4, **fields)["changed_at"] == FIRST
+    for fields in ({"state": "missing"}, {"changed_since": "c3"}):  # another change
+        assert store.link_row(held, follows=4, **fields)["changed_at"] == LATER
+    fresh = store.link_row(held, follows=4, state="fresh", changed_since="")
+    assert fresh["changed_at"] == store.LINK_COLS["changed_at"]
+    assert store.link_row(fresh, follows=5, state="changed")["changed_at"] == LATER
+
+
+def test_a_link_first_written_stale_is_marked_then(monkeypatch) -> None:
+    monkeypatch.setattr(store, "naive_utc_now", lambda: LATER)
+    assert store.link_row(memory_id="m", state="changed")["changed_at"] == LATER
+    assert store.link_row(memory_id="m")["changed_at"] == store.LINK_COLS["changed_at"]
+    assert store.link_row(memory_id="m", state="changed", changed_at=FIRST)["changed_at"] == FIRST
+
+
+def test_every_writer_fixes_the_time_of_a_mark_an_older_build_made(monkeypatch) -> None:
+    """With no stored time a mark reads as made at the last check. A writer that moves
+    `checked_at` alone would carry it past the moment a person said the memory holds."""
+    monkeypatch.setattr(store, "naive_utc_now", lambda: LATER)
+    old = _marked("missing")
+    assert store.link_row(old, follows=4, checked_at=LATER)["changed_at"] == old["checked_at"]
+    (gone,) = store.tombstones([old])
+    assert (gone["changed_at"], gone["checked_at"]) == (old["checked_at"], LATER)
+
+
+def test_a_row_written_as_read_keeps_its_four_columns() -> None:
+    callee: store.ChangedCallee = {"path": "b.py", "name": "g", "commit": "c3", "at": FIRST}
+    held = {"changed_at": FIRST, "deps_more": 2, "deps_checked_commit": "c4"}
+    read = _marked("changed", **held, deps_changed=[callee])
+    written = store.link_row(read, follows=4)
+    assert (held | {"deps_changed": [callee]}).items() <= written.items()
+    (gone,) = store.tombstones([read])
+    assert (gone["deps_changed"], gone["deps_more"]) == ([], 0)

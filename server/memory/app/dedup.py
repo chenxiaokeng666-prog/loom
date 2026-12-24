@@ -19,9 +19,13 @@ import uuid
 from collections.abc import Callable
 from typing import Any, Literal
 
+from server.core import label_scope, pg
+from server.core.ch_params import fitting
+from server.core.hashing import sha256_value
 from server.identity.app.request_scope import request_scope
 from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.memory.api.models_graph import (
+    MAX_DEDUP_CONFIRM_KEY,
     MemoryDedupCollapseInput,
     MemoryDedupCollapseOutput,
     MemoryDedupListInput,
@@ -40,13 +44,19 @@ from server.memory.api.models_graph import (
     _LineageSupporter,
     _MemoryRelatedHit,
 )
+from server.memory.app import identity as identity_app
 from server.memory.app import webhooks
+from server.memory.app.decision_trust import apply_head_trust
 from server.memory.app.learning_access import candidate_visible
+from server.memory.app.read_receipts import note_selected
 from server.memory.domain import assistant_rules
 from server.memory.domain.definitions import DEFINITION_DRAFT_KINDS
+from server.memory.domain.delete_marks import trace_body
 from server.memory.domain.memory_types import is_definition
 from server.memory.domain.promotion_source import parse_promotion_source
+from server.memory.store import pg_memory, protection_gate
 from server.memory.store.rows import MemoryRow
+from server.observability import degradations
 
 
 async def _lineage_from_memory_tags(input: MemoryLineageInput) -> MemoryLineageOutput:
@@ -57,17 +67,19 @@ async def _lineage_from_memory_tags(input: MemoryLineageInput) -> MemoryLineageO
     from server.core.ch import get_client
 
     ch = get_client()
+    params: dict[str, Any] = {"org": input.org, "k": input.memory_key}
+    in_label = await label_scope.where(params, org=input.org, targets=[input.namespace])
     row = await ch.query_one(
-        """
+        f"""
         SELECT tags, created_at, user_id, agent, actor, source_trace, source_resource_id
         FROM loom.memory FINAL
-        WHERE org = {org:String}
-          AND namespace = {ns:String}
-          AND memory_key = {k:String}
+        WHERE org = {{org:String}}
+          AND {in_label}
+          AND memory_key = {{k:String}}
           AND tombstoned_at IS NULL
         LIMIT 1
         """,
-        params={"org": input.org, "ns": input.namespace, "k": input.memory_key},
+        params=params,
     )
     if row is None:
         return MemoryLineageOutput(found=False, memory_key=input.memory_key)
@@ -128,7 +140,7 @@ async def _lineage_from_memory_tags(input: MemoryLineageInput) -> MemoryLineageO
         promoted_by=promoted_by,
         promoted_at=row.get("created_at"),
         rationale=f"Imported via {source_kind}" if source_kind else "",
-        source_trace=str(row.get("source_trace") or ""),
+        source_trace=trace_body(row.get("source_trace")),
         source_resource_id=str(row.get("source_resource_id") or ""),
         mechanism=(
             "review" if cand_id else ("import" if source_kind == "curated_doc" else "unknown")
@@ -147,11 +159,12 @@ async def handle_memory_lineage(input: MemoryLineageInput) -> MemoryLineageOutpu
     response.
     """
     from server.insights.app.audit import audit_rows_for_request
+    from server.memory.store import learnings as learnings_repo
     from server.memory.store import shared as shared_repo
     from server.observability.otel import traced
 
     with traced(
-        "ch.query.memory.lineage",
+        "memory.lineage.read",
         memory_key=input.memory_key,
         scope=input.scope,
     ):
@@ -192,8 +205,6 @@ async def handle_memory_lineage(input: MemoryLineageInput) -> MemoryLineageOutpu
             cand_id_raw = target.get("promoted_from_candidate_id")
             cand_id = str(cand_id_raw) if cand_id_raw else ""
             if cand_id:
-                from server.memory.store import learnings as learnings_repo
-
                 cand_row = await learnings_repo.find_candidate(
                     input.org,
                     input.namespace,
@@ -218,7 +229,7 @@ async def handle_memory_lineage(input: MemoryLineageInput) -> MemoryLineageOutpu
             elif promoted_at is not None and not is_definition(target):
                 # A definition without an explicit candidate cannot use a key/time
                 # match: it could name another draft of the same key.
-                cand_row = await shared_repo.find_candidate_for_promotion(
+                cand_row = await learnings_repo.find_candidate_for_promotion(
                     input.org,
                     input.namespace,
                     input.memory_key,
@@ -275,27 +286,43 @@ async def handle_memory_lineage(input: MemoryLineageInput) -> MemoryLineageOutpu
 async def handle_memory_dedup_list(input: MemoryDedupListInput) -> MemoryDedupListOutput:
     """List status='duplicate' clusters under a namespace.
 
-    Scans `find_duplicate_clusters`, then point-fetches each canonical row
-    to enrich the response with memory_key + agent for display.
+    Read the canonical keys and writers together for the page. A canonical the
+    caller's label scope leaves out is not named, not even by its id, as a conflict's
+    hidden peer is not; its duplicates, which the caller reads, are listed.
     """
     import server.memory.store as memory_repo
+    from server.core.ch import decision_reads, get_client, sequential_reads
+    from server.memory.store import conflicts as conflicts_repo
 
-    rows = await memory_repo.find_duplicate_clusters(
-        input.org,
-        input.namespace,
-        limit=input.limit,
-    )
+    # A pending rewrite can leave a stale original in both reads of the preview.
+    current = True
+    if pg.enabled():
+        seen = await pg_memory.barrier(
+            input.org, [input.namespace], pg_memory.MEMORY_ROW, parked="history", marked=True
+        )
+        current = not (seen.behind or seen.parked or seen.marked)
+    # The preview can feed a delete. A lagging replica can return an older version as a hit.
+    with sequential_reads(), decision_reads():
+        rows = await memory_repo.find_duplicate_clusters(
+            input.org,
+            input.namespace,
+            limit=input.limit,
+        )
+        named = await conflicts_repo.ids_in_scope(
+            get_client(),
+            input.org,
+            input.namespace,
+            [r.canonical_id for r in rows if r.canonical_id],
+            WHOLE_NAMESPACE,
+        )
 
+        refs = await memory_repo.canonical_refs(input.org, input.namespace, sorted(named))
+    # Replacing the original would orphan any copies the label filter hid.
+    whole = not (await label_scope.scope(input.org, [input.namespace])).narrows
     clusters: list[_DedupCluster] = []
     for row in rows:
-        canonical_id = row.canonical_id
-        canonical_key = ""
-        canonical_agent = ""
-        if canonical_id:
-            canon = await memory_repo.get_canonical_row(input.org, canonical_id)
-            if canon is not None:
-                canonical_key = canon.memory_key
-                canonical_agent = canon.agent
+        canonical_id = row.canonical_id if row.canonical_id in named else ""
+        canon = refs.get(canonical_id)
         duplicates = [
             _DedupDuplicate(
                 memory_id=str(d[0]),
@@ -305,11 +332,27 @@ async def handle_memory_dedup_list(input: MemoryDedupListInput) -> MemoryDedupLi
             )
             for d in row.dups
         ]
+        revision = ""
+        if (
+            current
+            and whole
+            and canon
+            and 1 <= len(canon.memory_key) <= MAX_DEDUP_CONFIRM_KEY
+            and not canon.held
+            and not row.held
+            and row.dup_count == len(duplicates)
+        ):
+            # The list has no fixed order and a rewrite preserves the memory's id.
+            revision = sha256_value(
+                [canonical_id, canon.version, sorted((str(d[0]), int(d[4])) for d in row.dups)]
+            )
         clusters.append(
             _DedupCluster(
                 canonical_id=canonical_id,
-                canonical_key=canonical_key,
-                canonical_agent=canonical_agent,
+                canonical_key=canon.memory_key if canon else "",
+                canonical_agent=canon.agent if canon else "",
+                canonical_created_at=canon.created_at if canon else None,
+                bulk_revision=revision,
                 dup_count=row.dup_count,
                 duplicates=duplicates,
             )
@@ -425,10 +468,11 @@ async def handle_memory_dedup_resolve(input: MemoryDedupResolveInput) -> MemoryD
             raise _pair_not_found()  # resolved, deleted or flagged anew since it was read
         duplicate_tombstoned = True
     elif input.decision == "keep_duplicate":
-        # The canonical's lock, then the duplicate's flag: a failure before the
+        # The canonical's lock and protection, then the duplicate's flag: a failure before the
         # canonical's delete (a lock taken on it since this check, 423) leaves both live
         # and the pair out of the queue, never a duplicate pointing at a deleted canonical.
         _lock.assert_unlocked(canon_row, "delete", op="memory.dedup_resolve")
+        await protection_gate.refuse_early([canon_row], "delete")
         await _clear_flag()
         canonical_tombstoned = await _tombstone(canon_row)  # False: deleted since
     elif input.decision == "keep_both":
@@ -468,23 +512,44 @@ async def handle_memory_related(input: MemoryRelatedInput) -> MemoryRelatedOutpu
         user_id=input.user_id,
         session_id=input.session_id,
     )
+    scope = request_scope()
+    resolved: list[identity_app.EntityIdentity] = []
+
+    async def groups(source: list[str]) -> list[list[str]]:
+        # each source entity's cluster, counted once; a hidden one shares nothing
+        ident = await identity_app.resolve(input.org, input.namespace, source, op="memory.related")
+        resolved.append(ident)
+        by_display: dict[str, dict[str, None]] = {}
+        for name in source:
+            by_display.setdefault(ident.display(name), {}).update(
+                dict.fromkeys(ident.matching(name))
+            )
+        names = list(dict.fromkeys(n for g in by_display.values() for n in g))
+        kept = set(fitting(names))
+        identity_app.note_capped("memory.related", ident, source)
+        if len(kept) < len(names):
+            degradations.partial("memory.related", "identity_capped")
+        return [held for g in by_display.values() if (held := [n for n in g if n in kept])]
+
     with traced("ch.query.memory.related", memory_key=input.memory_key):
         source_entities, rows = await memory_repo.find_related_by_entities(
             identity,
             input.memory_key,
             top_k=input.top_k,
             min_overlap=input.min_overlap,
-            scope=request_scope(),
+            groups=groups,
+            scope=scope,
         )
 
     if not source_entities:
         # Distinguish "row missing" from "row exists but no entities".
-        src = await memory_repo.get_by_key(
-            identity, input.memory_key, fresh=True, scope=request_scope()
-        )
+        src = await memory_repo.get_by_key(identity, input.memory_key, fresh=True, scope=scope)
         reason = "source_not_found" if src is None else "source_has_no_entities"
         return MemoryRelatedOutput(results=[], source_entities=[], reason=reason)
 
+    # A related row's receipt takes the version read here, with no hash: the statement
+    # selects none.
+    note_selected(input.namespace, rows)
     hits = [
         _MemoryRelatedHit(
             memory_key=r["memory_key"],
@@ -495,10 +560,17 @@ async def handle_memory_related(input: MemoryRelatedInput) -> MemoryRelatedOutpu
         )
         for r in rows
     ]
+    await apply_head_trust(
+        input.org,
+        [(h, {**r, "namespace": input.namespace}) for h, r in zip(hits, rows, strict=True)],
+    )
+    matched = {n for h in hits for n in h.shared_entities}
+    block = resolved[0].block(scope=scope, matched=matched) if resolved else []
     return MemoryRelatedOutput(
         results=hits,
         source_entities=source_entities,
         reason="",
+        identity=block or None,
     )
 
 

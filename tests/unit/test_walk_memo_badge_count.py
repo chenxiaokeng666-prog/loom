@@ -26,8 +26,8 @@ def _fresh(monkeypatch: pytest.MonkeyPatch) -> None:
     facts_handler.reset_traverse_cache()
     agents_handler.reset_connected_cache()
 
-    async def _never_written(org: str, ns: str, *, wait_s: float) -> tuple[None, datetime]:
-        return None, datetime.now(UTC)
+    async def _never_written(org: str, ns: str, *, wait_s: float) -> graph_write_marks.LastWrite:
+        return graph_write_marks.LastWrite(written=None, started=datetime.now(UTC))
 
     monkeypatch.setattr(graph_write_marks, "last_write", _never_written)
 
@@ -38,7 +38,7 @@ async def test_the_same_walk_within_a_minute_is_answered_from_the_memo(
 ) -> None:
     walks = 0
 
-    async def fake_walk(inp: FactsTraverseInput) -> FactsTraverseOutput:
+    async def fake_walk(inp: FactsTraverseInput, *, follow: Any, rmap: Any) -> FactsTraverseOutput:
         nonlocal walks
         walks += 1
         return FactsTraverseOutput(seed=inp.seed_entity, nodes=[], truncated=False)

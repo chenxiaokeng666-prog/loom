@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import HTTPException
 
-from server.core import pg
+from server.core import pg, pg_registry
 from server.memory import store
 from server.memory.api.models_admin import MemoryConsolidateInput
 from server.memory.api.models_crud import MemoryRestoreInput
@@ -32,7 +32,13 @@ def guarded(monkeypatch, request):
     monkeypatch.setattr(
         blacklist_guard,
         "_cache",
-        [blacklist_guard.BlacklistPattern("p", "o", "n", "blocked", "substring", "namespace", "")],
+        blacklist_guard._by_org(
+            [
+                blacklist_guard.BlacklistPattern(
+                    "p", "o", "n", "blocked", "substring", "namespace", ""
+                )
+            ]
+        ),
     )
     return policy
 
@@ -44,18 +50,20 @@ def copy_pattern(monkeypatch, guarded, request):
         monkeypatch.setattr(
             blacklist_guard,
             "_cache",
-            [
-                blacklist_guard.BlacklistPattern(
-                    "p",
-                    "o",
-                    "n",
-                    pattern,
-                    "regex",
-                    "namespace",
-                    "",
-                    compiled=blacklist_guard.compile_regex(pattern),
-                )
-            ],
+            blacklist_guard._by_org(
+                [
+                    blacklist_guard.BlacklistPattern(
+                        "p",
+                        "o",
+                        "n",
+                        pattern,
+                        "regex",
+                        "namespace",
+                        "",
+                        compiled=blacklist_guard.compile_regex(pattern),
+                    )
+                ]
+            ),
         )
 
 
@@ -125,7 +133,11 @@ async def test_rollback_checks_later_batches_before_writing_the_first(
     monkeypatch, guarded, copy_pattern
 ):
     monkeypatch.setattr(namespace_rollback, "_INSERT_BATCH", 1)
-    historical = [row("allowed"), row()]
+    # Each under the key of its action, as the version read answers them: the preflight
+    # puts the rows in the plan's order by their identity.
+    historical = [
+        r.model_copy(update={"memory_key": str(i)}) for i, r in enumerate([row("allowed"), row()])
+    ]
 
     async def reinstated(org, namespace, actions, **kw):
         return [(historical[int(a.memory_key)], row("head")) for a in actions]
@@ -248,7 +260,10 @@ async def test_a_blocked_payload_does_not_create_namespace_or_grants(monkeypatch
     monkeypatch.setattr(namespaces, "get_client", lambda: ch)
     monkeypatch.setattr(namespaces._registry, "resolve_subject", lambda: "owner")
     monkeypatch.setattr(namespaces._registry, "insert_admin_grant", grant)
-    monkeypatch.setattr(namespaces.registration, "refused_as_in_use", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        namespaces._registry.registration, "refused_as_in_use", AsyncMock(return_value=False)
+    )
+    monkeypatch.setattr(pg_registry, "row", AsyncMock(return_value=None))  # a new name
     monkeypatch.setattr(pg_memory, "erased_ids", AsyncMock(return_value=set()))
     payload = NamespaceSnapshotOutput(
         snapshot_id="22222222-2222-2222-2222-222222222222",

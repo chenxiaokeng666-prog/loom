@@ -7,6 +7,7 @@ step: scip-python reads the tree)."""
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from server.code.app.index import compiler_tier, sandbox
 from server.code.workers import scip_py_delta as w
 from tests.unit.code_fixtures import repo_config
 
@@ -124,7 +126,7 @@ async def test_first_run_is_full_and_the_delta_is_applied(monkeypatch, tmp_path:
     monkeypatch.setattr(w, "_run_harness", fake_harness)
     applied: list[str] = []
 
-    async def fake_apply(repo, org, ns, delta):
+    async def fake_apply(repo, org, ns, delta, **_):
         applied.append(delta.commit)
         from server.code.app.index.scip_delta import ScipApplyStats
 
@@ -143,7 +145,7 @@ async def test_first_run_is_full_and_the_delta_is_applied(monkeypatch, tmp_path:
     assert git_kwargs[0]["timeout_s"] == 7777.0
     assert git_kwargs[1]["timeout_s"] == 7777.0
     assert applied == ["b" * 40]
-    repo.set_state.assert_awaited_with("org", "code-py", "scip_commit_py", "b" * 40)
+    repo.set_state.assert_any_await("org", "code-py", "scip_commit_py", "b" * 40)
 
 
 @pytest.mark.asyncio
@@ -169,7 +171,7 @@ async def test_no_python_change_in_window_advances_the_watermark(monkeypatch, tm
     with p1, p2:
         res = await w.run_pass()
     assert res.deltas_applied == 0 and not res.errors
-    repo.set_state.assert_awaited_with("org", "code-py", "scip_commit_py", "b" * 40)
+    repo.set_state.assert_any_await("org", "code-py", "scip_commit_py", "b" * 40)
 
 
 @pytest.mark.asyncio
@@ -195,7 +197,7 @@ async def test_a_refused_delta_holds_the_tier_until_the_cap_is_raised(monkeypatc
         files = [{"path": "pkg/a.py", "symbols": [], "edges": []}]
         delta_path.write_text(json.dumps({"delta_version": 1, "commit": head, "files": files}))
 
-    async def fake_apply(repo, org, ns, delta):
+    async def fake_apply(repo, org, ns, delta, **_):
         from server.code.app.index.scip_delta import ScipApplyStats
 
         return ScipApplyStats(files=1)
@@ -250,7 +252,7 @@ def _held_tier(monkeypatch, tmp_path: Path, state: dict[str, str]) -> tuple[Asyn
         files = [{"path": f"pkg/m{i}.py", "symbols": [], "edges": []} for i in range(n)]
         delta_path.write_text(json.dumps({"delta_version": 1, "commit": head, "files": files}))
 
-    async def fake_apply(repo, org, ns, delta):
+    async def fake_apply(repo, org, ns, delta, **_):
         from server.code.app.index.scip_delta import ScipApplyStats
 
         return ScipApplyStats(files=0)
@@ -329,3 +331,50 @@ def test_harness_env_passes_only_the_named_variables(monkeypatch, tmp_path: Path
     env = w._harness_env(tmp_path / "delta.json", _Cfg())
     assert env["PIP_TOKEN"] == "t0k" and "OTHER_TOKEN" not in env
     assert "PIP_TOKEN" not in w._harness_env(tmp_path / "delta.json", _Cfg(source="registry"))
+
+
+# Where a repository job runs: (sandbox probed available, under Seatbelt).
+_WHERE = {"sandbox": (True, False), "plain": (False, False), "seatbelt": (True, True)}
+
+
+@pytest.mark.parametrize(
+    ("where", "heap", "limit", "job", "logs"),
+    [
+        ("sandbox", 16384, 16384, "12288", 1),
+        ("sandbox", 12288, 16384, "12288", 0),
+        ("sandbox", 8192, 16384, "8192", 0),
+        ("sandbox", 8192, 8192, "6144", 1),
+        ("plain", 16384, 8192, "16384", 0),
+        ("seatbelt", 16384, 8192, "16384", 0),
+    ],
+)
+def test_the_heap_is_held_under_the_sandboxs_data_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    where: str,
+    heap: int,
+    limit: int,
+    job: str,
+    logs: int,
+) -> None:
+    """Inside the sandbox on Linux a heap at each process's data limit is never reached:
+    the kernel refuses node's memory first and it aborts with std::bad_alloc, naming no
+    setting. So the job gets at most three quarters of the limit, logged once for the
+    same values however many passes read it. A plain child and a Seatbelt job have no
+    data limit and get the heap as set."""
+    monkeypatch.setattr(sandbox, "_available", _WHERE[where][0])
+    monkeypatch.setattr(sandbox, "_SEATBELT", _WHERE[where][1])
+    monkeypatch.setattr(compiler_tier, "_heap_caps_logged", set())
+    monkeypatch.setattr(w.settings, "code_scip_python_path", str(tmp_path / "scip-python"))
+    monkeypatch.setattr(w.settings, "code_scip_py_heap_mb", heap)
+    monkeypatch.setattr(w.settings, "code_sandbox_memory_mb", limit)
+    with caplog.at_level(logging.INFO, logger=compiler_tier.logger.name):
+        envs = [w._harness_env(tmp_path / "delta.json", _Cfg()) for _ in range(2)]
+    assert [env["SCIP_PYTHON_HEAP_MB"] for env in envs] == [job, job]
+    capped = [r.getMessage() for r in caplog.records if "heap capped" in r.getMessage()]
+    message = (
+        f"LOOM_CODE_SCIP_PY_HEAP_MB={heap}: heap capped at {job} MiB, three quarters of "
+        "LOOM_CODE_SANDBOX_MEMORY_MB"
+    )
+    assert capped == [message] * logs

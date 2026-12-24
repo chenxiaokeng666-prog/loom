@@ -21,12 +21,15 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
 from server import __version__, boot
+from server.auth import org_host
 from server.auth.public_url import (
     cors_origin_list,
     host_header_allowed,
     origin_matches_host,
+    own_origin,
     same_origin,
 )
+from server.auth.single_user import bind_http_socket
 from server.code.app.index.repo_modes import repo_umask
 from server.core import readiness as _readiness
 from server.core import retirement
@@ -35,13 +38,14 @@ from server.core.errors import classified
 from server.core.logging_config import configure_logging
 from server.insights.app.provider_barrier import participant_lifespan
 from server.knowledge.app.mcp_worker_runtime import source_worker_runtime
-from server.memory.app import embedder_calibration
-from server.observability import get_emitter
+from server.memory.app import embedder_calibration, pg_lanes
+from server.observability import get_emitter, loop_lag
 from server.operations.capabilities import operation_rows
 from server.operations.registry import retains_no_payload
 from server.settings import settings
 from server.transport import http as http_transport
 from server.transport import mcp as mcp_transport
+from server.transport import mcp_server_card
 from server.transport.request_scope import HTTPApplication
 from server.wiring import wire
 
@@ -75,7 +79,7 @@ async def _shut_down(ch: Any, lease: Any, supervisor: Any, emitter: Any) -> None
 
     started = time.monotonic()
     await _instances.stop(ch)
-    left = max(0.0, boot.SHUTDOWN_DRAIN_BUDGET_S - (time.monotonic() - started))
+    left = max(0.0, _instances.SHUTDOWN_DRAIN_BUDGET_S - (time.monotonic() - started))
     from server.core.background import create_deferred_task
 
     drains = create_deferred_task(
@@ -87,11 +91,11 @@ async def _shut_down(ch: Any, lease: Any, supervisor: Any, emitter: Any) -> None
 
         logging.getLogger(__name__).warning(
             "shutdown drains exceeded %.0f s; permanent retirement remains unproved",
-            boot.SHUTDOWN_DRAIN_BUDGET_S,
+            _instances.SHUTDOWN_DRAIN_BUDGET_S,
         )
     else:
         await drains
-    unused = max(0.0, boot.SHUTDOWN_DRAIN_BUDGET_S - (time.monotonic() - started))
+    unused = max(0.0, _instances.SHUTDOWN_DRAIN_BUDGET_S - (time.monotonic() - started))
     await boot.leave_deployment(ch, budget_s=SHUTDOWN_RETIRE_S + unused)
 
 
@@ -117,6 +121,8 @@ async def _shutdown_drains(lease: Any, supervisor: Any, emitter: Any) -> None:
         with contextlib.suppress(TimeoutError):
             # not a setting: one shutdown step
             await asyncio.wait_for(mcp_runs.drain_ledger_writes(), 5.0)
+        # The publication lanes end their passes and give up their slots.
+        await pg_lanes.stop()
         await boot.drain_writes()
         # The judge emits a cost event and posts scores: it stops before the
         # emitter and the score queue drain, and both before the HTTP clients close.
@@ -135,6 +141,10 @@ async def _shutdown_drains(lease: Any, supervisor: Any, emitter: Any) -> None:
     producers = tuple(retirement.get_gate().producers)
     if producers:
         await asyncio.gather(*producers, return_exceptions=True)
+    # After the last request and producer, before the exporter's final export.
+    from server.observability import usage_meter
+
+    await usage_meter.drain()
     _otel.shutdown()
     from server.clients import _http as _http_clients
 
@@ -178,8 +188,12 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         dev_secret=settings.jwt_secret_is_dev_default(),
     )
     from server.auth.keyring import weak_keys
+    from server.core import ttl_cache
 
     boot.require_identity_settings()
+    boot.require_local_rerank_package()
+    ttl_cache.warn_unknown_names()
+    boot.warn_body_pools()
     boot.require_safe_bind(
         bind_host=settings.bind_host,
         public_base_url=settings.public_base_url,
@@ -203,6 +217,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     await boot.require_clickhouse_ready()
     ch = get_client()
     await ch.connect()
+    # Before this process enrolls, so a refused boot leaves no participant behind.
+    await boot.require_embedder_before_enrolling(ch)
     # What /v1/health/ready checks; each answers not-ready until its state loads.
     boot.register_readiness_checks(ch)
 
@@ -214,6 +230,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # later ones find nothing pending.
     from server.core.schema import migrate as _migrate_mod
 
+    # Postgres's migrations first: the ClickHouse ones' fence is a row of its leases.
+    await boot.start_postgres(ch)
     rc = await boot.run_fenced_boot_migrations(
         ch,
         # The preflight already ran above, before the first connect.
@@ -221,13 +239,11 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         enabled=bool(settings.boot_migrate),
         pending=_migrate_mod.pending_names,
     )
-    if rc != 0:
-        raise RuntimeError(
-            f"schema migrations failed on boot (exit code {rc}); "
-            f"refusing to start workers against an inconsistent schema"
-        )
+    boot.require_migrated(rc, _migrate_mod.FAILED_MIGRATION)
     await boot.require_keeper(ch)
     await boot.require_storage_authority(ch)
+    await boot.point_sql_surface(ch)
+    await boot.carry_clickhouse_only_rows(ch)
     await boot.require_session_protection(ch)
     # The deployment's cell state, before the first heartbeat reports this process
     # serving and before the lease is decided on it.
@@ -251,7 +267,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     track(
         await _instances.start(
             ch,
-            _leader.leads_deployment,
+            _leader.leading_term,
             label=_instance_mod.instance_label() or "",
             workers_lease=_leader.advertised_lease,
             on_beat=boot.refresh_instance_state,
@@ -261,9 +277,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     from server.core.background import register_buffer_drainer
 
     register_buffer_drainer("boot-writes", boot.drain_writes)
-    from server.insights.app.provider_runtime import load_active_configuration, refresh_loop
-
-    await load_active_configuration()
+    await boot.open_sealed_values()
+    await boot.load_entity_key()
 
     emitter = get_emitter()
     await emitter.start()
@@ -272,12 +287,13 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 
     from server.workers import child as _workers_child
 
-    # Every serving process runs this lifespan; one of the deployment's runs
-    # the background workers, the holder of the ClickHouse lease, in a child
-    # process of its own unless LOOM_WORKERS_PROCESS=inline.
+    # Every serving process runs this lifespan; one of the deployment's runs the background
+    # workers, the holder of the workers lease, in a child process of its own unless
+    # LOOM_WORKERS_PROCESS=inline.
     lease = await _leader.decide_supervisor(settings.workers_mode())
     supervisor = _workers_child.worker_runner(lease, retire_child=retire_reaped_process)
     _leader.set_current(lease)
+    _leader.serve_shards()
     # Apply per-table retention overrides from LOOM_RETENTION_*_DAYS, if set —
     # from the deployment's leader only, and only where the TTL differs.
     from server.core.model_work_gate import get_model_work_gate
@@ -299,45 +315,50 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         track(task)
     probe_listener = boot.start_probe_listener()
     track(boot.start_runtime_overrides())
+    track(boot.start_transfer_scratch_sweep())
     await probe_reader_user(ch)
     from server.insights.app import analysis as _analysis
 
     # Provisioned and probed in the background: the lease can wait for minutes.
-    track(_analysis.start_probe_loop())
+    if settings.ch_users_per_statement():
+        track(_analysis.start_probe_loop())
     track(boot.start_tracker_sources_refresher(ch))
     from server.code.app.index import repo_registry as _repo_registry
 
     track(await _repo_registry.start_refresher(ch))
-    from server.code.app.index import mirrors as _mirrors
+    from server.live.app import egress_hosts as _live_egress_hosts
 
-    mirror_loop = _mirrors.start_warmup()
-    if mirror_loop is not None:
-        retirement.get_gate().track(mirror_loop)
+    # The outbound host check lists each org's approved live source hosts for its live calls.
+    track(await _live_egress_hosts.start_refresher(ch))
+    for loop in boot.start_mirror_loops():
+        track(loop)
     boot.publish_frontend_assets(ch)
     boot.mark_process_start(ch)
-    # The tracker registry, the runtime overrides and this build's bundle
-    # load before the first request (bounded; readiness stays false until the
-    # first two do).
+    # The tracker registry, the runtime overrides and this build's bundle load before the
+    # first request (bounded; readiness stays false until the first two do).
     await boot.await_warm_up(
         settings.boot_warmup_timeout_s,
         ("tracker_registry", "runtime_overrides", "frontend_assets"),
     )
+    # Each process evaluates its own ClickHouse and migrations gates before its first probe.
+    await _readiness.run_startup_gates()
+    boot.build_embedder()
+    pg_lanes.start()  # Postgres mode: this process's share of the publication lanes
     if lease.held:
         supervisor.start_all()
-    else:
+    elif not boot.start_sharded_workers():
         logging.getLogger(__name__).info(
             "WorkerSupervisor: not started in pid %s — %s", os.getpid(), lease.reason
         )
+    boot.freeze_startup_heap()  # no await since start_all(): no worker has run yet
     lease_loop = boot.start_lease_loop(lease, supervisor, ch)
     if lease_loop is not None:
         track(lease_loop)
 
-    if not get_model_work_gate().closed:
-        await boot.provider_report()
-        await boot.probe_vector_capabilities(ch)
-        await boot.calibrate_similarity_gates()
-
-    track(asyncio.create_task(refresh_loop(), name="provider-configuration-refresh"))
+    await boot.probe_providers(ch)
+    track(boot.start_configuration_refresh())
+    for task in boot.start_health_snapshots():
+        track(task)
     # SIGTERM: not ready first, the port closes LOOM_SHUTDOWN_READY_DELAY_S later.
     boot.install_drain_on_sigterm()
 
@@ -354,11 +375,12 @@ async def _with_repo_umask(target: FastAPI) -> AsyncIterator[None]:
     """`lifespan` under the code repos umask, so with `code_repos_shared_gid` set every
     clone, checkout and workers child this process starts writes group-writable files.
     The previous umask comes back once the lifespan ends, after the inline workers stop
-    or a failed start."""
+    or a failed start. The event loop's lag is sampled after the lifespan has started."""
     with repo_umask():
         async with (
             source_worker_runtime(settings.knowledge_source_worker_routes_file),
             lifespan(target),
+            loop_lag.sampling(),
         ):
             yield
 
@@ -401,6 +423,11 @@ from server.transport.tenancy_gate import TenancyMiddleware  # noqa: E402
 
 app.add_middleware(TenancyMiddleware)
 
+# Wraps the tenancy check, whose token verification reads each request's proof context.
+from server.transport.proof_context import ProofContextMiddleware  # noqa: E402
+
+app.add_middleware(ProofContextMiddleware)
+
 from server.transport.model_maintenance import ModelMaintenanceMiddleware  # noqa: E402
 
 app.add_middleware(ModelMaintenanceMiddleware)
@@ -422,7 +449,7 @@ _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 def _own_origin(origin: str, request: Request) -> bool:
     if settings.public_base_url.strip():
-        return same_origin(origin, settings.public_base_url.strip().rstrip("/"))
+        return same_origin(origin, own_origin(request))
     return origin_matches_host(origin, request.headers.get("host", ""))
 
 
@@ -468,12 +495,37 @@ def web_refusal(request: Request) -> Response | None:
 
 
 async def _web_gate(request: Request, call_next: Any) -> Response:
-    """Runs before any route handler; the auth mode is read per request."""
-    refusal = web_refusal(request)
-    if refusal is not None:
-        return refusal
-    response: Response = await call_next(request)
-    return response
+    """Runs before any route handler; the auth mode is read per request. It binds the
+    request's host org (`server.auth.org_host`; 421 for a host under the suffix it does
+    not serve) and the local address the request arrived on, which decides whether a
+    call without a token can act as the single user
+    (`server.auth.single_user.bind_http_socket`)."""
+    bind_http_socket(request.scope.get("server"))
+    host = request.headers.get("host", "")
+    org = org_host.org_of(host)
+    if org is None:
+        if request.url.path == "/oauth/sso" and org_host.awaited(host):
+            # A new org's first sign-in, sent here before this cell's registry holds it.
+            from server.auth.oauth import html_page
+
+            return html_page(
+                "Sign in to Loom",
+                "<h2>Your org is being set up</h2><p>This page reloads in a moment.</p>",
+                503,
+                headers={"Retry-After": "2", "Refresh": "2"},
+            )
+        return _refused(
+            421, code="MISDIRECTED_REQUEST", message="this server serves no org at this host"
+        )
+    bound = org_host.bind(org)
+    try:
+        refusal = web_refusal(request)
+        if refusal is not None:
+            return refusal
+        response: Response = await call_next(request)
+        return response
+    finally:
+        org_host.unbind(bound)
 
 
 async def _response_headers(request: Request, call_next: Any) -> Response:
@@ -546,6 +598,7 @@ attach_browser_middleware(app)
 
 http_transport.attach(app)
 mcp_transport.attach(app)
+mcp_server_card.attach(app)
 
 from server.transport.retirement import RetirementMiddleware  # noqa: E402
 
@@ -553,10 +606,13 @@ app.add_middleware(RetirementMiddleware)
 
 from server.auth import login as _login  # noqa: E402
 from server.auth import oauth as _oauth  # noqa: E402
+from server.auth import org_claims as _org_claims  # noqa: E402
 from server.auth import scim_routes as _scim_routes  # noqa: E402
 from server.auth import self_signup as _self_signup  # noqa: E402
 from server.identity.app import agent_claim as _agent_claim  # noqa: E402
 from server.identity.app import claim_release as _claim_release  # noqa: E402
+from server.identity.app import org_find as _org_find  # noqa: E402
+from server.identity.app import org_signup as _org_signup  # noqa: E402
 from server.identity.app import password_link as _password_link  # noqa: E402
 from server.identity.app import scim_groups as _scim_groups  # noqa: E402
 from server.knowledge.app import connection_routes as _connected_accounts  # noqa: E402
@@ -569,6 +625,9 @@ _claim_release.attach(app)
 _oauth.attach(app)
 _password_link.attach(app)
 _agent_claim.attach(app)
+_org_claims.attach(app)
+_org_signup.attach(app)
+_org_find.attach(app)
 # SCIM Groups, pushed per org with an org admin's token; ahead of the Users
 # routes, whose catch-all would answer its paths.
 _scim_groups.attach(app)
@@ -587,9 +646,13 @@ app.include_router(_org_admin_router)
 app.include_router(_cell_admin_router)
 app.include_router(_provider_router)
 
+from server.identity.app.admin_account_routes import (  # noqa: E402
+    org_router as _account_org_router,
+)
 from server.identity.app.admin_account_routes import router as _account_admin_router  # noqa: E402
 
 app.include_router(_account_admin_router)
+app.include_router(_account_org_router)
 
 # The caller API (/v1/me/*); the dashboard page itself attaches last, below.
 from server.identity.app import me_routes as _me_handlers  # noqa: E402
@@ -605,12 +668,17 @@ _task_watch.attach(app)
 from server import health as _health  # noqa: E402
 from server.assistant.app import routes as _assistant_routes  # noqa: E402
 from server.auth import routes as _auth_routes  # noqa: E402
+from server.auth import security_events as _security_events  # noqa: E402
+from server.insights.app import compliance_routes as _compliance_routes  # noqa: E402
 from server.knowledge.app import download_routes as _knowledge_download  # noqa: E402
 from server.knowledge.app import source_push_routes as _source_push  # noqa: E402
 from server.knowledge.app import upload_routes as _knowledge_upload  # noqa: E402
 
 _assistant_routes.attach(app)
 _auth_routes.attach(app)
+# The security event receiver answers 404 until a transmitter is configured.
+_security_events.attach(app)
+_compliance_routes.attach(app)
 _health.attach(app)
 _knowledge_download.attach(app)
 _knowledge_upload.attach(app)

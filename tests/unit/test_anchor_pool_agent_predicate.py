@@ -16,7 +16,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any
 
-from server.core.tag_sql import tag_predicate
+from server.core.label_scope import LabelScope
 from server.memory.api.models_search import _MemorySearchHit
 from server.memory.app.search.anchor_pool import _enforce_agent_scope, _stamp_row_owner
 from server.memory.app.search.sql import (
@@ -26,6 +26,9 @@ from server.memory.app.search.sql import (
     anchor_pool_sql,
 )
 from server.memory.domain.search_sql import agent_filter, agent_or_shared_predicate
+
+# The plain label scope of the namespace the inputs name.
+_LABEL = LabelScope(targets=("ns",))
 
 AGENT = "(e.agent = {agent:String} OR e.scope = 'shared')"
 
@@ -77,23 +80,25 @@ def test_agent_or_shared_predicate_spells_the_additive_legs_clause() -> None:
 
 def test_anchor_pool_where_carries_the_agent_predicate() -> None:
     params: dict[str, Any] = {}
-    parts = _anchor_pool_where(_inp(agent="bot"), params)
+    parts = _anchor_pool_where(_inp(agent="bot"), params, _LABEL)
     assert AGENT in parts and params["agent"] == "bot"
     # the pool's identity predicates come first, the agent before the run and the tags
     params = {}
-    parts = _anchor_pool_where(_inp(agent="bot", run_id="r", tags=["k"]), params)
+    parts = _anchor_pool_where(_inp(agent="bot", run_id="r", tags=["k"]), params, _LABEL)
     assert parts.index(AGENT) < parts.index("e.run_id = {run_id:String}")
-    assert parts.index("e.run_id = {run_id:String}") < parts.index(tag_predicate("e"))
+    assert parts.index("e.run_id = {run_id:String}") < parts.index(
+        "hasAny(e.tags, {tags:Array(String)})"
+    )
 
 
 def test_anchor_pool_where_is_unchanged_for_a_cross_agent_request() -> None:
     for agent in ("*", "-", ""):
         params: dict[str, Any] = {}
-        parts = _anchor_pool_where(_inp(agent=agent), params)
+        parts = _anchor_pool_where(_inp(agent=agent), params, _LABEL)
         assert AGENT not in parts and "agent" not in params
         assert parts == [
             "e.org = {org:String}",
-            "e.namespace = {ns:String}",
+            "(e.namespace = {ls_t0:String})",
             "e.embedding_model = {model:String}",
             "e.tombstoned_at IS NULL",
             "e.embedding_dim > 0",
@@ -107,43 +112,39 @@ def test_anchor_pool_serves_what_the_key_match_arm_serves() -> None:
     """The query's model and the served statuses, as the key-match arm reads them: no
     superseded version, no unapproved proposal, no cosine against another model's vectors."""
     for inp in (_inp(), _inp(include_proposed=True, include_superseded=True)):
-        anchor = _anchor_pool_where(inp, {})
-        key_match = _key_match_where(inp, {})
+        anchor = _anchor_pool_where(inp, {}, _LABEL)
+        key_match = _key_match_where(inp, {}, _LABEL)
         assert "e.embedding_model = {model:String}" in anchor
         assert [p for p in anchor if "status IN" in p] == [p for p in key_match if "status IN" in p]
 
 
 def test_every_additive_arm_keeps_the_fact_legs_liveness_window() -> None:
-    """An expired row, or one whose stated validity has ended, is served by no leg; under
-    an as-of replay the validity window is the as-of predicate's, so only expiry stays."""
-    from datetime import UTC, datetime
-
+    """An expired row, or one whose stated validity has ended, is served by no leg."""
     from server.memory.app.search.sql import _digest_descent_where
 
     expiry, validity = "expires_at IS NULL OR", "valid_to IS NULL OR"
     for build in (_anchor_pool_where, _key_match_where, _digest_descent_where):
-        live = " AND ".join(build(_inp(), {}))
+        live = " AND ".join(build(_inp(), {}, _LABEL))
         assert expiry in live and validity in live, build.__name__
-        replay = " AND ".join(build(_inp(as_of=datetime(2026, 1, 1, tzinfo=UTC)), {}))
-        assert expiry in replay and validity not in replay, build.__name__
 
 
 def test_anchor_pool_statement_selects_the_rows_agent_and_scope() -> None:
-    sql = anchor_pool_sql(" AND ".join(_anchor_pool_where(_inp(agent="bot"), {})))
+    sql = anchor_pool_sql(" AND ".join(_anchor_pool_where(_inp(agent="bot"), {}, _LABEL)), 30)
+    assert sql.count("e.session_id AS session_id") == 1
     assert "e.agent AS agent" in sql and "e.scope AS scope" in sql
     assert AGENT in sql
 
 
 def test_key_match_and_descent_read_the_same_clause_as_before() -> None:
     params: dict[str, Any] = {}
-    assert AGENT in _key_match_where(_inp(agent="bot"), params) and params["agent"] == "bot"
+    assert AGENT in _key_match_where(_inp(agent="bot"), params, _LABEL) and params["agent"] == "bot"
     params = {}
     assert "(agent = {agent:String} OR scope = 'shared')" in _digest_descent_where(
-        _inp(agent="bot"), params
+        _inp(agent="bot"), params, _LABEL
     )
-    assert AGENT not in _key_match_where(_inp(agent="*"), {})
+    assert AGENT not in _key_match_where(_inp(agent="*"), {}, _LABEL)
     assert "(agent = {agent:String} OR scope = 'shared')" not in _digest_descent_where(
-        _inp(agent="-"), {}
+        _inp(agent="-"), {}, _LABEL
     )
 
 
@@ -196,17 +197,21 @@ async def test_an_anchor_row_carries_its_version(monkeypatch) -> None:
 
     monkeypatch.setattr(ch_mod, "get_client", lambda: _CH())
     ctx = SimpleNamespace(
-        input=_inp(top_k=5),
+        input=_inp(namespace="n", top_k=5),
         all_hits=[],
         actual_work={},
         namespaces=["n"],
         effective_entity_filter=["alice"],
+        entity_filter_by_ns={},
         resolved_dates=[],
         query_vec=[0.1],
         embedder=SimpleNamespace(model_name="m"),
     )
     await _run_anchor_pool(ctx)
     assert [(h._row_identity, h.version) for h in ctx.all_hits] == [(("a", "u", "s2"), 9)]
+    (hit,) = ctx.all_hits
+    wire = hit.model_dump()
+    assert (wire["agent"], wire["user_id"], wire["session_id"]) == ("a", "u", "s2")
 
 
 async def test_an_anchor_row_of_another_writer_joins_though_its_excerpt_matches(
@@ -235,11 +240,12 @@ async def test_an_anchor_row_of_another_writer_joins_though_its_excerpt_matches(
     )
     pooled._row_identity = ("a", "u1", "s1")
     ctx = SimpleNamespace(
-        input=_inp(top_k=5),
+        input=_inp(namespace="n", top_k=5),
         all_hits=[pooled],
         actual_work={},
         namespaces=["n"],
         effective_entity_filter=["alice"],
+        entity_filter_by_ns={},
         resolved_dates=[],
         query_vec=[0.1],
         embedder=SimpleNamespace(model_name="m"),

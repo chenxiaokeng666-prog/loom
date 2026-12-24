@@ -13,7 +13,6 @@ ranked as memory.for_file ranks them (constraint, pinned, confidence, newest).""
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import time
 from collections import defaultdict
@@ -22,15 +21,17 @@ from datetime import datetime
 from typing import Any, NamedTuple
 
 from server.code.domain.anchor import local_name
+from server.code.domain.lesson import copied_class
 from server.memory.api.models_for_file import MemoryForFileInput
 from server.memory.app.code_link_reads import inputs_now, relocated
-from server.memory.app.code_plane_reads import PER_PATH_ROWS
-from server.memory.app.for_file import CHARS_PER_TOKEN, listing_rows, value_text
+from server.memory.app.code_plane_reads import PER_PATH_ROWS, fit_dependencies, lesson_tokens
+from server.memory.app.for_file import listing_rows, value_text
 from server.memory.domain import code_change
 from server.memory.domain.decision_schema import CONSTRAINT_TAG, is_whole_row
 from server.memory.domain.files import names_file
 from server.memory.domain.lemmatize import snowball_stem_tokens
 from server.memory.domain.recall import query_tokens
+from server.memory.domain.use_guidance import UseGuidance, at_code_state
 from server.memory.store import code_links
 from server.observability import degradations
 
@@ -42,16 +43,40 @@ def _excerpt(hit: dict[str, Any]) -> str | None:
     return None if hit.get("value_truncated") else " ".join(value_text(hit).split())
 
 
-def _tokens(lesson: dict[str, Any]) -> int:
-    """The row's wire cost: its serialized JSON at 4 characters a token."""
-    return len(json.dumps(lesson, ensure_ascii=False)) // CHARS_PER_TOKEN + 1
+def _held_back(hit: dict[str, Any]) -> dict[str, Any]:
+    """`hit` as an answer from a branch its links were not checked against shows it. Trunk's
+    check vouches for no code there: a row it found `fresh` or `moved` reads `unknown`,
+    with no commit or place of that check, and guidance that rests on no clean link state.
+    A problem trunk found (`code_change.DEMOTED`) still asks for a check, and a row with
+    no link in the file has no verdict to hold back."""
+    out = dict(hit)
+    if _vouched(str(hit.get("code_state") or "")):
+        out |= {
+            "code_state": code_change.UNCHECKED,
+            "code_rev": "",
+            "code_changed_since": "",
+            "code_moved": [],
+        }
+    if guidance := hit.get("use_guidance"):
+        served = UseGuidance.model_validate(guidance)
+        if _vouched(served.freshness.code):
+            out["use_guidance"] = at_code_state(served, code_change.UNCHECKED).model_dump()
+    return out
 
 
-def _lesson(hit: dict[str, Any], path: str) -> dict[str, Any] | None:
-    """The row as a lesson, or None when its source value is incomplete."""
+def _vouched(state: str) -> bool:
+    """`state` says a check found the code as the memory describes it, there or moved."""
+    return state in code_change.STATE_RANK and state not in code_change.DEMOTED
+
+
+def _lesson(hit: dict[str, Any], path: str, *, unchecked: bool = False) -> dict[str, Any] | None:
+    """The row as a lesson, or None when its source value is incomplete. `unchecked`: the
+    answer is from a branch the row's links were not checked against (`_held_back`)."""
     excerpt = _excerpt(hit)
     if excerpt is None:
         return None
+    if unchecked:
+        hit = _held_back(hit)
     state = str(hit.get("code_state") or "")
     if not state and names_file(excerpt):
         state = code_change.UNLINKED  # it says where code is, with no comparison to show
@@ -60,6 +85,7 @@ def _lesson(hit: dict[str, Any], path: str) -> dict[str, Any] | None:
         "memory_key": str(hit["memory_key"]),
         "namespace": str(hit["namespace"]),
         "excerpt": excerpt,
+        **copied_class(hit),
         "code_state": state,
     }
     if hit.get("code_rev"):
@@ -71,9 +97,22 @@ def _lesson(hit: dict[str, Any], path: str) -> dict[str, Any] | None:
     if hit.get("code_moved"):
         # a code link's non-empty fields: the row is served within a token cap
         lesson["code_moved"] = [{k: v for k, v in m.items() if v} for m in hit["code_moved"]]
+    if not unchecked:  # a mark names a commit of trunk
+        lesson |= code_change.dependency_fields(*code_change.dependencies(hit.get("links") or []))
     if hit.get("supersedes_key"):
         lesson["supersedes_key"] = str(hit["supersedes_key"])
+    guidance = hit.get("use_guidance")
+    if guidance and _guidance_matches_code(guidance, lesson["code_state"]):
+        lesson["use_guidance"] = guidance
     return lesson
+
+
+def _guidance_matches_code(guidance: Any, code_state: str) -> bool:
+    if code_state not in code_change.DEMOTED:
+        return True
+    freshness = guidance.get("freshness", {}) if isinstance(guidance, dict) else guidance.freshness
+    state = freshness.get("code") if isinstance(freshness, dict) else freshness.code
+    return state == code_state
 
 
 class Lessons(NamedTuple):
@@ -121,7 +160,8 @@ async def paths_with_matched_links(
     *,
     timeout_s: float,
 ) -> set[str]:
-    """Files with a visible, current lesson for the returned source."""
+    """Files with a visible, current lesson for the returned source: its code is as the
+    memory describes it, or somebody said since the change that the memory is still true."""
     until = time.monotonic() + timeout_s
     revisions = [
         (path, next(iter(commits)))
@@ -143,11 +183,16 @@ async def paths_with_matched_links(
         return set()
     candidates = sorted({(link["namespace"], link["mid"]) for link in matches})
     heads = await code_links.path_hint_heads(org, candidates, until=until)
-    hashes = {(head["namespace"], head["mid"]): inputs_now(org, head) for head in heads}
+    current = {
+        (head["namespace"], head["mid"]): (inputs_now(org, head), code_change.clear_times(head))
+        for head in heads
+    }
     return {
         link["path"]
         for link in matches
-        if hashes.get((link["namespace"], link["mid"])) == link["inputs_hash"]
+        if (now := current.get((link["namespace"], link["mid"]))) is not None
+        and now[0] == link["inputs_hash"]
+        and _vouched(code_change.standing([link], *now[1])[0]["state"])
     }
 
 
@@ -236,7 +281,7 @@ async def _confirmed_omissions(
     for link in links:
         if link["code_namespace"] != trunk_ns:
             continue
-        if not link["complete"] or link["state"] not in code_change.LOCATED:
+        if not link["complete"] or not code_change.located(link):
             uncertain.add(link["memory_id"])
         elif source is not None and not source.excludes(
             link["path"], link["checked_commit"], link["start_line"], link["end_line"]
@@ -264,6 +309,7 @@ async def lessons_for_paths(
     query: str = "",
     matched_symbols: dict[str, set[str]] | None = None,
     source: SourceSpans | None = None,
+    unchecked: bool = False,
 ) -> Lessons:
     """The live memories of `namespaces` (each already checked readable) that name or are
     linked to code in `paths`, in path order, then each file's memory.for_file order (past
@@ -279,21 +325,28 @@ async def lessons_for_paths(
     `first_written`, the day a row with a code state was first written;
     `changed_since`, the commit that put its code in a `changed`, `unresolved` or `missing`
     state, when one is known; `code_moved`, its links to code in the file that is now at
-    another path or symbol than the row was written against, when there are any; and
-    `supersedes_key`, the key of the older row it replaces, when the conflict check linked
-    one. `timeout_s` bounds the file reads together;
+    another path or symbol than the row was written against, when there are any;
+    `dependencies_changed`, `dependencies_changed_more` and `dependencies_note`, what the
+    code of those links calls or reads that changed (`code_change.dependencies`), when
+    something did and the rows leave room for it (`fit_dependencies`); `supersedes_key`,
+    the key of the older row it replaces, when the conflict check linked one; and
+    `source_class` (`imported` or `external`) for a memory copied from outside Loom. `timeout_s`
+    bounds the file reads together;
     failed or unfinished reads leave the completed files' rows intact. A failed read is
     named in `degraded`, and so is one `timeout_s` cut when `cut_noted`. A nonempty `query`
     ranks matching excerpts after constraints and pins across the selected paths,
     preserving path and listing order on ties. Uncapped grep and read answers focus
     lessons on the returned source. Search focuses a file when a matched definition has a
     complete lesson. File-wide or uncertain links, decisions, constraints and pins
-    remain eligible."""
+    remain eligible. `unchecked`: the answer is from a branch the links were not checked
+    against, so a row trunk's check found `fresh` or `moved` reads `unknown`, carries no
+    `rev`, `changed_since`, `code_moved` or changed dependency, and gets no positive guidance
+    (`_held_back`)."""
     if not namespaces or not paths:
         return Lessons([])
     started = asyncio.get_running_loop().time()
-    # memory.for_file takes two extra namespaces and follows code links only into the
-    # trunk an extra one names: each read names the trunk and two caller namespaces.
+    # memory.for_file takes two extra namespaces and, when one names a trunk, follows code
+    # links only into it: each read names the trunk and two caller namespaces.
     own = [ns for ns in namespaces if ns != trunk_ns] or [trunk_ns]
     groups = [own[i : i + 2] for i in range(0, len(own), 2)]
     reads = [
@@ -342,8 +395,8 @@ async def lessons_for_paths(
             left.add(key)
             continue
         stale = str(hit.get("memory_id")) in superseded
-        lesson = None if stale else _source_lesson(hit, path, windows)
-        cost = _tokens(lesson) if lesson else 0
+        lesson = None if stale else _source_lesson(hit, path, windows, unchecked=unchecked)
+        cost = lesson_tokens(code_change.without_dependencies(lesson)) if lesson else 0
         if lesson is None or (
             token_budget and spent + cost > token_budget
         ):  # a shorter row may still fit
@@ -352,20 +405,22 @@ async def lessons_for_paths(
         seen.add(key)
         out.append(lesson)
         spent += cost
+    if token_budget:
+        out = fit_dependencies(out, token_budget - spent)
     return Lessons(out, len(left - seen))
 
 
 def _source_lesson(
-    hit: dict[str, Any], path: str, windows: SourceSpans | None
+    hit: dict[str, Any], path: str, windows: SourceSpans | None, *, unchecked: bool = False
 ) -> dict[str, Any] | None:
     links = hit.get("source_links", [])
     if windows is None or not (links or hit.get("code_state")):
-        return _lesson(hit, path)
+        return _lesson(hit, path, unchecked=unchecked)
     matching = [
         link
         for link in links
         if link["complete"]
-        and link["state"] in code_change.LOCATED
+        and code_change.located(link)
         and link["path"] == path
         and windows.overlaps_window(
             path, link["checked_commit"], link["start_line"], link["end_line"]
@@ -379,20 +434,23 @@ def _source_lesson(
                 "code_changed_since": code_change.worst_commit(matching),
                 "code_rev": code_change.anchored_commit(matching),
                 "code_moved": [link.model_dump() for link in relocated(matching)],
+                "links": matching,
             },
             path,
+            unchecked=unchecked,
         )
     if hit.get("pinned") or is_whole_row(hit.get("memory_type", ""), hit.get("tags") or []):
-        return _lesson(
-            hit
-            | {
+        lost = [link for link in links if not code_change.located(link)]
+        # A row whose lost code somebody has answered for shows what memory.for_file shows.
+        if not lost or not all(map(code_change.confirmed, lost)):
+            hit = hit | {
                 "code_state": "unresolved",
                 "code_changed_since": "",
                 "code_rev": "",
                 "code_moved": [],
-            },
-            path,
-        )
+                "links": [],
+            }
+        return _lesson(hit, path, unchecked=unchecked)
     return None
 
 

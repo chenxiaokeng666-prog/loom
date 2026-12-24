@@ -1,4 +1,4 @@
-"""The query embedding: what text is embedded, optional HyDE, and the bounded embed."""
+"""The query embedding: what text is embedded and optional HyDE."""
 
 from __future__ import annotations
 
@@ -6,13 +6,14 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Any
 
-from server.core.errors import EmbedTimeoutError
+from server.embedding.bound import bounded_embed
 from server.memory.api.models_search import MemorySearchInput
 from server.memory.app.search.budget import SearchBudget
 from server.memory.app.search.query_spelling import embed_query
 from server.memory.domain.search_prompts import _HYDE_PROMPT
 from server.observability import degradations
 from server.observability.genai import llm_stage
+from server.settings import settings
 from server.settings.budgets import llm_max_tokens
 
 if TYPE_CHECKING:
@@ -20,37 +21,6 @@ if TYPE_CHECKING:
     from server.memory.app.search.clock import StageClock
 
 log = logging.getLogger(__package__)
-
-
-async def _bounded_query_embed(
-    embedder: Any, text: str, actual_work: dict[str, Any] | None = None
-) -> list[float]:
-    """The query vector, within `memory_search_embed_bound_s` per attempt.
-
-    The provider client allows 20 s per request and three retries, which is right for a write
-    and wrong for a read the agent is waiting on (a single slow embed can take nearly the whole
-    search's wall time). A timed-out attempt is cancelled (the request with it) and retried up
-    to `memory_search_embed_bound_retries` times; then the search answers 503 `EMBED_TIMEOUT`
-    so the caller retries instead of waiting. A bound of 0 keeps the unbounded call."""
-    from server.settings import settings as _s
-
-    bound = float(_s.memory_search_embed_bound_s)
-    if bound <= 0:
-        unbounded: list[float] = await embedder.embed(text)
-        return unbounded
-    attempts = 1 + max(0, int(_s.memory_search_embed_bound_retries))
-    for attempt in range(1, attempts + 1):
-        try:
-            vec: list[float] = await asyncio.wait_for(embedder.embed(text), timeout=bound)
-            return vec
-        except TimeoutError:
-            if actual_work is not None:
-                actual_work["embed_timeouts"] = int(actual_work.get("embed_timeouts", 0) or 0) + 1
-            log.warning("query embed exceeded %.1fs (attempt %d/%d)", bound, attempt, attempts)
-    raise EmbedTimeoutError(
-        f"the embedding provider did not answer within {bound:.1f}s on "
-        f"{attempts} attempt(s); the search wrote nothing"
-    )
 
 
 def _embed_text_and_window(
@@ -84,6 +54,35 @@ def _embed_text_and_window(
     return date_suffix, hyde_query, query_anchor_iso
 
 
+async def hypothetical_answer(query: str, *, provider: str, effect: str) -> str | None:
+    """A model's short hypothetical answer to `query` (HyDE), for a search to embed
+    beside the query. None when the model gave no text, and when it failed or outlasted
+    `memory_search_hyde_timeout_s`, after the note `provider: effect` in `degraded`. The
+    answer is never stored."""
+    from server.llm.client import get_llm_client
+
+    try:
+        llm = get_llm_client()
+        # Bounded: the generation rides the search's critical path, so a slow provider
+        # degrades to the bare query (the TimeoutError lands below) instead of stalling
+        # the search for the transport's full retry window. The stage names the
+        # generation's span `llm.hyde` rather than after the model.
+        with llm_stage("hyde"):
+            result = await asyncio.wait_for(
+                llm.complete(
+                    system=_HYDE_PROMPT,
+                    user=f"Question: {query}\n\nHypothetical answer:",
+                    max_tokens=llm_max_tokens("hyde"),
+                ),
+                timeout=settings.memory_search_hyde_timeout_s,
+            )
+    except Exception as e:  # noqa: BLE001 — HyDE is optional; the plain query embed still runs
+        degradations.partial(provider, effect, e)
+        log.warning("%s: hypothetical answer failed (non-fatal): %s", provider, e)
+        return None
+    return (result.text or "").strip() or None
+
+
 async def _embed_search_query(
     input: MemorySearchInput,
     embedder: Embedder,
@@ -97,47 +96,24 @@ async def _embed_search_query(
     bounded hypothetical answer joins the embedded text (fail-open to the
     bare query). Returns the query vector."""
     from server.observability.otel import traced
-    from server.settings import settings as _s
 
     # HyDE is the planner's call, made before the first pass; nothing re-spends it after.
-    hyde_active = bool(input.hyde)
-    if hyde_active:
+    if input.hyde:
         actual_work["hyde_initial_used"] = True
         actual_work["llm_hyde_calls"] = 1
         search_budget.note_llm_call(1)
-        try:
-            from server.llm.client import get_llm_client
-
-            llm = get_llm_client()
-            # Bounded: HyDE generation rides the search's critical path,
-            # so a slow provider must degrade to the bare query embed
-            # (TimeoutError lands in the except below) instead of
-            # stalling the search for the transport's full retry window.
-            # Label the leg so the generation span this produces is named
-            # `llm.hyde` rather than after the model. HyDE is called inline
-            # here, not through a search_llm helper, so it needs its own.
-            with llm_stage("hyde"):
-                hyde_result = await asyncio.wait_for(
-                    llm.complete(
-                        system=_HYDE_PROMPT,
-                        user=f"Question: {input.query}\n\nHypothetical answer:",
-                        max_tokens=llm_max_tokens("hyde"),
-                    ),
-                    timeout=_s.memory_search_hyde_timeout_s,
-                )
-            hyde_text = (hyde_result.text or "").strip()
-            if hyde_text:
-                # Embed query + hypothetical: the ANN gets both the
-                # question's lexical signal and the memory-shaped signal.
-                # Re-append the date suffix so dates survive the overwrite.
-                hyde_query = f"{input.query}\n{hyde_text}{date_suffix}"
-        except Exception as e:  # noqa: BLE001 — HyDE is optional; the plain query embed still runs
-            degradations.partial("memory.search", "hyde_dropped", e)
-            log.warning("HyDE generation failed (non-fatal): %s", e)
+        hyde_text = await hypothetical_answer(
+            input.query, provider="memory.search", effect="hyde_dropped"
+        )
+        if hyde_text:
+            # Embed query + hypothetical: the ANN gets both the question's lexical signal
+            # and the memory-shaped signal. Re-append the date suffix so dates survive the
+            # overwrite.
+            hyde_query = f"{input.query}\n{hyde_text}{date_suffix}"
 
     async def embed(text: str) -> list[float]:
         actual_work["embedding_calls"] = int(actual_work["embedding_calls"]) + 1
-        return await _bounded_query_embed(embedder, text, actual_work)
+        return await bounded_embed(embedder, text, actual_work)
 
     with traced("embed.compute.query", model=embedder.model_name):
         _clock.mark("plan")

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from dataclasses import replace
@@ -12,7 +11,14 @@ from uuid import uuid4
 import httpx
 import pytest
 
+from tests.integration._eventually import overrides_adopted
 from tests.integration._resources import unique_org
+
+
+def _without_held(answer: dict) -> dict:
+    """A search answer without its coverage's withheld counts and the summary naming them."""
+    coverage = {k: v for k, v in answer["coverage"].items() if k not in {"withheld", "summary"}}
+    return {**answer, "coverage": coverage}
 
 
 @pytest.mark.parametrize("mode", ["semantic", "lexical", "hybrid"])
@@ -26,7 +32,7 @@ async def test_signed_search_permissions_follow_current_heads(mode, mint_test_to
     from server.embedding import get_embedder
     from server.knowledge.domain.access_list import AccessList, to_json
     from server.knowledge.domain.sources import KnowledgeSource
-    from server.knowledge.store import blobs, mirrors, pg_documents, sources
+    from server.knowledge.store import blobs, documents, mirrors, pg_documents, sources
     from server.llm.client import get_llm_client_for_model
     from server.settings import settings
 
@@ -53,30 +59,34 @@ async def test_signed_search_permissions_follow_current_heads(mode, mint_test_to
         is_service_account=False,
         session_id=str(uuid4()),
     )
-    outsider = mint_test_token(org=org, namespaces=[namespace], subject="outsider")
-    owner_bot = mint_test_token(org=org, namespaces=[namespace], subject="source-owner")
+    # Viewers, as the owner is: a writer's list rows also carry the open drafts.
+    outsider = mint_test_token(
+        org=org, namespaces=[namespace], roles=["viewer"], subject="outsider"
+    )
+    owner_bot = mint_test_token(
+        org=org, namespaces=[namespace], roles=["viewer"], subject="source-owner"
+    )
     foreign = mint_test_token(org=unique_org("foreign-search"), namespaces=[namespace])
     ch = get_client()
     set_query_tag("test.checked_search_http")
     now = datetime.now(UTC).replace(microsecond=0)
 
     async def write_document(ns, address, content, access="", tags=()):
-        row = {
-            "org": org,
-            "namespace": ns,
-            "source_uri": address,
-            "doc_id": str(uuid4()),
-            "content": content,
-            "title": "Checked search",
-            "metadata": "{}",
-            "content_sha256": hashlib.sha256(content.encode()).hexdigest(),
-            "tags": list(tags),
-            "version": 10,
-            "revision": 0,
-            "superseded_at": None,
-            "ingested_at": now,
-            "access_json": access,
-        }
+        # Every column a writer stores: under Postgres the head holds only what the row
+        # names, and the reads take their fields from it.
+        row = documents.build_document_row(
+            prior=None,
+            org=org,
+            namespace=ns,
+            source_uri=address,
+            content=content,
+            title="Checked search",
+            tags=list(tags),
+            version=10,
+            revision=0,
+            ingested_at=now,
+            access_json=access,
+        )
         await ch.insert("loom.documents", [row])
         await ch.insert(
             "loom.chunks",
@@ -241,7 +251,12 @@ async def test_signed_search_permissions_follow_current_heads(mode, mint_test_to
             await sources.insert_source(registration)
             await mirrors.add_mirror(org, namespace, mirror)
             await mirrors.record_listing(org, mirror, source, "checked", now)
+
+            # Each server process keeps a namespace's sources for the runtime refresh
+            # interval, so the baseline is taken once every process's entry has expired.
+            await overrides_adopted()
             baseline = await search(outsider)
+            assert [s["name"] for s in baseline["coverage"]["sources"]] == ["checked"]
             assert [r["source_uri"] for r in baseline["results"]] == ["ordinary:visible"]
             ordinary_list = await listing(outsider)
             assert [r["source_uri"] for r in ordinary_list["rows"]] == ["ordinary:visible"]
@@ -344,8 +359,14 @@ async def test_signed_search_permissions_follow_current_heads(mode, mint_test_to
             assert listed_copy["tags"] == [] and not listed_copy["has_blob"]
             assert len((await listing(owner, uri_prefix=["", "gdrive:"]))["rows"]) == 1
             projected = await listing(owner, fields=["title"], uri_prefix=["gdrive:"])
+            # A document's text owner rides whatever `fields` names.
             assert projected["rows"] == [
-                {"namespace": namespace, "source_uri": public_uri, "title": "Checked search"}
+                {
+                    "namespace": namespace,
+                    "source_uri": public_uri,
+                    "title": "Checked search",
+                    "text_owner": listed_copy["text_owner"],
+                }
             ]
             first_page = await listing(owner, limit=1)
             assert len(first_page["rows"]) == 1 and first_page["next_cursor"]
@@ -462,13 +483,20 @@ async def test_signed_search_permissions_follow_current_heads(mode, mint_test_to
             assert await inspect(owner) == inactive_inspect_baseline
             assert await download(owner) == inactive_download_baseline
             await sources.insert_source(registration)
+            # The searches while it was inactive kept no source; let those entries expire.
+            await overrides_adopted()
             assert (await get(owner))["found"]
             stale = now - timedelta(seconds=settings.knowledge_source_acl_stale_seconds + 1)
             await mirrors.record_listing(org, mirror, source, "checked", stale)
             assert await listing(owner) == ordinary_list
             assert await inspect(owner) == ordinary_inspect
             assert await source_inspect(owner) == empty_source_inspect
-            assert await search(owner) == baseline
+            # The owner's access list admits the copy the stale listing holds back: the
+            # answer counts it, and is otherwise the baseline.
+            held = await search(owner)
+            assert held["coverage"]["withheld"] == {"acl_stale": 1}
+            assert "Withheld: 1 with a stale access list." in held["coverage"]["summary"]
+            assert _without_held(held) == _without_held(baseline)
             assert await get(owner) == missing_get
             assert await synthesize(owner) == missing_synthesis
             assert await outline(owner) == missing_outline

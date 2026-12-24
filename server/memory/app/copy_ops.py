@@ -1,6 +1,7 @@
 """memory.cross_promote and memory.copy_to: a memory copied into another
-namespace as a fresh row that names its source. `copy_one` is the write of a copy
-rule's run: one source memory proposed as the destination's copy of it."""
+namespace as a fresh row that names its source, stored with its search document. `copy_one`
+is the write of a copy rule's run: one source memory proposed as the destination's copy of
+it, which the embedding worker embeds."""
 
 from __future__ import annotations
 
@@ -10,8 +11,16 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from server.auth.context import current_auth
+from server.core import pg, pg_lease
 from server.core.datetimes import naive_utc_now
+from server.core.errors import ValidationError
+from server.core.listed_names import quoted_name, quoted_scope
+from server.core.naming import WILDCARD_REFUSED
+from server.core.vectors import codes_state
+from server.embedding import get_embedder
+from server.embedding.documents import document_vectors
+from server.identity.app.namespace_autoregister import refuse_new_name
+from server.identity.app.policy_gate import gate_row
 from server.identity.app.request_scope import request_scope
 from server.memory.api.models_lifecycle import (
     MemoryCopyToInput,
@@ -19,19 +28,28 @@ from server.memory.api.models_lifecycle import (
     MemoryCrossPromoteInput,
     MemoryCrossPromoteOutput,
 )
-from server.memory.app.provenance import writer_actor
-from server.memory.domain import lock
+from server.memory.app import after_write, pin_guard
+from server.memory.app.provenance import acting_actor
+from server.memory.domain import lock, trust
 from server.memory.domain.copy_outcome import Outcome, destination_outcome, source_exclusion
-from server.memory.domain.delete_marks import copied_trace, copy_rule_of
-from server.memory.store.rows import next_version, version_over
+from server.memory.domain.delete_marks import copied_trace, copy_rule_of, set_aside_marked
+from server.memory.domain.embed_text import embedding_texts
+from server.memory.domain.grounding import CITED
+from server.memory.domain.memory_types import is_embedded
+from server.memory.domain.record_kinds import CLEAN_UP, PRIVATE_TO
+from server.memory.store.lifecycle import hear_new_rows
+from server.memory.store.rows import ROW_SIGNALS, next_version, search_document_row, version_over
 
 if TYPE_CHECKING:
+    from server.identity.domain.read_scope import ReadFilters
     from server.memory.store import MemoryRow
 
 # What a copy into another namespace resets: the row is a new memory there,
-# so its lifecycle, usage, lock and expiry start over; everything else —
-# facets, validity anchors, sensitivity, grounding, attestation (bound to the
-# content, which is the same) — is carried from the source.
+# so its lifecycle, usage, lock and expiry start over, and it holds no capture
+# origin (no capture token for that namespace wrote it); everything else —
+# facets, validity anchors, sensitivity, grounding (a `cited` source's excepted, see
+# `copied_memory_row`), attestation (bound to the content, which is the same) — is
+# carried from the source.
 _COPY_RESETS: dict[str, Any] = {
     "user_id": "-",
     "session_id": "-",
@@ -59,6 +77,8 @@ _COPY_RESETS: dict[str, Any] = {
     "on_expire": "",
     "expire_reason": "",
     "source_class": "imported",
+    "capture_origin": "",
+    "capture_sha256": "",
 }
 
 
@@ -81,15 +101,29 @@ def copied_memory_row(
 ) -> dict[str, Any]:
     """The loom.memory row memory.copy_to / memory.cross_promote write: every persisted
     column through the builder, so a copy keeps the source's `sensitivity`, validity
-    anchors, grounding and attestation. `proposed` stores the copy as a proposal, which
-    is served only once a review accepts it. `origin` is stored as the copy's
+    anchors, grounding and attestation; the references of a `cited` source are dropped
+    with its grade, unless the source is namespace-wide and the copy stays in its
+    namespace. `proposed` stores the copy as a proposal, which is served only once a
+    review accepts it. `origin` is stored as the copy's
     `source_trace`; without it the source's trace is carried, less a marker only the
-    server writes (`copied_trace`)."""
+    server writes (`copied_trace`). A set-aside decision's trace takes memory.set_aside's
+    prefix (`set_aside_marked`), which tells the upstream rule to read its state. A copy of
+    a private note is an ordinary memory: it drops the tag that names the note's team. A
+    copy also drops the mark of the automatic clean-up, which never took it."""
     from server.memory.store import build_memory_version_row, uuid_or_none
 
     stamp = now or naive_utc_now()
-    review = {"status": "proposed", "requires_review": 1} if proposed else {}
+    review: dict[str, Any] = {"status": "proposed", "requires_review": 1} if proposed else {}
+    if getattr(src, "grounding", "") == CITED and not (
+        namespace == src.namespace and (src.user_id, src.session_id) == ("-", "-")
+    ):
+        # A copy is read by every reader of its namespace. The references name documents
+        # of the source's namespace, and those of a user's or a session's row may name
+        # another namespace's or one user's: only a copy of a namespace-wide row inside
+        # its namespace keeps them and the grade.
+        review.update(grounding="", evidence="")
     trace = copied_trace(getattr(src, "source_trace", "")) if origin is None else origin
+    trace = set_aside_marked(trace, src.memory_type, src.tags)
     return build_memory_version_row(
         src,
         org=org,
@@ -100,6 +134,7 @@ def copied_memory_row(
         version=version,
         value=value,
         source_trace=trace,
+        tags=[t for t in src.tags if not t.startswith((PRIVATE_TO, CLEAN_UP))],
         actor=actor,
         created_at=stamp,
         updated_at=stamp,
@@ -110,12 +145,70 @@ def copied_memory_row(
     )
 
 
+async def search_document(row: dict[str, Any], value: Any) -> dict[str, Any] | None:
+    """The search document of the copy `row`, whose value is `value`, embedded now from the
+    texts memory.set embeds (`embedding_texts`) under this deployment's embedder; None for
+    a copy no search leg serves, a 'high' one or a type with no vector (`is_embedded`). A
+    failed embedding raises, before anything is written."""
+    if not is_embedded(row["memory_type"], str(row.get("sensitivity") or "")):
+        return None
+    embedder = get_embedder()
+    # Before the version row lands beside an embedding the coded table refuses.
+    await codes_state.refuse_width("memory_embeddings", embedder.dim)
+    excerpt, embed_text, key_text = embedding_texts(
+        row["memory_type"], value, row["value"], row["memory_key"]
+    )
+    vectors = await document_vectors(
+        embedder, [embed_text, key_text] if key_text else [embed_text], path="memory"
+    )
+    document = search_document_row(
+        row,
+        embedding_model=embedder.model_name,
+        embedding=vectors[0],
+        key_embedding=vectors[1] if key_text else [0.0] * embedder.dim,
+        key_text=key_text,
+        excerpt=excerpt,
+    )
+    # The copy's dates and concepts (a copied extraction memory stays in a dated query's
+    # anchor pool), and its row's age.
+    return {**document, **{c: row[c] for c in ("created_at", *ROW_SIGNALS)}}
+
+
+async def _write_copy(row: dict[str, Any], value: Any, *, ch: Any) -> bool:
+    """Store a copy a person asked for with its search document (`search_document`), so a
+    search finds it as soon as the call answers, as one memory.set wrote; a copy that has
+    none is stored alone. A pinned row that holds its key refuses it (`pin_guard`), one of
+    the copy's own identity too: the copy would replace that row unpinned. Whether it
+    reached ClickHouse: False while its publication is pending under the Postgres authority,
+    which the caller answers after its audit."""
+    import server.memory.store as memory_repo
+
+    await pin_guard.refuse_beside_pin(row, ch=ch)
+    document = await search_document(row, value)
+    if document is None:
+        try:
+            await memory_repo.insert_memory_versions([row], ch=ch)
+        except pg_lease.PublicationPending:
+            return False
+        return True
+    published = await memory_repo.insert_documented_versions([row], [document], ch=ch)
+    # Its version was drawn before the embedding call: a slow one indexes its own BM25
+    # stats, as memory.set's does (under Postgres the lane that sends it does).
+    if not pg.enabled():
+        after_write.index_late_rows([document], ch=ch)
+    return published
+
+
 async def copy_one(
     read: MemoryRow,
     *,
     namespace: str,
     origin: str,
     selects: Callable[[MemoryRow], bool],
+    scope: ReadFilters,
+    actor: str,
+    audit_actor: str,
+    trigger: str,
     now: datetime,
     ch: Any,
 ) -> Outcome:
@@ -123,7 +216,12 @@ async def copy_one(
     it under the trace `origin`: `applied` with the copy's id, or the outcome that wrote
     nothing.
 
-    The source is read again in the caller's scope: one that is gone, holds another
+    The run's caller names who it runs for and reads no request state here: the source
+    is read in `scope`, the proposal is stored under `actor`, the rule's owner, and the
+    audit row is written under `audit_actor`, the subject that asked for the run, with
+    `trigger`, what started it.
+
+    The source is read again in that scope: one that is gone, holds another
     text, is excluded or that `selects` no longer selects is `refused: changed`. The
     head at the copy's identity is read with sequential consistency and judged again
     (`destination_outcome`), and the insert holds the key to that head, so two runs at
@@ -131,6 +229,7 @@ async def copy_one(
     replace and the fences of the insert funnel refuse by raising."""
     import server.memory.store as memory_repo
     from server.memory.app.blacklist_guard import enforce_on_insert
+    from server.memory.app.embed_queue import queue_written
     from server.observability import audit
 
     at = memory_repo.Identity(
@@ -140,7 +239,7 @@ async def copy_one(
         user_id=read.user_id,
         session_id=read.session_id,
     )
-    src = await memory_repo.get_by_key(at, read.memory_key, fresh=True, scope=request_scope())
+    src = await memory_repo.get_by_key(at, read.memory_key, fresh=True, scope=scope)
     if (
         src is None
         or (src.memory_id, src.content_sha256) != (read.memory_id, read.content_sha256)
@@ -175,7 +274,7 @@ async def copy_one(
         value=value,
         from_memory_id=src.memory_id,
         from_namespace=src.namespace,
-        actor=writer_actor(),
+        actor=actor,
         now=now,
         proposed=True,
         origin=origin,
@@ -183,11 +282,13 @@ async def copy_one(
     # `exact`: the key is held to the head read, under the fences every memory insert
     # takes (a deleted value's refusal, an unfinished erasure, the review fence).
     await memory_repo.insert_versions_over_heads([row], [head], ch=ch, exact=True)
+    # The copy is stored without a vector: its stub queues it for the embedding worker.
+    await queue_written([row], ch=ch)
     await audit.emit(
         event_type="memory.copy_to",
         org=src.org,
         namespace=namespace,
-        actor=_resolve_subject_local(),
+        actor=audit_actor,
         subject={
             "from_namespace": src.namespace,
             "from_memory_key": src.memory_key,
@@ -198,6 +299,9 @@ async def copy_one(
             "rationale": "",
             "proposed": True,
             "copy_rule": copy_rule_of(origin),
+            "trigger": trigger,
+            "executed_as": origin,
+            "authorized_by": trust.subject_of(actor),
         },
         request_id=memory_id,
     )
@@ -209,28 +313,39 @@ async def handle_memory_cross_promote(
 ) -> MemoryCrossPromoteOutput:
     """Copy a source memory into the target namespace with cross_promoted_from_*
     lineage set. Requires admin on both source and target, and enforces the
-    target's blacklist. Skips the embedding write — the target's embedding_worker
-    regenerates under its own embedder.
+    target's blacklist. The copy is stored with its search document, embedded in the
+    call under this deployment's embedder (`_write_copy`).
     """
     import uuid as _uuid
 
     import server.memory.store as memory_repo
     from server.auth.authz import Role as _Role
-    from server.auth.authz import row_in_scope
+    from server.auth.authz import row_in_scope, scope_refusal
     from server.core.ch import get_client as _get_client
-    from server.core.errors import AuthInsufficientError, NotFoundError
+    from server.core.errors import NotFoundError
     from server.memory.app.blacklist_guard import enforce_on_insert
 
+    if input.to_namespace == "*":
+        raise ValidationError(WILDCARD_REFUSED)
     ch = _get_client()
     caller = _resolve_subject_local()
 
     # ADMIN on both ends, by the canonical check: a scoped token's ns_roles
     # entry is its ceiling there, whatever its flat roles say.
     for ns in (input.from_namespace, input.to_namespace):
-        if not await row_in_scope(input.from_org, ns, _Role.ADMIN):
-            raise AuthInsufficientError(
-                f"{caller!r} is not an admin of {input.from_org}/{ns}; cannot cross-promote"
+        if not await row_in_scope(
+            input.from_org, ns, _Role.ADMIN, files_row=ns == input.to_namespace
+        ):
+            raise await scope_refusal(
+                f"{quoted_name(caller)} is not an admin of "
+                f"{quoted_scope(input.from_org, ns)}; cannot cross-promote",
+                _Role.ADMIN,
+                input.from_org,
+                ns,
             )
+    # A copy starts its target as a first write does, judged once the caller may write it.
+    await refuse_new_name(input.from_org, input.to_namespace)
+    await gate_row("memory.cross_promote")
 
     # In from_namespace, the one the ADMIN check above covered: a row of the id in any
     # other namespace reads as not found, so the answer doesn't confirm it exists.
@@ -260,27 +375,24 @@ async def handle_memory_cross_promote(
         value=serialized_value,
     )
 
-    # No embedding row here — the target's embedding_worker picks this up.
     # A full version row through the builder: the copy keeps the source's facets and
     # attestation and resets its lifecycle.
-    await memory_repo.insert_memory_versions(
-        [
-            copied_memory_row(
-                src,
-                org=input.from_org,
-                namespace=input.to_namespace,
-                agent=input.target_agent,
-                memory_key=target_key,
-                memory_id=target_memory_id,
-                version=version,
-                value=serialized_value,
-                from_memory_id=input.from_memory_id,
-                from_namespace=input.from_namespace,
-                actor=writer_actor(),
-            )
-        ],
-        ch=ch,
+    row = copied_memory_row(
+        src,
+        org=input.from_org,
+        namespace=input.to_namespace,
+        agent=input.target_agent,
+        memory_key=target_key,
+        memory_id=target_memory_id,
+        version=version,
+        value=serialized_value,
+        from_memory_id=input.from_memory_id,
+        from_namespace=input.from_namespace,
+        actor=acting_actor(),
     )
+    published = await _write_copy(row, src.value, ch=ch)
+    # A copied hypothesis holds status tags set against the source namespace's evidence.
+    await hear_new_rows([row])
 
     from server.observability import audit as _audit
 
@@ -296,10 +408,12 @@ async def handle_memory_cross_promote(
             "to_memory_id": target_memory_id,
             "memory_key": target_key,
             "memory_type": src.memory_type,
-            "rationale": _audit.digest(input.rationale) if input.rationale else "",
+            "rationale": {"chars": len(input.rationale)} if input.rationale else "",
         },
         request_id=target_memory_id,
     )
+    if not published:
+        raise pg_lease.PublicationPending()
 
     return MemoryCrossPromoteOutput(
         promoted=True,
@@ -319,20 +433,22 @@ async def handle_memory_copy_to(
     UUID), this lets any user copy a memory they can READ into any namespace they
     can WRITE — no ADMIN required — and is addressed by (namespace, memory_key)
     the way the UI holds memories. Non-destructive: the source row stays; the
-    target row records cross_promoted_from_* lineage and is re-embedded by the
-    target namespace's embedding_worker under its own embedder.
+    target row records cross_promoted_from_* lineage and is stored with its search
+    document, embedded in the call under this deployment's embedder (`_write_copy`).
     """
     import json as _json
     import uuid as _uuid
 
     import server.memory.store as memory_repo
     from server.auth.authz import Role as _Role
-    from server.auth.authz import row_in_scope
+    from server.auth.authz import row_in_scope, scope_refusal
     from server.core.ch import get_client as _get_client
-    from server.core.errors import AuthInsufficientError, NotFoundError
+    from server.core.errors import NotFoundError
     from server.memory.app.blacklist_guard import enforce_on_insert
     from server.observability import audit as _audit
 
+    if input.to_namespace == "*":
+        raise ValidationError(WILDCARD_REFUSED)
     ch = _get_client()
     caller = _resolve_subject_local()
 
@@ -340,14 +456,24 @@ async def handle_memory_copy_to(
     # from injecting into a namespace they can't write), by the canonical
     # check: a scoped token's ns_roles entry is its ceiling there.
     if not await row_in_scope(input.from_org, input.from_namespace, _Role.VIEWER):
-        raise AuthInsufficientError(
-            f"{caller!r} cannot read {input.from_org}/{input.from_namespace}; cannot copy from it"
+        raise await scope_refusal(
+            f"{quoted_name(caller)} cannot read "
+            f"{quoted_scope(input.from_org, input.from_namespace)}; cannot copy from it",
+            _Role.VIEWER,
+            input.from_org,
+            input.from_namespace,
         )
-    if not await row_in_scope(input.from_org, input.to_namespace, _Role.WRITER):
-        raise AuthInsufficientError(
-            f"{caller!r} is not a writer of "
-            f"{input.from_org}/{input.to_namespace}; cannot copy into it"
+    if not await row_in_scope(input.from_org, input.to_namespace, _Role.WRITER, files_row=True):
+        raise await scope_refusal(
+            f"{quoted_name(caller)} is not a writer of "
+            f"{quoted_scope(input.from_org, input.to_namespace)}; cannot copy into it",
+            _Role.WRITER,
+            input.from_org,
+            input.to_namespace,
         )
+    # A copy starts its target as a first write does, judged once the caller may write it.
+    await refuse_new_name(input.from_org, input.to_namespace)
+    await gate_row("memory.copy_to")
 
     identity = memory_repo.Identity(
         org=input.from_org,
@@ -376,26 +502,23 @@ async def handle_memory_copy_to(
         value=serialized_value,
     )
 
-    # No embedding row — the target's embedding_worker regenerates it under its
-    # own embedder. A full version row through the builder.
-    await memory_repo.insert_memory_versions(
-        [
-            copied_memory_row(
-                src,
-                org=input.from_org,
-                namespace=input.to_namespace,
-                agent=input.target_agent,
-                memory_key=target_key,
-                memory_id=target_memory_id,
-                version=version,
-                value=serialized_value,
-                from_memory_id=getattr(src, "memory_id", None),
-                from_namespace=input.from_namespace,
-                actor=writer_actor(),
-            )
-        ],
-        ch=ch,
+    # A full version row through the builder.
+    row = copied_memory_row(
+        src,
+        org=input.from_org,
+        namespace=input.to_namespace,
+        agent=input.target_agent,
+        memory_key=target_key,
+        memory_id=target_memory_id,
+        version=version,
+        value=serialized_value,
+        from_memory_id=getattr(src, "memory_id", None),
+        from_namespace=input.from_namespace,
+        actor=acting_actor(),
     )
+    published = await _write_copy(row, src.value, ch=ch)
+    # A copied hypothesis holds status tags set against the source namespace's evidence.
+    await hear_new_rows([row])
 
     await _audit.emit(
         event_type="memory.copy_to",
@@ -409,10 +532,12 @@ async def handle_memory_copy_to(
             "to_memory_id": target_memory_id,
             "memory_key": target_key,
             "memory_type": src.memory_type,
-            "rationale": _audit.digest(input.rationale) if input.rationale else "",
+            "rationale": {"chars": len(input.rationale)} if input.rationale else "",
         },
         request_id=target_memory_id,
     )
+    if not published:
+        raise pg_lease.PublicationPending()
 
     return MemoryCopyToOutput(
         copied=True,
@@ -423,12 +548,13 @@ async def handle_memory_copy_to(
 
 
 def _resolve_subject_local() -> str:
-    """Return the caller's subject from the auth ContextVar, or raise if absent."""
-    from server.core.errors import ValidationError
+    """The caller's subject (`acting_subject`: the token's, or the single user of a
+    single-user server only this machine reaches); refuses a caller with none."""
+    from server.auth.single_user import acting_subject
 
-    auth = current_auth()
-    if auth is not None and auth.subject:
-        return auth.subject
+    subject = acting_subject()
+    if subject:
+        return subject
     raise ValidationError(
-        "cross_promote requires an authenticated caller; enable LOOM_AUTH_REQUIRED=true"
+        "copying between namespaces needs an authenticated caller; enable LOOM_AUTH_REQUIRED=true"
     )

@@ -121,9 +121,10 @@ def _main_case(monkeypatch, tmp_path, fault):
                     )
                 )
             return {
-                "latency_within_limit": True,
+                "latency_verdict": "pass",
                 "throughput_within_limit": True,
                 "p99_delta_ms": 0.0,
+                "p99_delta_bounds_ms": [0.0, 0.0],
                 "throughput_loss": 0.0,
             }
         finally:
@@ -138,7 +139,7 @@ def test_shared_sanitizer_keeps_only_closed_pg_values(cause_state):
     from scripts.gates.testsupport.cell_trigger.fixture import native_failure_metadata
     from server.core.pg import PostgresUnavailableError
 
-    cause = OSError(104, "secret-trigger-diagnostic-payload")
+    cause = ConnectionResetError(104, "secret-trigger-diagnostic-payload")
     cause.sqlstate = cause_state
     error = PostgresUnavailableError("secret-trigger-diagnostic-payload", outcome_unknown=True)
     error.__cause__ = cause

@@ -14,12 +14,15 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
+from server.core import tenant_slots
 from server.core.llm_free import refuse_synthesis
 from server.core.naming import named
 from server.memory.api.models_ask import MemoryAskInput, MemoryAskOutput
 from server.memory.api.models_common import run_next_hint
 from server.memory.api.models_search import MemorySearchInput
 from server.memory.app import after_write
+from server.memory.app.read_receipts import cited_versions
+from server.memory.app.search import past_time as past_time_search
 from server.observability import degradations
 
 if TYPE_CHECKING:
@@ -34,9 +37,8 @@ def _body_kwargs(input: MemoryAskInput) -> dict[str, Any]:
     `source_span_chars` when set. The pool read pins bodies="none" after this and is
     unaffected.
 
-    An unset `bodies` pins "full" on the leg — the reader synthesizes from whole bodies at
-    every k, never from the excerpt tier memory.search serves an unpinned caller above
-    memory_search_excerpt_bodies_k."""
+    An unset `bodies` pins "full" on the leg: the reader synthesizes from the write-time
+    clip, whatever `bodies` the namespace's retrieval defaults set for memory.search."""
     out: dict[str, Any] = {"bodies": input.bodies or "full"}
     if input.body_budget_tokens is not None:
         out["body_budget_tokens"] = int(input.body_budget_tokens)
@@ -95,10 +97,6 @@ def _ask_search_input(
         personalization=input.personalization,
         sensitivity_penalty=input.sensitivity_penalty,
         reinforcement_weight=input.reinforcement_weight,
-        # As-of replay: scope retrieval to memories known by the anchor so the
-        # synthesizer never sees a later fact. search_sql applies the filter.
-        as_of=input.as_of,
-        as_of_basis=input.as_of_basis,
         observation_date=input.observation_date,
         # Recall telemetry belongs to explicit memory.search calls; don't
         # double-count auto-touch for the retrieval leg of an ask.
@@ -203,20 +201,23 @@ async def _ask_clients(
     return llm, llm_cheap, llm_mid, llm_cached, budget_capped, budget_ratio
 
 
-def _ask_precedent(input: MemoryAskInput, llm: Any, settings: Any) -> tuple[str, str]:
-    """(precedent key, request-shape digest); both '' when precedent reuse is off."""
-    # Precedent reuse: per-request switch, else the server flag; only an ask that would
-    # synthesize can be answered by a precedent.
-    precedent_key = ""
-    precedent_shape = ""
-    _prec_on = input.precedents
-    if _prec_on is None:
-        _prec_on = bool(settings.memory_ask_precedents)
-    if _prec_on and input.precedents is None:
-        _prec_on = _precedents_namespace_allowed(
+def _precedents_on(input: MemoryAskInput, settings: Any) -> bool:
+    """Whether a stored answer may serve this ask: the per-request switch, else the server
+    flag for the namespace; only an ask that would synthesize. A namespace whose cost cap
+    leaves no model still counts, as only a budget read would show it."""
+    on = input.precedents
+    if on is None:
+        on = bool(settings.memory_ask_precedents) and _precedents_namespace_allowed(
             input.namespace, str(settings.memory_ask_precedents_namespaces)
         )
-    if _prec_on and input.allow_synthesis and llm is not None:
+    return bool(on) and input.allow_synthesis
+
+
+def _ask_precedent(input: MemoryAskInput, llm: Any, settings: Any) -> tuple[str, str]:
+    """(precedent key, request-shape digest); both '' when precedent reuse is off."""
+    precedent_key = ""
+    precedent_shape = ""
+    if _precedents_on(input, settings) and llm is not None:
         from server.memory.domain.precedents import precedent_key as _pkey
 
         precedent_shape = ask_shape_sha256(input, settings)
@@ -225,12 +226,44 @@ def _ask_precedent(input: MemoryAskInput, llm: Any, settings: Any) -> tuple[str,
 
 
 async def handle_memory_ask(input: MemoryAskInput) -> MemoryAskOutput:
-    from server.memory.app.ask.source_context import prepare_knowledge
-    from server.memory.domain.ask_routing import is_corpus_task
+    from server.settings import settings
 
     input = input.model_copy(deep=True)
     if input.allow_synthesis:
         refuse_synthesis("memory.ask", "allow_synthesis=false")
+    # With no server LLM (LOOM_LLM_PROVIDER=none) the ask answers as allow_synthesis=false
+    # does: its evidence, no budget read and no model client, and the reason it wrote no
+    # answer.
+    llm_off = input.allow_synthesis and settings.llm_disabled()
+    if llm_off:
+        input = input.model_copy(update={"allow_synthesis": False})
+    out = await _handle_ask(input)
+    if llm_off and out.source == "retrieval_only":
+        out.abstain_reason = "llm_disabled"
+        # memory.brief carries no abstain_reason: the note tells its caller too.
+        degradations.partial("llm", "answer_not_synthesized", "LOOM_LLM_PROVIDER=none")
+    return out
+
+
+async def _handle_ask(input: MemoryAskInput) -> MemoryAskOutput:
+    from server.memory.app.ask.source_context import prepare_knowledge
+    from server.memory.domain.ask_routing import is_corpus_task
+
+    # A time field answers from the version history by its own short path: nothing
+    # below serves a request that carries one.
+    instants = past_time_search.asked("memory.ask", input)
+    if instants is not None:
+        from server.memory.app.ask.past_time import ask_at
+
+        with degradations.unit():
+            return await ask_at(input, instants)
+    from server.settings import settings
+
+    corpus = input.allow_synthesis and is_corpus_task(input.query)
+    if not corpus and not _precedents_on(input, settings):
+        # Refused before the knowledge read embeds; a corpus-shaped ask or one a precedent
+        # may answer is judged at its memory search.
+        tenant_slots.check_vector_scan(input.org)
     # One unit of notes: whether the answer becomes a precedent is judged by the notes
     # of the reads that built it, not by those the request made before the handler.
     with degradations.unit():
@@ -238,7 +271,7 @@ async def handle_memory_ask(input: MemoryAskInput) -> MemoryAskOutput:
             input,
             input.query,
             enabled=input.knowledge,
-            corpus=(input.allow_synthesis and input.as_of is None and is_corpus_task(input.query)),
+            corpus=corpus,
         )
         with prepared.scope():
             return await _handle_prepared_ask(input, prepared)
@@ -332,12 +365,14 @@ async def _handle_prepared_ask(
         _schedule_deferred_consistency(input, res)
 
     _grounding = _grounding_for(res, retrieval_query, input)
-    return MemoryAskOutput(
+    out = MemoryAskOutput(
         answer=res.answer,
         source=res.source,  # type: ignore[arg-type]
         abstain=res.abstain,
         abstain_reason=res.abstain_reason,
         memory_keys=res.memory_keys,
+        memory_key_versions=cited_versions(res.memory_keys, res.results, input.namespace),
+        upstream_changed_keys=_upstream_changed_keys(res),
         results=res.results,
         next=run_next_hint(rid) if res.memory_keys else "",
         synth_model=res.synth_model,
@@ -390,6 +425,14 @@ async def _handle_prepared_ask(
         knowledge_hits=int(res.knowledge_hits or 0),
         count_recomputed=bool(res.count_recomputed),
     )
+    out._knowledge_passages = list(res.knowledge_passages)
+    return out
+
+
+def _upstream_changed_keys(res: MemoryAskResult) -> list[str]:
+    """The cited keys whose hit rests on a memory that changed (`upstream_changed`)."""
+    flagged = {h.memory_key for h in res.results if getattr(h, "upstream_changed", None)}
+    return [k for k in res.memory_keys if k in flagged]
 
 
 def _grounding_for(res: MemoryAskResult, retrieval_query: str, input: MemoryAskInput) -> Any:
@@ -424,15 +467,15 @@ async def _maybe_route_to_synthesize(
 async def _route_to_synthesize(
     input: MemoryAskInput, prepared: PreparedKnowledge
 ) -> MemoryAskOutput | None:
-    """None = not routed (the caller asked for memories only or for an as-of
-    replay, not a corpus task, no document concentrates, or the whole-document pass
-    abstained); otherwise the whole-document answer as an ask result whose `route_reason`
-    names the route and the document count."""
+    """None = not routed (the caller asked for memories only, not a corpus task, no
+    document concentrates, or the whole-document pass abstained); otherwise the
+    whole-document answer as an ask result whose `route_reason` names the route and the
+    document count."""
     from server.settings import settings
 
     # The route is a synthesis over today's documents: `allow_synthesis=False` asked
-    # for no model answer, and an `as_of` replay must not see a later document.
-    if not input.allow_synthesis or input.as_of is not None:
+    # for no model answer.
+    if not input.allow_synthesis:
         return None
     from server.memory.domain import ask_routing
 
@@ -457,6 +500,8 @@ async def _route_to_synthesize(
                 input=prepared.request.input.model_copy(
                     update={"top_k": top_k, "collapse_sections": False}
                 ),
+                # The hits only say which documents to read whole.
+                document_fields=False,
             )
             found = await run_checked_search(request, prepared.plan)
             output = await found.current()
@@ -478,14 +523,17 @@ async def _route_to_synthesize(
             hits,
             max_docs=int(settings.memory_ask_synthesize_route_max_docs),
         )
-        if not docs:
+        # One synthesis reads one namespace: documents spread over the collections inside
+        # a searched collection have no one place to be read in.
+        places = {namespace or input.namespace for namespace, _uri in docs}
+        if len(places) != 1:
             return None
         synth = await handle_knowledge_synthesize(
             KnowledgeSynthesizeInput(
                 org=input.org,
-                namespace=input.namespace,
+                namespace=places.pop(),
                 user_id=input.user_id or "-",
-                source_uris=docs,
+                source_uris=[uri for _namespace, uri in docs],
                 task=input.query,
             )
         )
@@ -650,7 +698,7 @@ def _precedents_namespace_allowed(namespace: str, globs: str) -> bool:
 
 
 # Fields that identify WHO asks or WHAT text, not the shape of the ask. The
-# shape is every other non-default field: search mode, top_k, scope, as_of,
+# shape is every other non-default field: search mode, top_k, scope,
 # depth, budgets, gates... Two asks with the same text and the same shape
 # read the same window, which is what a precedent needs.
 _ASK_SHAPE_EXCLUDE = frozenset({"query", "org", "namespace", "run_id", "precedents"})

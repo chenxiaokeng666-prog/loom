@@ -199,12 +199,17 @@ class _Repo:
     async def set_state(self, *a: Any, **k: Any) -> None:
         return None
 
+    async def scip_stale_marks(self, org: str, ns: str, tier: str) -> set[str]:
+        return set()
+
 
 def _applied(delta: dict[str, Any], kinds: dict[str, str]) -> tuple[_Repo, sd.ScipApplyStats]:
     repo = _Repo(kinds)
     with patch("server.code.domain.index.repos.repo_for_namespace", return_value=_Cfg()):
         stats = asyncio.run(
-            sd.apply_delta(repo, "o", "n", sd.ScipDelta.model_validate(delta))  # type: ignore[arg-type]
+            sd.apply_delta(  # type: ignore[arg-type]
+                repo, "o", "n", sd.ScipDelta.model_validate(delta), tier="typescript"
+            )
         )
     return repo, stats
 
@@ -300,7 +305,7 @@ def test_held_edges_dedupe_without_comparing_against_every_kept_edge(monkeypatch
     make = mod._edge
     monkeypatch.setattr(mod, "_edge", lambda *a: _Counted(make(*a)))
     monkeypatch.setattr(mod, "_parse_symbol", lambda symbol: ("b::f", "const", ""))
-    held = [("calls", n, _F) for n in range(1, 51)] + [("calls", 1, _F)]
-    edges = mod._held_edges(held, lambda line: ("a::run", "()"))
+    held = [("calls", n, 0, _F) for n in range(1, 51)] + [("calls", 1, 0, _F)]
+    edges = mod._held_edges(held, lambda line, col: ("a::run", "()"))
     assert [e["line"] for e in edges] == list(range(1, 51))
     assert compared[0] == 0

@@ -56,7 +56,7 @@ class _BulkCapture:
     def __init__(self) -> None:
         self.inputs: list = []
 
-    async def __call__(self, bulk_input):
+    async def __call__(self, bulk_input, **_kw: Any):
         self.inputs.append(bulk_input)
 
         class _Out:
@@ -64,6 +64,18 @@ class _BulkCapture:
             skipped_blacklisted: list = []
 
         return _Out()
+
+
+def _audited_deletes(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, str]]:
+    """The (event type, user, key) of each audit row a window writes for the keys it was
+    asked to forget, filled as they are written; no row reaches a store."""
+    audited: list[tuple[str, str, str]] = []
+
+    async def emit_many(event_type: str, *, subjects: list[dict[str, Any]], **_row: Any) -> None:
+        audited.extend((event_type, s["user_id"], s["memory_key"]) for s in subjects)
+
+    monkeypatch.setattr("server.observability.audit.emit_many", emit_many)
+    return audited
 
 
 async def _run_bulk_write(
@@ -301,11 +313,11 @@ async def test_bulk_write_disambiguates_colliding_keys(
 
 
 def test_disambiguate_key_respects_length_cap() -> None:
-    from server.memory.domain.extracted_facts import _KEY_MAX_LEN, _disambiguate_key
+    from server.memory.domain.extracted_facts import KEY_MAX_LEN, _disambiguate_key
 
-    long_key = "k" * _KEY_MAX_LEN
+    long_key = "k" * KEY_MAX_LEN
     out = _disambiguate_key(long_key, {long_key})
-    assert len(out) <= _KEY_MAX_LEN
+    assert len(out) <= KEY_MAX_LEN
     assert out.endswith("_2")
     # Deterministic and skips taken candidates.
     assert _disambiguate_key("a", {"a", "a_2"}) == "a_3"
@@ -485,7 +497,7 @@ async def test_forget_retires_the_named_memories_and_writes_nothing_for_them(
     capture = _BulkCapture()
     deleted: list[tuple[str, str, str]] = []
 
-    async def fake_delete(inp):
+    async def fake_delete(inp, *, expected_version=None):
         deleted.append((inp.memory_key, inp.agent, inp.user_id))
 
         class _Out:
@@ -496,6 +508,7 @@ async def test_forget_retires_the_named_memories_and_writes_nothing_for_them(
 
     monkeypatch.setattr(bulk_set_mod, "handle_memory_bulk_set", capture)
     monkeypatch.setattr(memory_handlers, "handle_memory_delete", fake_delete)
+    audited = _audited_deletes(monkeypatch)
     state = WorkflowState(
         org="dev",
         namespace="ns",
@@ -519,6 +532,7 @@ async def test_forget_retires_the_named_memories_and_writes_nothing_for_them(
     )
     out = await _step_bulk_write(state, {})
     assert deleted == [("user_salary", "*", "alice")]
+    assert audited == [("memory.delete", "alice", "user_salary")]
     assert out.forgotten == 1 and out.forgotten_keys == ["user_salary"]
     keys = [e.memory_key for e in capture.inputs[0].entries]
     assert keys == ["user_coffee_preference"]
@@ -534,7 +548,7 @@ async def test_forget_with_nothing_else_still_retires(monkeypatch: pytest.Monkey
     capture = _BulkCapture()
     deleted: list[str] = []
 
-    async def fake_delete(inp):
+    async def fake_delete(inp, *, expected_version=None):
         deleted.append(inp.memory_key)
 
         class _Out:
@@ -629,7 +643,7 @@ async def test_a_phrased_forget_request_is_never_stored(monkeypatch: pytest.Monk
     capture = _BulkCapture()
     deleted: list[str] = []
 
-    async def fake_delete(inp):
+    async def fake_delete(inp, *, expected_version=None):
         deleted.append(inp.memory_key)
 
         class _Out:
@@ -639,6 +653,7 @@ async def test_a_phrased_forget_request_is_never_stored(monkeypatch: pytest.Monk
 
     monkeypatch.setattr(bulk_set_mod, "handle_memory_bulk_set", capture)
     monkeypatch.setattr(memory_handlers, "handle_memory_delete", fake_delete)
+    audited = _audited_deletes(monkeypatch)
     state = WorkflowState(
         org="dev",
         namespace="ns",
@@ -662,6 +677,8 @@ async def test_a_phrased_forget_request_is_never_stored(monkeypatch: pytest.Monk
         sorted(deleted) == ["user_bible_reading", "user_bible_reading_forget"]
         and out.forgotten == 1
     )
+    # Only the key a delete found live: the other names no removal.
+    assert audited == [("memory.delete", "alice", "user_bible_reading")]
     assert [e.memory_key for e in capture.inputs[0].entries] == ["user_drink_preference"]
 
 
@@ -1208,7 +1225,11 @@ async def test_existing_memories_resolve_across_sessions(monkeypatch: pytest.Mon
         seen["exclude_high"] = kw.get("exclude_high_sensitivity")
         return [
             SimpleNamespace(
-                memory_key="user_journal", value="User keeps a journal.", sensitivity=""
+                memory_key="user_journal",
+                value="User keeps a journal.",
+                sensitivity="",
+                tags=[],
+                session_id="ns:s1",
             )
         ]
 
@@ -1252,14 +1273,26 @@ async def test_the_extraction_prompt_never_shows_a_high_row(
 
     rows = {
         "user_journal": SimpleNamespace(
-            memory_key="user_journal", value="User keeps a journal.", sensitivity=""
+            memory_key="user_journal",
+            value="User keeps a journal.",
+            sensitivity="",
+            tags=[],
+            session_id="s",
         ),
         "vault": SimpleNamespace(
-            memory_key="vault", value="the door code is 4412", sensitivity="high"
+            memory_key="vault",
+            value="the door code is 4412",
+            sensitivity="high",
+            tags=[],
+            session_id="s",
         ),
         # copied in unlabelled (copy_to, an import) before the sweep ran
         "copied": SimpleNamespace(
-            memory_key="copied", value="deploy token:\nghp_" + "a" * 36, sensitivity=""
+            memory_key="copied",
+            value="deploy token:\nghp_" + "a" * 36,
+            sensitivity="",
+            tags=[],
+            session_id="s",
         ),
     }
 

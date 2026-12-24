@@ -6,19 +6,21 @@ emit nothing and look identical on the dashboard to one receiving no traffic —
 the exact confusion the counter exists to remove.
 
 These tests pin the boundary mapping rather than the whole write path: the
-handler derives the refusal outcome once from the raised `HTTPException`,
+handler derives the refusal outcome once from the raised `HTTPException` or Loom error,
 so this is where a newly-added refusal branch either gets counted or silently
 does not.
 """
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from fastapi import HTTPException
 
 import server.memory.app.write as _mw
+from server.core.errors import BackendUnavailableError, LoomServerError, ValidationError
 from server.memory.api.models_crud import MemorySetInput
 from server.memory.app import write as write_mod
 
@@ -34,15 +36,15 @@ def _input() -> MemorySetInput:
 
 
 @pytest.fixture
-def counted(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
-    """Capture (namespace, outcome) pairs instead of touching OTel."""
-    calls: list[tuple[str, str]] = []
+def counted(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Capture the outcomes instead of touching OTel."""
+    calls: list[str] = []
     from server.observability import metrics as m
 
     monkeypatch.setattr(
         m,
         "record_memory_write",
-        lambda *, namespace, outcome: calls.append((namespace, outcome)),
+        lambda *, outcome: calls.append(outcome),
     )
     return calls
 
@@ -59,7 +61,7 @@ def counted(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
 )
 async def test_every_refusal_shape_is_counted(
     monkeypatch: pytest.MonkeyPatch,
-    counted: list[tuple[str, str]],
+    counted: list[str],
     code: str,
     status: int,
     expected: str,
@@ -74,12 +76,12 @@ async def test_every_refusal_shape_is_counted(
 
     # The refusal must still reach the caller unchanged.
     assert exc.value.status_code == status
-    assert counted == [("personal", expected)]
+    assert counted == [expected]
 
 
 @pytest.mark.asyncio
 async def test_unmapped_error_is_counted_but_not_as_a_refusal(
-    monkeypatch: pytest.MonkeyPatch, counted: list[tuple[str, str]]
+    monkeypatch: pytest.MonkeyPatch, counted: list[str]
 ) -> None:
     """An unmapped HTTPException is counted, but must NOT read as `rejected`.
 
@@ -100,15 +102,15 @@ async def test_unmapped_error_is_counted_but_not_as_a_refusal(
     with pytest.raises(HTTPException):
         await write_mod.handle_memory_set(_input())
 
-    assert counted == [("personal", "error")]
-    assert counted[0][1] != "rejected", (
+    assert counted == ["error"]
+    assert counted[0] != "rejected", (
         "an infrastructure failure must not be labelled the same as a pinned-row refusal"
     )
 
 
 @pytest.mark.asyncio
 async def test_non_dict_detail_does_not_break_counting(
-    monkeypatch: pytest.MonkeyPatch, counted: list[tuple[str, str]]
+    monkeypatch: pytest.MonkeyPatch, counted: list[str]
 ) -> None:
     """FastAPI allows a bare string detail; the mapping must tolerate it."""
 
@@ -120,19 +122,19 @@ async def test_non_dict_detail_does_not_break_counting(
     with pytest.raises(HTTPException):
         await write_mod.handle_memory_set(_input())
 
-    assert counted == [("personal", "error")]
+    assert counted == ["error"]
 
 
 @pytest.mark.asyncio
 async def test_success_is_counted_once_by_the_inner_handler_only(
-    monkeypatch: pytest.MonkeyPatch, counted: list[tuple[str, str]]
+    monkeypatch: pytest.MonkeyPatch, counted: list[str]
 ) -> None:
     """The boundary must not double-count a served write.
 
     Successful shapes are counted inside `_handle_memory_set`, where the
     conflict verdict is known; the wrapper only counts refusals.
     """
-    sentinel = object()
+    sentinel = SimpleNamespace(noop=True)  # stores nothing, so no namespace flag
 
     async def _ok(_input: MemorySetInput, **_: Any) -> Any:
         return sentinel
@@ -147,7 +149,7 @@ async def test_success_is_counted_once_by_the_inner_handler_only(
 
 @pytest.mark.asyncio
 async def test_infrastructure_failure_is_counted_as_error_and_still_raises(
-    monkeypatch: pytest.MonkeyPatch, counted: list[tuple[str, str]]
+    monkeypatch: pytest.MonkeyPatch, counted: list[str]
 ) -> None:
     """A ClickHouse failure must reach the panel as `error`, not as silence.
 
@@ -166,12 +168,12 @@ async def test_infrastructure_failure_is_counted_as_error_and_still_raises(
     with pytest.raises(RuntimeError, match="clickhouse exploded"):
         await write_mod.handle_memory_set(_input())
 
-    assert counted == [("personal", "error")]
+    assert counted == ["error"]
 
 
 @pytest.mark.asyncio
 async def test_unmapped_4xx_is_a_refusal_not_an_infrastructure_error(
-    monkeypatch: pytest.MonkeyPatch, counted: list[tuple[str, str]]
+    monkeypatch: pytest.MonkeyPatch, counted: list[str]
 ) -> None:
     """An unmapped 4xx is still a caller/policy refusal.
 
@@ -188,7 +190,36 @@ async def test_unmapped_4xx_is_a_refusal_not_an_infrastructure_error(
     with pytest.raises(HTTPException):
         await write_mod.handle_memory_set(_input())
 
-    assert counted == [("personal", "rejected")]
+    assert counted == ["rejected"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (ValidationError("refused", reason="label_too_wide"), "rejected"),
+        (BackendUnavailableError("down", retry_after_s=5), "error"),
+    ],
+    ids=["4xx", "5xx"],
+)
+async def test_a_loom_error_is_classified_on_its_status(
+    monkeypatch: pytest.MonkeyPatch,
+    counted: list[str],
+    error: LoomServerError,
+    expected: str,
+) -> None:
+    """A refusal raised as a Loom error (a write label's, for one) is counted as an
+    HTTPException with its status would be."""
+
+    async def _raise(_input: MemorySetInput, **_: Any) -> None:
+        raise error
+
+    monkeypatch.setattr(_mw, "_handle_memory_set", _raise)
+
+    with pytest.raises(LoomServerError):
+        await write_mod.handle_memory_set(_input())
+
+    assert counted == [expected]
 
 
 def test_every_mapped_code_is_actually_raised_by_the_handler() -> None:
@@ -202,11 +233,20 @@ def test_every_mapped_code_is_actually_raised_by_the_handler() -> None:
 
     from server.memory.app import blacklist_guard as bl
 
-    # BLACKLISTED is raised by `enforce_on_insert`, which the handler awaits —
-    # so the set of reachable codes spans both modules, not only the handler.
+    # BLACKLISTED is raised by `enforce_on_insert`, which the handler awaits, and
+    # PRECONDITION_FAILED and PINNED_CONFLICT by `stale_hash_refusal` and
+    # `pinned_refusal`, which it raises: the set of reachable codes spans those too, not
+    # only the handler.
     from server.memory.app import write as _memory_write
+    from server.memory.app.pin_guard import pinned_refusal
+    from server.memory.domain.resolved_head import stale_hash_refusal
 
-    src = inspect.getsource(_memory_write) + inspect.getsource(bl)
+    src = (
+        inspect.getsource(_memory_write)
+        + inspect.getsource(bl)
+        + inspect.getsource(stale_hash_refusal)
+        + inspect.getsource(pinned_refusal)
+    )
     raised = set(re.findall(r'"code":\s*"([A-Z_]+)"', src))
     mapped = set(_mw._WRITE_OUTCOME_BY_ERROR_CODE)
 

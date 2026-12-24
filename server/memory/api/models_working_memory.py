@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
+from server.core.content_tag import CONTENT
+from server.core.read_envelope import AudienceEcho, AudienceInput
 from server.memory.api.models_common import _Identity
+from server.operations.arguments import PerItemInput
+from server.operations.reply_shape import ReplyResume
 
 DEFAULT_CHAR_LIMIT = 4096
 MAX_CHAR_LIMIT = 16384
@@ -31,7 +35,7 @@ class WorkingMemoryAppendInput(_Identity):
     block_key: str = Field(default="scratchpad", min_length=1, max_length=80)
     # Text added at the end of the block.
     addition: str = Field(..., min_length=1, max_length=MAX_CHAR_LIMIT)
-    # Put between the existing text and `addition`; unused when the block is new.
+    # Put between the existing text and `addition`; unused when either is empty.
     separator: str = "\n"
 
 
@@ -44,7 +48,7 @@ class WorkingMemoryReplaceInput(_Identity):
     new: str = ""
 
 
-class WorkingMemoryGetInput(_Identity):
+class WorkingMemoryGetInput(_Identity, ReplyResume, PerItemInput, AudienceInput):
     # The block to read, within the caller's (agent, user, session, run) scope.
     block_key: str = Field(default="scratchpad", min_length=1, max_length=80)
 
@@ -54,7 +58,7 @@ class WorkingMemoryDeleteInput(_Identity):
     block_key: str = Field(default="scratchpad", min_length=1, max_length=80)
 
 
-class WorkingMemoryRenderInput(_Identity):
+class WorkingMemoryRenderInput(_Identity, ReplyResume, PerItemInput, AudienceInput):
     # Only these blocks (at most 20); empty = every live block in the scope.
     block_keys: list[str] = Field(default_factory=list, max_length=20)
     # `xml` wraps each block in a `<working-memory block=...>` tag;
@@ -72,7 +76,7 @@ class WorkingMemoryBlock(BaseModel):
     updated_at: datetime | None = None
 
 
-class WorkingMemoryGetOutput(BaseModel):
+class WorkingMemoryGetOutput(AudienceEcho):
     # False when the scope holds no live block under this key; the rest is then defaults.
     found: bool
     # Echo of the block's key.
@@ -111,9 +115,9 @@ class WorkingMemoryDeleteOutput(BaseModel):
     block_key: str
 
 
-class WorkingMemoryRenderOutput(BaseModel):
+class WorkingMemoryRenderOutput(AudienceEcho):
     # The blocks as one text in the chosen `format`; empty when the scope has none.
-    rendered: str
+    rendered: Annotated[str, CONTENT]
     # The rendered blocks with their size caps and versions, in `block_key` order.
     blocks: list[WorkingMemoryBlock] = Field(default_factory=list)
     # How many blocks were rendered.

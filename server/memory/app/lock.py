@@ -17,18 +17,19 @@ from typing import TYPE_CHECKING
 
 from fastapi import HTTPException
 
-from server.auth.context import current_auth
+from server.auth.context import current_auth, process_caller
 from server.core.ch import get_client
 from server.core.datetimes import naive_utc_now, to_naive_utc
-from server.identity.app.request_scope import request_scope
 from server.memory.api.models_lock import (
     MemoryLockInput,
     MemoryLockOutput,
     MemoryUnlockInput,
     MemoryUnlockOutput,
 )
+from server.memory.app.handlers import user_scope
 from server.memory.domain import lock as _lock
 from server.memory.domain import trust as _trust
+from server.memory.domain.resolved_head import assert_head_at
 from server.memory.store.rows import version_over
 
 if TYPE_CHECKING:
@@ -38,13 +39,18 @@ if TYPE_CHECKING:
 def _actor(requested: str) -> str:
     auth = current_auth()
     if auth is not None and auth.subject:
-        return _trust.actor_for(auth.subject, is_service_account=bool(auth.is_service_account))
+        return _trust.actor_for(auth.subject, is_service_account=process_caller(auth))
     return (requested or "").strip()[:128]
 
 
 async def _head(input: MemoryLockInput | MemoryUnlockInput) -> MemoryRow | None:
     import server.memory.store as memory_repo
 
+    # The caller's user's rows only, as memory.delete reads them: under `*` another user's
+    # newer row of the key is not the one locked or unlocked.
+    scope = user_scope(input.user_id)
+    if scope is None:
+        return None
     return await memory_repo.get_by_key(
         memory_repo.Identity(
             org=input.org,
@@ -56,14 +62,20 @@ async def _head(input: MemoryLockInput | MemoryUnlockInput) -> MemoryRow | None:
         input.memory_key,
         fresh=True,  # a lock follows a set; a replica-lag miss is not 'not found'
         strong=True,  # a lock built on a stale head erases a newer write
-        scope=request_scope(),
+        scope=scope,
     )
 
 
-async def handle_memory_lock(input: MemoryLockInput) -> MemoryLockOutput:
+async def handle_memory_lock(
+    input: MemoryLockInput, *, expected_version: int | None = None
+) -> MemoryLockOutput:
+    """`expected_version` is the head the caller resolved: the lock is written only over
+    that version, and a key whose live head is another or gone answers 409."""
     import server.memory.store as memory_repo
 
     existing = await _head(input)
+    if expected_version is not None:
+        assert_head_at(existing, expected_version)
     if existing is None:
         return MemoryLockOutput(locked=False, reason="not_found")
     now = naive_utc_now()

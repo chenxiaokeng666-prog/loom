@@ -323,6 +323,7 @@ class Runtime:
             LOOM_CH_SECURE="false",
             LOOM_AUTH_REQUIRED="true",
             LOOM_JWT_SECRET=self.secret(secrets.token_hex(32)),
+            LOOM_SEALING_SECRET=self.secret(secrets.token_hex(32)),
             LOOM_BASE_URL="http://127.0.0.1:7871",
             LOOM_LLM_PROVIDER="fake",
             LOOM_EMBEDDING_MODEL="fake-ngram-1024",
@@ -924,7 +925,7 @@ class Runtime:
                 wait_fixture_ready(client, "http://127.0.0.1:18471/ping", 80),
             )
         self.phase = "loom-migrations"
-        self.command([sys.executable, "-m", "server.core.schema.migrate"], timeout=300)
+        self.command([sys.executable, "-m", "server.cli", "migrate"], timeout=300)
         self.loom_pid = self.launch(["sh", "scripts/serve.sh"], logged=True).pid
         self.phase = "loom-readiness"
         with httpx.Client(timeout=5, trust_env=False) as client:
@@ -992,7 +993,7 @@ class Runtime:
                 base_url=self.env["LOOM_BASE_URL"],
                 api_key=admin,
             ) as agent:
-                await agent.namespaces.register(owner_email="dify-smoke@example.test")
+                await agent.namespaces.register(owner_email="dify-smoke-setup")
 
         asyncio.run(register())
 

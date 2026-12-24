@@ -174,7 +174,7 @@ fn synchronous_facades_preserve_wire_contracts_and_metadata() {
     );
     assert!(
         client
-            .knowledge_get(KnowledgeGetInput::new("urn:guide"))
+            .knowledge_get(KnowledgeGetInput::new().source_uri("urn:guide"))
             .unwrap()
             .found
     );
@@ -456,4 +456,23 @@ fn synchronous_routes_use_the_async_transport_rules() {
                 .unwrap_err()
         });
     assert!(matches!(rejected, Error::Configuration(_)));
+}
+
+#[test]
+fn blocking_op_results_carry_the_answer_notes() {
+    let server = Server::new(vec![response(200, call_options::noted_worklist(), "")]);
+    let client = blocking::Client::builder("org", "ns", "bot")
+        .base_url(&server.url)
+        .api_key("")
+        .build()
+        .unwrap();
+    let result = client
+        .namespace_worklist_with_options(
+            clickhouse_loom::NamespaceWorklistInput::new(),
+            CallOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(result.data.org, "sample");
+    assert_eq!(result.metadata.degraded, [call_options::DEGRADED]);
+    assert_eq!(result.metadata.ignored_args, ["future_field"]);
 }

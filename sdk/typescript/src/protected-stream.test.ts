@@ -121,6 +121,38 @@ describe("protected raw event responses", () => {
     expect(state.value).toBe("clean");
   });
 
+  it("releases a frame nested 512 deep and withholds one nested 513 deep", async () => {
+    const nested = (arrays: number) => `data: {"a":${"[".repeat(arrays)}${"]".repeat(arrays)}}\n\n`;
+    const stream = (wire: string, root: SessionProtection) =>
+      new Transport({
+        baseUrl: "http://inert.invalid",
+        sessionProtection: root,
+        fetch: async () => new Response(wire, { headers }),
+        logLevel: "off",
+      }).stream("/assistant/chat", {});
+    const read = family();
+    expect(await (await stream(nested(511), read.root)).text()).toBe(nested(511));
+    expect(read.state.value).toBe("clean");
+    const withheld = family();
+    await expect((await stream(nested(512), withheld.root)).text()).rejects.toBeInstanceOf(
+      SessionProtectionUnavailable,
+    );
+    expect(withheld.state.value).toBe("protected");
+  });
+
+  it("observes an event-stream answer of request() as stream() does", async () => {
+    const { root, state } = family();
+    const transport = new Transport({
+      baseUrl: "http://inert.invalid",
+      sessionProtection: root,
+      fetch: async () => new Response(wire, { headers }),
+      logLevel: "off",
+    });
+    const response = await transport.request("POST", "/mcp", { json: {} });
+    expect(await response.text()).toBe(wire);
+    expect(state.value).toBe("protected");
+  });
+
   it("preserves the unbound Response identity and bytes", async () => {
     const response = new Response(wire, { headers });
     const transport = new Transport({ baseUrl: "http://inert.invalid", fetch: async () => response, logLevel: "off" });

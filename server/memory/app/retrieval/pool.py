@@ -10,12 +10,21 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any, NamedTuple
 
+from server.core import label_scope, pg
 from server.core.ch_params import fitting
+from server.core.hashing import hash_text
 from server.core.repo_base import query_all_sliced
 from server.memory.app.retrieval.side_legs import exclude_pooled
 from server.memory.app.set_chunks import set_chunk_identities
+from server.memory.domain.context_block import hit_date_key
 from server.memory.domain.search_parsing import _iso_date
-from server.memory.domain.search_sql import _build_where
+from server.memory.domain.search_sql import (
+    _build_where,
+    hard_tag_filter,
+    label_of,
+    names_key_sql,
+    names_sql,
+)
 from server.memory.domain.search_types import (
     SHARED_AGENT,
     ChunkRef,
@@ -28,6 +37,7 @@ from server.memory.domain.search_types import (
     row_identity,
     row_key_of,
 )
+from server.memory.store import pg_memory
 from server.memory.store.rows import parse_memory_value
 from server.observability import degradations
 from server.settings import settings
@@ -51,9 +61,8 @@ async def _recency_backfill(
     weight = float(q.recency_pool_weight)
     if not (q.recency_intent and weight > 0.0 and int(q.top_k) > 0):
         return hits
-    from server.memory.domain.search_sql import hard_tag_filter
-
-    if not hard_tag_filter(q.tags, q.tags_soft):
+    hard = hard_tag_filter(q)
+    if hard is None or not hard.tags:  # excluded tags alone scope nothing
         return hits
     where, params = _build_where(q)
     exclude_pooled(where, params, hits)
@@ -75,6 +84,7 @@ async def _recency_backfill(
             e.user_id AS user_id,
             e.session_id AS session_id,
             e.version AS version,
+            e.content_sha256 AS content_sha256,
             e.tags AS tags
         FROM loom.memory_embeddings AS e FINAL
         WHERE {" AND ".join(where)}
@@ -110,6 +120,7 @@ async def _recency_backfill(
                 session_id=str(r.get("session_id") or ""),
                 identity=row_identity(r),
                 version=int(r.get("version") or 0),
+                content_sha256=hash_text(r.get("content_sha256")),
                 tags=[str(t) for t in (r.get("tags") or []) if t],
                 score_components={"recency_backfill": 1.0, "rank_score": float(floor)},
             )
@@ -186,7 +197,7 @@ def _row_place(who: RowIdentity | None, key: str) -> tuple[str, ...]:
 
 
 def fold_shared_set_chunks(hits: list[SearchHit]) -> list[SearchHit]:
-    """Under shared scope, where the writer's private row is never served, a chunk folds onto
+    """Under shared scope, where the writer's own row is never served, a chunk folds onto
     a pooled fact of its key, or becomes the hit of the key's promoted row."""
     return _fold(hits, lambda h: _SHARED_SET_CHUNK_ROW, lambda who, key: (key,))
 
@@ -277,6 +288,8 @@ async def _set_chunk_rows(
     # one form field: a chunk of a writer and key past it names no row and drops
     params["set_rows"] = fitting(sorted({(c.agent, c.user_id, c.memory_key) for c in pooled}))
     params["per_key"] = int(settings.memory_search_set_chunk_rows)
+    # the names prune; the namespace condition in `where` decides each key's newest row
+    names = names_key_sql(q, params)
     try:
         served = await ch.query_all(
             f"""
@@ -285,7 +298,7 @@ async def _set_chunk_rows(
                    argMax(e.tags, e.version) AS tags
             FROM loom.memory_embeddings AS e FINAL
             WHERE e.org = {{org:String}}
-              AND e.namespace = {{ns:String}}
+              AND {names}
               AND (e.agent, e.user_id, e.memory_key)
                   IN {{set_rows:Array(Tuple(String, String, String))}}
             GROUP BY e.agent, e.user_id, e.session_id, e.memory_key
@@ -328,19 +341,29 @@ async def _set_chunk_rows(
 async def _row_values(
     ch: _CHClient, q: SearchQuery, rows: list[dict[str, Any]]
 ) -> dict[RowKey, tuple[str, str]]:
-    """The current stored value text and memory_type of each live row, read by
-    `loom.memory`'s sort-key prefix a form field at a time."""
-    sql = """
+    """The current stored value text and memory_type of each live row the read's
+    namespace condition admits, read by `loom.memory`'s sort-key prefix a form field at a
+    time; under Postgres from the rows' heads, each tested by `label_scope.admits`."""
+    keys = sorted({(r["agent"], r["user_id"], r["session_id"], r["memory_key"]) for r in rows})
+    if pg.enabled():
+        heads = await pg_memory.heads_by_keys([(q.org, q.namespace, *k) for k in keys])
+        label = label_of(q)
+        return {
+            row_key_of(q.namespace, h): (str(h["value"]), str(h["memory_type"]))
+            for h in heads.values()
+            if label_scope.admits(h, label)
+        }
+    params: dict[str, Any] = {"org": q.org, "rows": keys}
+    sql = f"""
         SELECT agent, user_id, session_id, memory_key, memory_type, value
         FROM loom.memory FINAL
-        WHERE org = {org:String}
-          AND namespace = {ns:String}
+        WHERE org = {{org:String}}
+          AND {names_sql(q, params, alias="")}
           AND (agent, user_id, session_id, memory_key)
-              IN {rows:Array(Tuple(String, String, String, String))}
+              IN {{rows:Array(Tuple(String, String, String, String))}}
           AND tombstoned_at IS NULL
     """
-    keys = sorted({(r["agent"], r["user_id"], r["session_id"], r["memory_key"]) for r in rows})
-    found = await query_all_sliced(ch, sql, {"org": q.org, "ns": q.namespace, "rows": keys}, "rows")
+    found = await query_all_sliced(ch, sql, params, "rows")
     return {row_key_of(q.namespace, r): (str(r["value"]), str(r["memory_type"])) for r in found}
 
 
@@ -379,24 +402,13 @@ def effective_chunk_floor(min_share: float, max_share: float) -> float:
     return max(0.0, min(float(min_share), float(max_share)))
 
 
-def _hit_date_key(h: Any) -> str:
-    """A sortable date for one hit: `valid_at`, else the event anchor, else
-    `created_at`, normalised to `YYYY-MM-DD HH:MM:SS`; '' when undated (the
-    epoch sentinel the chunk leg emits for an undated row counts as undated)."""
-    for attr in ("valid_at", "temporal_anchor", "created_at"):
-        raw = str(getattr(h, attr, "") or "").strip().replace("T", " ")
-        if raw and not raw.startswith("1970-01-01"):
-            return raw[:19]
-    return ""
-
-
 def recency_pool_scores(hits: Sequence[Any], *, weight: float) -> list[float]:
     """Rank-relative recency over one pool, one boost per
     input position. The newest dated hit gains `weight`, each older date
     half of the one before it; hits sharing a date share a rank; an undated
     hit gains nothing. A pool with fewer than two dated hits has no order
     to express and gains nothing. Pure."""
-    dated = [(i, _hit_date_key(h)) for i, h in enumerate(hits)]
+    dated = [(i, hit_date_key(h)) for i, h in enumerate(hits)]
     dated = [(i, d) for i, d in dated if d]
     distinct = sorted({d for _i, d in dated}, reverse=True)
     if weight <= 0.0 or len(distinct) < 2:

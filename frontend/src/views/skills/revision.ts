@@ -1,5 +1,16 @@
-import type { SkillDetail, SkillHistoryEntry, SkillSource, WhoAmI } from "../../api";
-import { displaySubject, relativeTime, sentenceCase } from "../../lib/format";
+import {
+  isSingleUser,
+  type SkillDetail,
+  type SkillForkedFrom,
+  type SkillHistoryEntry,
+  type SkillSaveResponse,
+  type SkillSource,
+  type WhoAmI,
+} from "../../api";
+import { errorToastMs, toast } from "../../components/Toast";
+import { relativeTime, sentenceCase } from "../../lib/format";
+import { displaySubject } from "../../lib/grantSubject";
+import type { AppState } from "../../lib/state";
 
 /** Who saved a revision, as a name: the server records `kind:subject`. Here rather than
  *  from the tasks client's module, which the Skills page would load for this one line. */
@@ -14,6 +25,14 @@ export function revisionLine(revision: number, author: string, savedAt: string |
   const when = relativeTime(savedAt);
   return `Revision ${revision}${by}${when ? `, saved ${when}` : ""}`;
 }
+
+/** The address of a skill's page on Changes at one revision: where a draft is read and
+ *  decided. */
+export const reviewQuery = (namespace: string, name: string, revision: number) => ({
+  skill: `${namespace}/${name}`,
+  revision: String(revision),
+  tab: "changes",
+});
 
 /** A line with its first letter in lower case, for the middle of a sentence. */
 export const lowerFirst = (line: string) => line.charAt(0).toLowerCase() + line.slice(1);
@@ -68,14 +87,106 @@ export function sourceLine(source: SkillSource | undefined): string {
   return [source.repo, source.path, commit].filter(Boolean).join(" ");
 }
 
-/** A server without sign-in: its one caller is no person, so nothing is published there. */
-export const signInOff = (whoami: WhoAmI | null) => whoami?.authenticated === false;
+type SourceLabel = "Built into this server" | "Repository-backed" | "Loom-managed";
+
+/** Where the text of the revision a read answered lives. The kind is read first: a built-in
+ *  answers a source too, its tracked path at the serving build's commit. A revision whose
+ *  answer holds no origin declares no repository. */
+export function sourceLabel(detail: SkillDetail): SourceLabel {
+  if (detail.kind === "builtin") return "Built into this server";
+  return sourceLine(detail.origin?.source) ? "Repository-backed" : "Loom-managed";
+}
+
+/** How the text under each `sourceLabel` changes; a name in backticks is code. */
+const SOURCE_NOTE: Record<SourceLabel, string> = {
+  "Built into this server": "Changes with the server's version.",
+  "Repository-backed":
+    "Loom does not fetch the repository: the text changes only when someone saves it. Two saves from one revision conflict.",
+  "Loom-managed":
+    "No repository was declared for this revision (`--source-repo` declares one). The text changes only by a save here.",
+};
+
+/** The sentence under a revision's `sourceLabel`. */
+export const sourceNote = (detail: SkillDetail) => SOURCE_NOTE[sourceLabel(detail)];
+
+/** Where a forked revision's text came from. `lead` is the words before the original's
+ *  name, or the whole sentence when the server withholds the original. `changed` says the
+ *  revision's text is no longer the original's. */
+export interface Lineage {
+  lead: string;
+  original: SkillForkedFrom | null;
+  changed: boolean;
+}
+
+/** The lineage of the revision a read answered, or null for one that is no fork. The two
+ *  hashes of the answer say whether the text changed: the page reads no other skill for it. */
+export function lineageLine(detail: SkillDetail): Lineage | null {
+  const original = detail.forked_from ?? null;
+  if (original === null)
+    return detail.forked
+      ? { lead: "A fork. The original is in a namespace you cannot read.", original, changed: false }
+      : null;
+  const changed = detail.content_sha256 !== original.content_sha256;
+  return { lead: changed ? "Changed since it was forked from" : "Forked from", original, changed };
+}
+
+/** The single user of a server only this machine reaches, with sign-in off: the one person
+ *  there, who publishes its own drafts (`isSingleUser`). */
+export const singleUser = (whoami: WhoAmI | null) => whoami?.authenticated === false && isSingleUser();
+
+/** A server without sign-in that anyone else may reach: a call without a token is no
+ *  person there, so the dashboard publishes nothing. */
+export const signInOff = (whoami: WhoAmI | null) => whoami?.authenticated === false && !isSingleUser();
 
 /** What a server without sign-in does with a saved skill. */
-export const STAYS_DRAFT = "This server runs without sign-in, so skills saved here stay drafts.";
+export const STAYS_DRAFT =
+  "This server runs without sign-in, so a skill saved here stays a draft until an administrator publishes it with a token.";
 
-/** What becomes of a revision sent for review: who reads it, and who publishes it. */
+/** Why a draft may have nobody to publish it, and what fixes it, by the code the server
+ *  answers (`no_publisher`). The command line prints the same sentences
+ *  (`no_publisher_line` in sdk/python/loom/cli_skill.py). */
+const NO_PUBLISHER: Record<string, (namespace: string) => string> = {
+  sign_in_off: () =>
+    "Nobody can publish this draft without a token: the server runs without sign-in, so a call without one is no person.",
+  no_other_admin: (namespace) =>
+    `No other administrator of ${namespace} holds a grant, so this draft may have nobody to publish it. Grant the admin role to a second person; until then, an org administrator, or a person whose token carries the admin role, can publish it if they saved no part of it or the namespace does not require independent review.`,
+};
+
+/** The sentence for a `no_publisher` code; "" for no code, and for one a later server
+ *  answers that this page has no words for. */
+export function noPublisherLine(code: string | undefined, namespace: string): string {
+  return code && Object.hasOwn(NO_PUBLISHER, code) ? NO_PUBLISHER[code](namespace) : "";
+}
+
+/** What becomes of a revision sent for review: who reads it, and who publishes it. Who
+ *  may publish it depends on the namespace's review rule, which the save's answer names. */
 export function reviewLine(whoami: WhoAmI | null, namespace: string): string {
   if (signInOff(whoami)) return STAYS_DRAFT;
-  return `The revision becomes visible to the writers of ${namespace}. A signed-in administrator of ${namespace} other than you publishes this draft.`;
+  if (singleUser(whoami))
+    return "You publish this draft yourself: this server has one user, so no other administrator reviews it.";
+  return `The revision becomes visible to the writers of ${namespace}. It is served once an administrator of ${namespace}, signed in as a person, publishes it.`;
+}
+
+/** The toast of a save that stored a draft, after `lead` ("Saved revision 2 of x as a
+ *  draft"): it is not served yet, and who may publish it, as the server answered it. */
+export function draftSavedLine(lead: string, answer: SkillSaveResponse, namespace: string): string {
+  if (answer.self_publish) return `${lead}, not served yet. You can publish it now.`;
+  const names = (answer.publishers ?? []).map(displaySubject);
+  if (names.length > 0) {
+    const either = names.length > 1 ? `${names.slice(0, -1).join(", ")} or ${names.at(-1)}` : names[0];
+    return `${lead}, not served yet; ${either} can publish it.`;
+  }
+  const none = noPublisherLine(answer.no_publisher, namespace);
+  return `${lead}, not served yet.${none ? ` ${none}` : ""}`;
+}
+
+/** The toast of a save that stored a draft. When the caller may publish it themselves, its
+ *  action opens the draft on Changes, where Publish is. */
+export function savedToast(answer: SkillSaveResponse, namespace: string, navigate: AppState["navigate"]): void {
+  const line = draftSavedLine(`Saved revision ${answer.revision} of ${answer.name} as a draft`, answer, namespace);
+  const open = () => navigate("skills", { query: reviewQuery(namespace, answer.name, answer.revision) });
+  toast(line, "ok", {
+    durationMs: errorToastMs(line),
+    ...(answer.self_publish ? { action: { label: "Open draft", run: open } } : {}),
+  });
 }

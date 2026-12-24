@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import time
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
@@ -23,14 +22,16 @@ from server.workers import pass_context
 
 
 def _src(name: str, namespace: str = "team") -> Any:
-    return SimpleNamespace(org="org", namespace=namespace, name=name)
+    return SimpleNamespace(
+        org="org", namespace=namespace, name=name, kind="notion", source_id=name, connection_id=""
+    )
 
 
-def _states(names: list[str]) -> dict[str, dict[str, str]]:
+def _details(names: list[str]) -> dict[str, dict[str, str]]:
     """The named sources last synced in the order given, the first longest ago."""
     return {
         source_sync.source_key("org", "team", name): {
-            "detail": json.dumps({"last_synced_at": f"2000-01-01T00:00:{i:02d}+00:00"})
+            "last_synced_at": f"2000-01-01T00:00:{i:02d}+00:00"
         }
         for i, name in enumerate(names)
     }
@@ -90,7 +91,7 @@ async def _run(names: list[str], order: list[str] | None = None) -> None:
     whole = PassBudget(started, started + 60)
     await source_sync._sync_mirrored(
         [_src(n) for n in reversed(names)],
-        _states(order or names),
+        _details(order or names),
         whole,
         source_sync.PassResult(),
     )
@@ -121,15 +122,13 @@ def _of(org: str, namespace: str, name: str) -> Any:
 async def _run_sources(sources: list[Any], synced: dict[str, str] | None = None) -> None:
     """The phase over `sources`, each named in `synced` last synced then, the rest never."""
     started = time.monotonic()
-    states = {
-        source_sync.source_key(s.org, s.namespace, s.name): {
-            "detail": json.dumps({"last_synced_at": synced[s.name]})
-        }
+    details = {
+        source_sync.source_key(s.org, s.namespace, s.name): {"last_synced_at": synced[s.name]}
         for s in sources
         if s.name in (synced or {})
     }
     await source_sync._sync_mirrored(
-        sources, states, PassBudget(started, started + 60), source_sync.PassResult()
+        sources, details, PassBudget(started, started + 60), source_sync.PassResult()
     )
 
 
@@ -302,10 +301,12 @@ async def test_each_turn_writes_its_own_result_under_its_own_tenant(monkeypatch)
         seen[src.name] = (customer.attribution().namespace, pipeline_actor_var.get())
         return source_sync.TurnResult(changed=int(src.name[1:]))
 
-    async def write_state(src: Any, read: dict, result: source_sync.TurnResult) -> None:
+    async def write_state(
+        src: Any, read: dict, result: source_sync.TurnResult, *, wait_s: float
+    ) -> None:
         written[src.name] = (src.namespace, result.changed)
 
-    async def start(src: Any, *, prompt: bool = False) -> tuple[Any, dict]:
+    async def start(src: Any, *, prompt: bool = False, wait_s: float) -> tuple[Any, dict]:
         return src, {}
 
     monkeypatch.setattr(source_sync.leases, "cluster_lease", lease)
@@ -315,7 +316,16 @@ async def test_each_turn_writes_its_own_result_under_its_own_tenant(monkeypatch)
     started = time.monotonic()
     names = [f"w{i}" for i in range(5)]
     await source_sync._sync_mirrored(
-        [SimpleNamespace(**vars(_src(n, f"ns-{n}")), credential_mode="") for n in names],
+        [
+            SimpleNamespace(
+                **vars(_src(n, f"ns-{n}")),
+                credential_mode="",
+                access="",
+                worker_history=None,
+                rate_budget={},
+            )
+            for n in names
+        ],
         {},
         PassBudget(started, started + 60),
         source_sync.PassResult(),

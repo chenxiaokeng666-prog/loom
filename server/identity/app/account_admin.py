@@ -4,27 +4,53 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
-from server.auth import agents, machines, revocation, sso_links
-from server.auth.grant_claims import account_change, bot_change, trusts_change
+from server.auth import agents, bot_flags, machines, namespace_rows, revocation, sso_links
+from server.auth.grant_claims import (
+    account_change,
+    bot_change,
+    to_its_end_within_claims,
+    trusts_change,
+)
+from server.core import label_scope, pg, pg_grants, pg_registry, principals
+from server.core.errors import AuthInsufficientError, GrantBusyError
+from server.core.listed_names import quoted_name
 from server.core.logging_config import log_value
 from server.core.naming import SSO_NAMESPACE_PREFIX
+from server.core.principals import (
+    READS_AS_LABEL,
+    READS_AS_LABEL_RULE,
+    READS_AS_MAX_LABELS,
+    account_address_refusal,
+)
+from server.core.shielded import drain_waits_for, to_its_end
 from server.observability import audit
 from server.settings import settings
 
 log = logging.getLogger(__name__)
 
+# The API's verdict on an org an account or bot action finds a row in, by a name its
+# caller gave: False where the org refuses the caller, whose row is then answered as no
+# row; what the cell refuses there raises. The host CLI passes none.
+Admit = Callable[[str], Awaitable[bool]]
+
 _BOT_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 # A person's service accounts are `sa:<name>-<6 hex>`: a bot named so would
 # share their subject, and a disable would cut off their tokens.
 _SERVICE_ACCOUNT_SUFFIX = re.compile(r"-[0-9a-f]{6}")
+# The groups one bot may check membership of with identity.members_in.
+# not a setting: the bound of a stored bot row's list and of the bot input's schema
+MAX_AUDIENCE_GROUPS = 64
+_NO_COMPANION = "companion_writer names no active bot of this org"
 
 
 # Claims every token of an issuer carries: alone they tell no workload apart.
@@ -34,15 +60,24 @@ _STANDARD_CLAIMS = frozenset({"iss", "aud", "exp", "iat", "nbf", "jti"})
 # ── carrying password accounts over to SSO ────────────────────────────────
 
 
-async def adopt_plan(domain: str, org: str = "", skip: Iterable[str] = ()) -> list[dict[str, Any]]:
+async def adopt_plan(
+    domain: str, org: str = "", skip: Iterable[str] = (), *, admit: Admit | None = None
+) -> list[dict[str, Any]]:
     """Every unlinked password account at `domain`, with why it would be
     skipped ('' to adopt). `skip` names emails the operator leaves out, such
     as a bot's: no person signs in as it, and adopting it would revoke the
-    tokens it runs on. Raises ValueError when a skip matches no account."""
+    tokens it runs on. Raises ValueError when a skip matches no account. The accounts of
+    the orgs `admit` refuses are left out before a skip is matched or a reason read: the
+    plan lists the accounts of the orgs it admits and reads its skip reasons over them
+    together. The reason that an address already signs in with SSO
+    (`sso_links.reached_by_sso`) is read across the deployment, since adopting it would
+    land the sign-in on another subject wherever that account is, and names no org."""
     left_out = {e.strip().lower() for e in skip}
     if "" in left_out:
         raise ValueError("a skip needs an email")
     rows = await sso_links.unlinked_in_domain(domain, org)
+    admitted = await _admitted((r["org"] for r in rows), admit)
+    rows = [r for r in rows if r["org"] in admitted]
     by_email: dict[str, list[dict[str, Any]]] = {}
     for r in rows:
         by_email.setdefault(r["contact_email"], []).append(r)
@@ -52,7 +87,7 @@ async def adopt_plan(domain: str, org: str = "", skip: Iterable[str] = ()) -> li
         raise ValueError(
             f"no unlinked account at {domain} has email {', '.join(sorted(unmatched))}"
         )
-    on_sso = await sso_links.reached_by_sso(list(by_email))
+    idp_reaches_now = await sso_links.reached_by_sso(list(by_email))
     return [
         {
             "email": email,
@@ -62,17 +97,34 @@ async def adopt_plan(domain: str, org: str = "", skip: Iterable[str] = ()) -> li
             "created_at": str(r["created_at"])[:10],
             "skip": "left out by the operator"
             if email.lower() in left_out
-            else _skip_reason(accounts, email in on_sso),
+            else _skip_reason(accounts, idp_reaches_now.get(email)),
         }
         for email, accounts in by_email.items()
         for r in accounts
     ]
 
 
-def _skip_reason(accounts: list[dict[str, Any]], on_sso: bool) -> str:
-    """Each of these would land an SSO sign-in on someone else's subject, or on none."""
-    if on_sso:
+async def _admitted(orgs: Iterable[str], admit: Admit | None) -> set[str]:
+    """The orgs of `orgs` whose rows an action goes on with: each one `admit` passes,
+    asked once and before anything is written; every one for the host CLI."""
+    found = sorted(set(orgs))
+    if admit is None:
+        return set(found)
+    return {org for org in found if await admit(org)}
+
+
+def _skip_reason(accounts: list[dict[str, Any]], idp_reaches_now: bool | None) -> str:
+    """Each of these would land an SSO sign-in on someone else's subject, or on none.
+    `idp_reaches_now`: True when the deployment's own IdP reaches an SSO account or a link
+    naming the address now, False when only an org's connection does, None when none names
+    it (`sso_links.reached_by_sso`)."""
+    if idp_reaches_now:
         return "already signs in with SSO; link by its password instead"
+    if idp_reaches_now is False:
+        # Only an org's own connection reaches it now. A password link through the
+        # deployment's IdP would leave that IdP reaching two accounts for the address once
+        # the connection is turned off, so this reason advises none.
+        return "already signs in with SSO through an org's own connection"
     if len({a["org"] for a in accounts}) > 1:
         return "accounts in several orgs"
     if len({a["owner_email"] for a in accounts}) > 1:
@@ -132,6 +184,16 @@ async def _verified_elsewhere(org: str, namespace: str, email: str) -> bool:
     from server.core.ch import get_client, own_write_reads
     from server.core.grant_sql import VERIFIED_EMAIL_SQL
 
+    if pg.enabled():
+        rows = await pg.fetch_rows(
+            "SELECT 1 AS held FROM loom.namespaces AS n WHERE n.org = $1 AND n.namespace <> $2"
+            f" AND n.active AND {pg_registry.exactly('n.contact_email', '$3')}"
+            f" AND {pg_grants.VERIFIED_EMAIL} LIMIT 1",
+            org,
+            namespace,
+            email,
+        )
+        return bool(rows)
     with own_write_reads():
         row = await get_client().query_one(
             f"""
@@ -145,13 +207,39 @@ async def _verified_elsewhere(org: str, namespace: str, email: str) -> bool:
     return row is not None
 
 
-async def link_plan(email: str, org: str, namespace: str) -> dict[str, Any]:
+async def _account_naming(email: str) -> dict[str, Any] | None:
+    """An active account of any org whose contact email is `email`, read from the Postgres
+    head under the Postgres authority."""
+    from server.core.ch import get_client
+
+    if pg.enabled():
+        rows = await pg_registry.select(
+            ("org", "namespace"),
+            f"{pg_registry.equals('contact_email', '$1')} AND active",
+            email,
+            limit=1,
+        )
+        return rows[0] if rows else None
+    return await get_client().query_one(
+        "SELECT org, namespace FROM loom.namespaces FINAL "
+        "WHERE contact_email = {email:String} AND active = 1 LIMIT 1",
+        params={"email": email},
+    )
+
+
+async def link_plan(
+    email: str, org: str, namespace: str, *, admit: Admit | None = None
+) -> dict[str, Any]:
     """What `link_account` would change: the account row, the address it names
     now, the grants under it to carry to the subject revoked (its revoked ones,
-    or all of them when it is another account's verified email, `elsewhere`).
-    Raises ValueError when it cannot take `email`."""
+    or all of them when it names another account or another principal,
+    `elsewhere`: another account's verified email, or an address that spells
+    another subject, `account_address_refusal`).
+    Raises ValueError when it cannot take `email`. `admit` is awaited for the org of
+    another account that names `email`: the refusal names that account where its org
+    admits the caller, and the address alone where it refuses."""
     from server.auth.claim_codes import is_unclaimed
-    from server.core.ch import get_client, own_write_reads
+    from server.core.ch import own_write_reads
     from server.identity.store import namespaces
 
     if settings.oauth_login_provider != "oidc":
@@ -162,7 +250,8 @@ async def link_plan(email: str, org: str, namespace: str) -> dict[str, Any]:
             "servers' settings: where they run, or through /v1/admin/sso.link"
         )
     email = email.strip().lower()
-    if "@" not in email:
+    # An account's address is a spelling of its owner, so never one that spells another subject.
+    if "@" not in email or account_address_refusal(email):
         raise ValueError(f"{email!r} is not an email address")
     with own_write_reads():
         row = await namespaces.fetch_row(org, namespace)
@@ -183,24 +272,22 @@ async def link_plan(email: str, org: str, namespace: str) -> dict[str, Any]:
                 raise ValueError(f"{org}/{namespace} is linked to {email} already")
             # Registered under this address, or a link stopped before linking it.
             raise ValueError(f"{org}/{namespace} already names {email}: adopt it instead")
-        other = await get_client().query_one(
-            "SELECT org, namespace FROM loom.namespaces FINAL "
-            "WHERE contact_email = {email:String} AND active = 1 LIMIT 1",
-            params={"email": email},
-        )
+        other = await _account_naming(email)
         if other is not None:
             # Two accounts naming the address: its sign-in would reach neither.
+            if admit and not await admit(other["org"]):
+                # An address is one across the deployment, so the link cannot go on as if
+                # no account named it.
+                raise ValueError(
+                    f"{email} is already the address of an account this token may not act on"
+                )
             taken = f"--org {other['org']} --namespace {other['namespace']}"
             raise ValueError(
                 f"{email} is already {other['org']}/{other['namespace']}'s (an earlier SSO "
                 f"sign-in made it?): `loom claim-release {taken}` first; its memories stay "
                 "behind in it, and grants made to it must be made again"
             )
-        grants = await get_client().query_all(
-            "SELECT * FROM loom.namespace_grants FINAL WHERE org = {org:String} "
-            "AND lower(subject) = {was:String}",
-            params={"org": org, "was": was.lower()},  # grants match in any case, as at the gate
-        )
+        grants = await _grants_under(org, was)
     pending = [g for g in grants if g["revoked_at"] is None and g["status"] == "pending"]
     live = [g for g in grants if g["revoked_at"] is None]
     was_linked = elsewhere = False
@@ -210,8 +297,11 @@ async def link_plan(email: str, org: str, namespace: str) -> dict[str, Any]:
         # An unlinked password account's address was never verified here: its rows
         # do not admit this account. When it is another account's verified email,
         # its rows (a pending request too) are that account's and the link leaves
-        # them in place; else they admit no one.
-        elsewhere = not was_linked and await _verified_elsewhere(org, namespace, was)
+        # them in place; else they admit no one. An address that spells another
+        # subject, linked or not, names that principal: its rows are left the same way.
+        elsewhere = bool(account_address_refusal(was.strip())) or (
+            not was_linked and await _verified_elsewhere(org, namespace, was)
+        )
         if elsewhere:
             live = pending = []
     if was and pending:
@@ -234,63 +324,98 @@ async def link_plan(email: str, org: str, namespace: str) -> dict[str, Any]:
             "they were meant for this account, and revoke them first"
         )
     # Each revoked row under the old address capped this account's tokens while the
-    # tie held, and when the address is another account's every row did (at rank
-    # 0): each is carried to the subject revoked, so the cap outlives the tie.
+    # tie held, and when the address is another account's or another principal's
+    # every row is carried: each goes to the subject revoked, so the cap outlives the tie.
     revoked = [g for g in grants if elsewhere or g["revoked_at"] is not None] if was else []
     if revoked:
-        with own_write_reads():
-            own = await get_client().query_all(
-                "SELECT DISTINCT namespace FROM loom.namespace_grants FINAL "
-                "WHERE org = {org:String} AND lower(subject) = lower({owner:String})",
-                params={"org": org, "owner": str(row["owner_email"])},
-            )
+        mine = await _namespaces_granted(org, str(row["owner_email"]))
         # Where the subject has a row of its own it caps its tokens already.
-        mine = {r["namespace"] for r in own}
         revoked = [g for g in revoked if g["namespace"] not in mine]
     return {"row": row, "was": was, "revoked": revoked, "elsewhere": elsewhere}
 
 
+async def _grants_under(org: str, address: str) -> list[dict[str, Any]]:
+    """Every row stored under `address` in any case, as the gate matches a grant."""
+    from server.core.ch import get_client
+
+    if pg.enabled():
+        return await pg.fetch_rows(
+            "SELECT * FROM loom.namespace_grants WHERE org = $1 AND lower(subject) = $2",
+            org,
+            address.lower(),
+        )
+    return await get_client().query_all(
+        "SELECT * FROM loom.namespace_grants FINAL WHERE org = {org:String} "
+        "AND lower(subject) = {was:String}",
+        params={"org": org, "was": address.lower()},
+    )
+
+
+async def _namespaces_granted(org: str, subject: str) -> set[str]:
+    """The namespaces where `subject`, in any case, holds a row."""
+    from server.core.ch import get_client, own_write_reads
+
+    if pg.enabled():
+        return set(await pg_grants.granted_namespaces(org, [subject]))
+    with own_write_reads():
+        own = await get_client().query_all(
+            "SELECT DISTINCT namespace FROM loom.namespace_grants FINAL "
+            "WHERE org = {org:String} AND lower(subject) = lower({owner:String})",
+            params={"org": org, "owner": subject},
+        )
+    return {r["namespace"] for r in own}
+
+
+@pg_registry.landing()
 async def link_account(
-    email: str, org: str, namespace: str, *, by: str
+    email: str, org: str, namespace: str, *, by: str, admit: Admit | None = None
 ) -> tuple[str, list[str], bool]:
     """Let SSO sign-ins with `email` reach the password account (org, namespace)
     registered under another address (a personal one, a `+tag`): its contact
     becomes `email` and it is linked, so the person keeps its subject, grants,
     namespaces and tokens. The operator vouches that `email` is theirs. A grant
-    revoked under the old address (any, when it is another account's verified
-    email) stops capping the person's tokens once the address is untied, so each
-    is carried to the subject, revoked. Holds the address as JIT holds it, so no
-    SSO sign-in makes a second account for it meanwhile. Returns the address it
-    had, the namespaces carried, and whether that address is another account's
-    verified email, as read under the account and email claims."""
-    from server.auth.authz import identity_write
+    revoked under the old address (any, when it names another account or another
+    principal) stops capping the person's tokens once the address is untied, so
+    each is carried to the subject, revoked. Holds the address as JIT holds it,
+    so no SSO sign-in makes a second account for it meanwhile. Returns the
+    address it had, the namespaces carried, and whether that address names
+    another account or another principal (`link_plan`'s `elsewhere`), as read
+    under the account and email claims. `admit` is `link_plan`'s, asked before
+    anything is written."""
+    from server.auth import identity_index
     from server.auth.self_signup import CLAIM_TTL_S, email_claim
     from server.core import leases
     from server.core.ch import get_client
-    from server.core.errors import GrantBusyError
 
     email = email.strip().lower()
+    # The claim JIT takes for this address in the org it would provision in: the linked
+    # account's own org under `personal`, oidc_jit_org under `fixed`.
+    jit_org = org if identity_index.personal() else settings.oidc_jit_org
     async with (
         account_change(org, namespace),
-        leases.holding(
-            email_claim(settings.oidc_jit_org, email), ttl_s=CLAIM_TTL_S, wait_s=10.0
-        ) as held,
+        leases.holding(email_claim(jit_org, email), ttl_s=CLAIM_TTL_S, wait_s=10.0) as held,
     ):
         if not held:
             raise GrantBusyError(f"a sign-in for {email} is running; retry shortly")
-        plan = await link_plan(email, org, namespace)
+        plan = await link_plan(email, org, namespace, admit=admit)
         row, was = plan["row"], str(plan["was"])
         carried = await _carry_revoked(plan["revoked"], str(row["owner_email"]), by)
         now = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
         if was:  # first, so a link stopped part way leaves no link a re-run can't redo
             await sso_links.unlink(was, [(org, namespace)], by)
+        old = str(row.get("contact_email") or "")
+        await identity_index.account_added(email, org, role="member", verified=True)
         # Insert-as-replace carrying every other column forward.
-        with identity_write():
-            await get_client().insert(
-                "loom.namespaces",
-                [{**row, "contact_email": email, "updated_at": max(now, row["updated_at"])}],
-            )
+        linked = {**row, "contact_email": email, "updated_at": max(now, row["updated_at"])}
+        await namespace_rows.write(
+            org,
+            [linked],
+            edit=lambda held: held and {**held, "contact_email": email},
+            ch=get_client(),
+        )
         await sso_links.link(email, [(org, namespace)], by)
+    if old and old != email:
+        await identity_index.account_gone(old, org)
     await audit.emit(
         "auth.sso_linked",
         org=org,
@@ -324,12 +449,15 @@ async def _carry_revoked(revoked: list[dict[str, Any]], owner: str, by: str) -> 
     async with AsyncExitStack() as held:
         for ns in names:  # sorted, as grant claims nest
             await held.enter_async_context(grant_change(org, ns, owner))
-        rows = await get_client().query_all(
-            "SELECT namespace FROM loom.namespace_grants FINAL WHERE org = {org:String} "
-            "AND namespace IN {names:Array(String)} AND lower(subject) = lower({owner:String})",
-            params={"org": org, "names": names, "owner": owner},
-        )
-        has = {r["namespace"] for r in rows}
+        if pg.enabled():
+            has = set(await pg_grants.granted_namespaces(org, [owner])) & set(names)
+        else:
+            rows = await get_client().query_all(
+                "SELECT namespace FROM loom.namespace_grants FINAL WHERE org = {org:String} "
+                "AND namespace IN {names:Array(String)} AND lower(subject) = lower({owner:String})",
+                params={"org": org, "names": names, "owner": owner},
+            )
+            has = {r["namespace"] for r in rows}
         now = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
         carried = {g["namespace"]: g for g in revoked if g["namespace"] not in has}
         await grants.insert_rows(
@@ -349,10 +477,16 @@ async def _carry_revoked(revoked: list[dict[str, Any]], owner: str, by: str) -> 
     return sorted(carried)
 
 
-async def unlink(email: str, org: str = "", *, by: str) -> list[tuple[str, str]]:
+async def unlink(
+    email: str, org: str = "", *, by: str, admit: Admit | None = None
+) -> list[tuple[str, str]]:
     """Stop new SSO sign-ins with `email` reaching its linked accounts (in `org`),
-    and the grants stored under `email` admitting them."""
+    and the grants stored under `email` admitting them. `admit` is awaited for each
+    org the accounts are in, before anything is written: the accounts of an org it
+    refuses are passed over, neither unlinked nor returned."""
     accounts = [a for a in await sso_links.linked(email) if org in ("", a[0])]
+    admitted = await _admitted((a[0] for a in accounts), admit)
+    accounts = [a for a in accounts if a[0] in admitted]
     await sso_links.unlink(email, accounts, by)
     for account_org, namespace in accounts:
         await audit.emit(
@@ -365,12 +499,18 @@ async def unlink(email: str, org: str = "", *, by: str) -> list[tuple[str, str]]
     return accounts
 
 
-async def password_link(email: str, org: str = "", *, by: str) -> tuple[str, list[str]]:
+async def password_link(
+    email: str, org: str = "", *, by: str, admit: Admit | None = None
+) -> tuple[str, list[str]]:
     """A one-time code that sets the password of `email`'s SSO accounts, and
-    their names. Raises ValueError when there is nothing, or more than one org."""
+    their names. Raises ValueError when there is nothing, or more than one org.
+    `admit` is awaited for each org of the accounts first: the accounts of an org it
+    refuses do not count, so the refusal that lists the orgs names none of them."""
     from server.identity.app import password_link as links
 
     accounts = await links.sso_accounts(email, org)
+    admitted = await _admitted((a["org"] for a in accounts), admit)
+    accounts = [a for a in accounts if a["org"] in admitted]
     if not accounts:
         raise ValueError(f"{email} has no SSO account (one without a password)")
     orgs = sorted({a["org"] for a in accounts})
@@ -397,13 +537,37 @@ def bot_from(
     max_agents: int = 1000,
     max_access_token_s: int = machines.TOKEN_TTL,
     platform_admin: bool = False,
+    read_only: bool = False,
+    grants_only: bool = False,
+    grants_only_max_role: bot_flags.MaxRole = "viewer",
+    acting_for: bot_flags.ActingFor = "attribution",
+    require_audience: bool = False,
+    delegation: bot_flags.Delegation = "",
+    redirect_uris: list[str] | None = None,
+    reads_as: list[str] | None = None,
+    audience_groups: list[str] | None = None,
+    companion_writer: str = "",
+    declares_derivation: bool = False,
 ) -> machines.Machine:
     """A bot from what an operator gave; ValueError says what is wrong. With
     `agent_claim`, a trust whose agents each get their own subject and
     namespace (server/auth/agents.py); its namespace roles are what they share.
     `max_access_token_s` caps each token, the hour-long default included. With
     `platform_admin`, every token carries that role, which spans every org: it
-    names no namespace and tells no agents apart."""
+    names no namespace and tells no agents apart. The flags narrow the bot
+    (server/auth/bot_flags.py): `read_only` holds every role at viewer, `grants_only`
+    manages persons' grants up to `grants_only_max_role` and reads nothing,
+    `acting_for` `strict` reads for a person only what that person may read, and
+    `require_audience` refuses a call that answers content and names no audience. With
+    `delegation` `consented`, the bot asks people for consent to read as them
+    (server/auth/consent.py), and sends each back to one of its `redirect_uris`. Its
+    `reads_as` labels are identity labels a namespace administrator maps, on a mirrored
+    source, to principals that source's lists name (server/knowledge/app/source_access.py).
+    Its `audience_groups` are the `group:<id>` principals whose membership its own token
+    may check (identity.members_in); they never enter a token. `companion_writer` names
+    the bot that writes what this one reads, so a read-only bot's reads are recorded for
+    its writes; `declares_derivation` says the bot declares what each write derives
+    from."""
     from server.auth.authz import GRANT_ROLES
 
     if not _BOT_NAME.fullmatch(name):
@@ -412,7 +576,7 @@ def bot_from(
         raise ValueError("name: may not end in '-' and six hex digits, as service accounts do")
     # One concrete org: never empty, never the `*` a token reads as every org.
     if not org.strip() or "*" in org or org != org.strip():
-        raise ValueError(f"org must name one org, got {org!r}")
+        raise ValueError(f"org must name one org, got {quoted_name(org)}")
     ns_roles: dict[str, str] = {}
     for item in namespace_roles:
         ns, sep, role = item.partition("=")
@@ -451,6 +615,14 @@ def bot_from(
         )
     if not (trust or public_key_pem):
         raise ValueError("give the bot a public key or a CI trust")
+    _check_flags(
+        platform_admin=platform_admin,
+        read_only=read_only,
+        grants_only=grants_only,
+        max_role=grants_only_max_role,
+        acting_for=acting_for,
+        require_audience=require_audience,
+    )
     jwks_uri = jwks_uri.strip()
     if jwks_uri and not (trust and jwks_uri.startswith("https://")):
         raise ValueError("a jwks_uri is the https address of a CI trust's issuer keys")
@@ -458,6 +630,17 @@ def bot_from(
         raise ValueError("an agent claim needs a workload trust and no key: a key is one bot")
     if agent_claim and f"{name}-".startswith(SSO_NAMESPACE_PREFIX):
         raise ValueError(f"name: its agents' namespaces would take SSO's {SSO_NAMESPACE_PREFIX}")
+    uris = _delegation_checked(
+        delegation,
+        redirect_uris or [],
+        has_key=bool(public_key_pem),
+        platform_admin=platform_admin,
+        grants_only=grants_only,
+    )
+    groups = _audience_groups_checked(
+        audience_groups or [], platform_admin=platform_admin, agent_claim=agent_claim
+    )
+    companion_writer = _companion_named(name, companion_writer)
     if agent_claim:
         # Every agent's token names these and its own namespace (an agent name
         # is at most 63 characters): they must fit before anything is lent.
@@ -482,7 +665,188 @@ def bot_from(
         "max_agents": max_agents,
         "max_access_token_s": max_access_token_s,
         "platform_admin": platform_admin,
+        **bot_flags.to_row(
+            bot_flags.BotFlags(
+                read_only=read_only,
+                grants_only=grants_only,
+                grants_only_max_role=bot_flags.max_role_of(grants_only_max_role),
+                acting_for=acting_for,
+                require_audience=require_audience,
+                companion_writer=companion_writer,
+                declares_derivation=declares_derivation,
+                delegation=delegation,
+                redirect_uris=tuple(uris),
+                reads_as=tuple(labels_checked(reads_as or [])),
+                audience_groups=tuple(groups),
+            )
+        ),
     }
+
+
+def labels_checked(labels: list[str]) -> list[str]:
+    """The bot's identity labels as given, when each is one (`principals.READS_AS_LABEL`)
+    and named once, at most `principals.READS_AS_MAX_LABELS`; ValueError otherwise."""
+    if len(labels) > READS_AS_MAX_LABELS:
+        raise ValueError(f"reads_as: a bot declares at most {READS_AS_MAX_LABELS} labels")
+    if any(not READS_AS_LABEL.fullmatch(label) for label in labels):
+        raise ValueError(f"reads_as: {READS_AS_LABEL_RULE}")
+    if len(set(labels)) != len(labels):
+        raise ValueError("reads_as: each label is named once")
+    return list(labels)
+
+
+def _audience_groups_checked(
+    groups: list[str], *, platform_admin: bool, agent_claim: str
+) -> list[str]:
+    """The bot's audience groups when each is a `group:<id>` principal, given once, and the
+    bot has a token of its own in one org; ValueError otherwise."""
+    if len(groups) > MAX_AUDIENCE_GROUPS:
+        raise ValueError(f"a bot has at most {MAX_AUDIENCE_GROUPS} audience groups")
+    for g in groups:
+        if not principals.principal_id(g, principals.GROUP):
+            raise ValueError(f"an audience group is group:<id>, got {quoted_name(g)}")
+    if len(set(groups)) < len(groups):
+        raise ValueError("each audience group is given once")
+    if groups and platform_admin:
+        raise ValueError("a platform-admin bot checks no group: its tokens span every org")
+    if groups and agent_claim:
+        raise ValueError(
+            "audience groups are checked with the bot's own token, which a trust whose "
+            "agents each get their own subject does not have"
+        )
+    return groups
+
+
+def _delegation_checked(
+    delegation: str,
+    redirect_uris: list[str],
+    *,
+    has_key: bool,
+    platform_admin: bool,
+    grants_only: bool,
+) -> list[str]:
+    """The bot's redirect URIs, once each, when `delegation` and they make a bot that may
+    ask people for consent; ValueError otherwise. Each is an OAuth redirect URI
+    (`oauth.valid_redirect_uri`), https with no user name, short enough for a consent link
+    to carry (`consent.RETURN_URL_MAX`). A grants-only bot reads no content
+    (`bot_flags.refusal`), so it never asks to read as a person."""
+    from server.auth import consent, oauth
+
+    if delegation not in ("", "consented"):
+        raise ValueError(f"delegation is consented, or none; got {quoted_name(delegation)}")
+    uris = list(dict.fromkeys(u.strip() for u in redirect_uris))
+    if len(uris) > oauth.MAX_REDIRECT_URIS:
+        raise ValueError(f"a bot has at most {oauth.MAX_REDIRECT_URIS} redirect URIs")
+    for uri in uris:
+        if len(uri) > consent.RETURN_URL_MAX:
+            raise ValueError(
+                f"a redirect URI is at most {consent.RETURN_URL_MAX} characters: a consent "
+                f"link carries it, the person's address and the bot's state in "
+                f"{consent.STATE_MAX}; got {quoted_name(uri)}"
+            )
+        parts = urlsplit(uri)
+        if not oauth.valid_redirect_uri(uri) or parts.scheme != "https" or "@" in parts.netloc:
+            raise ValueError(
+                "a redirect URI is https, with no fragment, no user name and no white space; "
+                f"got {quoted_name(uri)}"
+            )
+    if not delegation:
+        if uris:
+            raise ValueError(
+                "a redirect URI is where a person who approves the bot is sent back: give it "
+                "with delegation consented"
+            )
+        return uris
+    if not uris:
+        raise ValueError("delegation consented needs at least one redirect URI")
+    if not has_key:
+        raise ValueError("delegation consented needs a key (a generated or a given public key)")
+    if platform_admin:
+        raise ValueError("a platform-admin bot cannot read as a person")
+    if grants_only:
+        raise ValueError("a grants-only bot reads no content, so it cannot read as a person")
+    return uris
+
+
+def _refuse_dropping_flags(existing: machines.Machine, bot: machines.Machine) -> None:
+    """Refuse a replace that would leave unset a flag or attribute the saved bot carries:
+    the caller passes it again, or clears it on purpose (`clear_flags`)."""
+    dropped = bot_flags.dropped(bot_flags.from_row(existing), bot_flags.from_row(bot))
+    if dropped:
+        raise ValueError(
+            f"replacing bot {bot['name']!r} would drop {', '.join(dropped)}; "
+            "pass them again, or clear_flags (--clear-flags) to drop them"
+        )
+
+
+def _check_flags(
+    *,
+    platform_admin: bool,
+    read_only: bool,
+    grants_only: bool,
+    max_role: str,
+    acting_for: str,
+    require_audience: bool,
+) -> None:
+    """A bot narrowed one way: read-only or grants-only, and no narrowing flag beside
+    platform_admin, whose reach no flag of its tokens would bound. A platform-admin bot
+    takes no require-audience flag either, since the admin routes take no audience."""
+    if max_role not in ("viewer", "writer") or acting_for not in ("attribution", "strict"):
+        raise ValueError(
+            "grants_only_max_role is viewer or writer, and acting_for attribution or strict"
+        )
+    if read_only and grants_only:
+        raise ValueError("a bot is read-only or grants-only, not both")
+    if platform_admin and (read_only or grants_only or acting_for == "strict" or require_audience):
+        raise ValueError(
+            "a platform-admin bot takes no read-only, grants-only, strict or require-audience flag"
+        )
+    if max_role == "writer" and not grants_only:
+        raise ValueError("a maximum role is a grants-only bot's (--grants-only writer)")
+
+
+async def _refuse_unended_consents(
+    existing: machines.Machine | None, bot: machines.Machine, *, active: bool
+) -> None:
+    """Refuse a save while people's consents to the bot are not ended in an org it changes:
+    the org of a delegating bot it moves, creates again after a disable or saves without
+    delegation, and the org it turns delegation on in. A save that keeps the active bot
+    delegating in its org keeps them. A disable revokes them, so no consent applies to a
+    delegation turned on after it, one build N-1 cleared included."""
+    from server.auth import consent
+
+    name, org = bot["name"], bot["org"]
+    delegated = existing is not None and bool(bot_flags.from_row(existing).delegation)
+    left = existing["org"] if existing is not None and delegated else ""
+    if left == org and active and bot["delegation"]:
+        return
+    for checked in dict.fromkeys(o for o in (left, org if bot["delegation"] else "") if o):
+        if not await consent.unended(checked, name, limit=1):
+            continue
+        there = existing is not None and existing["org"] == checked
+        how = "" if there else f"create it in org {checked!r} without delegation, "
+        raise ValueError(
+            f"people's consents to bot {name!r} in org {checked!r} are not all revoked: "
+            f"{how}disable it, which revokes them, then create it"
+        )
+
+
+def _companion_named(name: str, companion_writer: str) -> str:
+    """The bot `companion_writer` names, as stored; ValueError when it is the bot itself."""
+    companion = companion_writer.strip().lower()
+    if companion == name:
+        raise ValueError(_NO_COMPANION)
+    return companion
+
+
+async def _companion_held(bot: machines.Machine) -> bool:
+    """Whether the bot's `companion_writer` is none, or an active bot of its org (never
+    the bot itself: `bot_from` refuses that)."""
+    companion = bot["companion_writer"]
+    if not companion:
+        return True
+    held = await machines.get(companion)
+    return held is not None and held["org"] == bot["org"]
 
 
 def _wanted_claims(claims: list[str]) -> dict[str, str]:
@@ -511,11 +875,87 @@ def _check_platform_admin(
         raise ValueError("a platform-admin trust names every claim exactly, no prefix (*)")
 
 
-async def create_bot(bot: machines.Machine, *, by: str, replace: bool) -> None:
-    from server.core.ch import get_client
-    from server.identity.store import namespaces
+async def admit_bot_move(name: str, org: str, admit: Admit) -> frozenset[str]:
+    """Admit the org a create of bot `name` in `org` moves the bot out of: that of the bot
+    saved under the name, active or disabled, when it is another org, since the create
+    takes the name from there and cuts off its tokens. Returns the orgs the create may find
+    the bot in, `org` (which the caller admits) and that one, for `create_bot` to check
+    again under the bot's lock. AuthInsufficientError, naming the bot and no org, when
+    that org refuses the caller: a bot's name is one across the deployment, so the create
+    cannot answer as if the name were free."""
+    found = await machines.get(name, active_only=False)
+    if found is None or found["org"] == org:
+        return frozenset({org})
+    if not await admit(found["org"]):
+        raise AuthInsufficientError(
+            f"cannot register bot {name!r}: a bot this token may not replace holds the name"
+        )
+    return frozenset({org, found["org"]})
 
-    name, org = bot["name"], bot["org"]
+
+def unfinished_state(tokens_left: bool) -> str:
+    """What a `SaveUnfinished` may leave, in Loom's words: never the failure's text."""
+    return "may be saved" + (", its old tokens not yet cut off" if tokens_left else "")
+
+
+class SaveUnfinished(Exception):
+    """`create_bot` failed once its save had begun: the bot is saved, or may be, and with
+    `tokens_left` the tokens of the bot it replaced may not be cut off yet
+    (`unfinished_state`). The failure is its `__cause__`. Anything else `create_bot`
+    raises came before the save, so nothing of the bot was written."""
+
+    def __init__(self, name: str, cause: Exception, *, tokens_left: bool) -> None:
+        self.tokens_left = tokens_left
+        super().__init__(f"bot {name!r} {unfinished_state(tokens_left)}: {cause}")
+
+
+async def create_bot(
+    bot: machines.Machine,
+    *,
+    by: str,
+    replace: bool,
+    admitted: frozenset[str] | None = None,
+    may_name: Admit | None = None,
+    clear_flags: bool = False,
+) -> machines.Machine | None:
+    """Save `bot`, over the one of its name when `replace` (or a disabled one), and end the
+    tokens the one it replaces holds; return that bot, None for a new name. SaveUnfinished
+    for a failure from the save on, which a caller tells apart by type, not by the
+    failure's own. `admitted`, the orgs `admit_bot_move` admitted (the host CLI passes
+    none), is checked under the bot's lock against the org of the bot saved under the
+    name: GrantBusyError (retry) when a replace moved it to another org since. `may_name`
+    says whether a refusal may name a trust of an org the create does not act in
+    (`_shown`).
+
+    A narrowing flag is set only once every replica enforces it (`bot_flags.state`, and
+    for `require_audience` every replica past `bot_flags.REQUIRE_AUDIENCE_MIGRATION`). A
+    replace is the one way a flag or attribute changes: one that would leave unset a
+    flag or attribute the saved bot carries is refused unless `clear_flags`, naming each
+    as `loom bot create` takes it (`bot_flags.dropped`)."""
+    from server.core.ch import get_client
+
+    name = bot["name"]
+    flags = bot_flags.from_row(bot)
+    if bot["companion_writer"] or bot["declares_derivation"]:
+        # Every replica records a run's reads, and reads both flags of a token, first.
+        await machines.require_fleet(get_client(), label_scope.LABEL_MIGRATION)
+        if not await _companion_held(bot):
+            raise ValueError(_NO_COMPANION)
+    # Its own, later gate: an earlier replica refuses the bot's tokens 503. A fleet past
+    # it is past the other flags' gate too, so the flag does not wait on that one.
+    if flags.require_audience and not await machines.fleet_at(
+        get_client(), bot_flags.REQUIRE_AUDIENCE_MIGRATION
+    ):
+        raise ValueError(
+            "a bot that requires an audience waits until every replica in loom.instances "
+            f"runs migration {bot_flags.REQUIRE_AUDIENCE_MIGRATION} or later"
+        )
+    if flags.narrowing() - {"require_audience"} and await bot_flags.state() != "enforced":
+        raise ValueError(
+            "read-only, grants-only and strict bots wait until every replica in loom.instances "
+            f"runs migration {bot_flags.BOT_FLAGS_MIGRATION} or later (ops.capabilities "
+            "reports bot_flags: pending)"
+        )
     if bot["max_access_token_s"] != machines.TOKEN_TTL and not (
         await machines.access_token_maximum_ready(get_client())
     ):
@@ -526,66 +966,192 @@ async def create_bot(bot: machines.Machine, *, by: str, replace: bool) -> None:
         )
     if await revocation.revoked_outright(machines.subject(name)):
         raise ValueError(f"{machines.subject(name)} is revoked outright; it could never sign in")
-    async with AsyncExitStack() as held:
-        # Each namespace held from its check to the save (in grant_claims'
-        # order): a release finishing between them would leave the bot naming
-        # a namespace it had dropped from every bot.
-        for ns in sorted({ns for ns, _ in bot["ns_roles"]}):
-            await held.enter_async_context(account_change(org, ns))
-        missing = [ns for ns, _ in bot["ns_roles"] if not await namespaces.is_active(org, ns)]
-        if missing:
-            raise ValueError(f"no namespace {', '.join(missing)} in org {org!r}; register it first")
-        if bot["issuer"]:  # its checks against the other trusts and its save, at once
-            await held.enter_async_context(trusts_change())
-        await held.enter_async_context(bot_change(name))
-        live = await machines.get(name)
-        if live is not None and not replace:
-            raise ValueError(f"bot {name!r} exists; replace it to change it")
-        # A disabled one too: its disable may have saved the row and stopped
-        # before its cutoff, so its tokens end here as a replace's do.
-        existing = live or await machines.get(name, active_only=False)
-        if bot["agent_claim"]:
-            await _refuse_overlap(name)
-        if bot["issuer"]:
-            await _refuse_shared_tokens(bot)
-        await machines.save(bot, by=by)
-    if existing is not None:
-        # Tokens from its old key or wider roles end now, not when they expire.
-        # The cutoff is taken after the save, so a request that read the old
-        # row falls under it; returning once it has passed lets the new key's
-        # first token live.
-        await revocation.wait_out(
-            await end_tokens(machines.subject(name), by=by, reason="bot replaced")
+    with drain_waits_for(f"bot-create {name}"):  # its cutoff starts once its claims are released
+        existing = await _save_checked(
+            bot,
+            by=by,
+            replace=replace,
+            admitted=admitted,
+            may_name=may_name,
+            clear_flags=clear_flags,
         )
+        try:
+            cutoff = await _cut_off_and_audit(bot, existing, by=by)
+        except Exception as e:  # the cutoff's: the rows went in whatever it did
+            raise SaveUnfinished(name, e, tokens_left=True) from e
+    if cutoff is not None:
+        # Returning once every replica is past it lets the new key's first token live.
+        await revocation.wait_out(cutoff)
+    return existing
+
+
+async def _save_checked(
+    bot: machines.Machine,
+    *,
+    by: str,
+    replace: bool,
+    admitted: frozenset[str] | None,
+    may_name: Admit | None,
+    clear_flags: bool,
+) -> machines.Machine | None:
+    """Save `bot` under the claims its checks need, and return the bot of its name it
+    replaces, active or disabled. SaveUnfinished for a failure once the save began. The
+    save runs to its end within the claims, so a cancellation cannot hide that it landed,
+    and the change's bound running out once it answered is no failure. A cancellation once
+    it answered, or a save that raised (it may have landed), is finished here, failing
+    closed: the old tokens cut off whatever the save did, the rows written for a save that
+    answered."""
+    from server.identity.store import namespaces
+
+    name, org = bot["name"], bot["org"]
+    saving = saved = False
+
+    async def save() -> None:
+        nonlocal saved
+        await machines.save(bot, by=by, active=True)
+        saved = True
+
     try:
+        async with AsyncExitStack() as held:
+            # Each namespace held from its check to the save (in grant_claims'
+            # order): a release finishing between them would leave the bot naming
+            # a namespace it had dropped from every bot.
+            for ns in sorted({ns for ns, _ in bot["ns_roles"]}):
+                await held.enter_async_context(account_change(org, ns))
+            missing = [ns for ns, _ in bot["ns_roles"] if not await namespaces.is_active(org, ns)]
+            if missing:
+                raise ValueError(
+                    f"no namespace {', '.join(missing)} in org {org!r}; register it first"
+                )
+            if bot["issuer"]:  # its checks against the other trusts and its save, at once
+                await held.enter_async_context(trusts_change())
+            await held.enter_async_context(bot_change(name))
+            live = await machines.get(name)
+            if live is not None and not replace:
+                raise ValueError(f"bot {name!r} exists; replace it to change it")
+            # A disabled one too: its disable may have saved the row and stopped
+            # before its cutoff, so its tokens end here as a replace's do.
+            existing = live or await machines.get(name, active_only=False)
+            if admitted is not None and existing is not None and existing["org"] not in admitted:
+                raise machines.moved(name)
+            if existing is not None and not clear_flags:
+                _refuse_dropping_flags(existing, bot)
+            await _refuse_unended_consents(existing, bot, active=live is not None)
+            if bot["agent_claim"]:
+                await _refuse_overlap(name, may_name)
+            if bot["issuer"]:
+                await _refuse_shared_tokens(bot, may_name)
+            saving = True
+            await to_its_end_within_claims(save(), name=f"bot-save {name}")
+    except BaseException as e:  # a cancellation too
+        if saved and isinstance(e, Exception):  # only the bound ran out once the save answered
+            return existing
+        if not saving:
+            raise
+        tokens_left = False
+        try:
+            await _cut_off_and_audit(bot, existing, by=by, saved=saved)
+        except Exception as refused:  # `e` is the one raised: this one is only logged
+            log.warning("bot %s: its old tokens are not cut off", log_value(name), exc_info=refused)
+            tokens_left = True
+        if isinstance(e, Exception):  # a write that raised may have landed
+            raise SaveUnfinished(name, e, tokens_left=tokens_left) from e
+        raise
+    return existing
+
+
+async def _cut_off_and_audit(
+    bot: machines.Machine, existing: machines.Machine | None, *, by: str, saved: bool = True
+) -> datetime | None:
+    """End the tokens of the bot `existing` replaced and return the cutoff, then write the
+    create's rows, for a save that answered, whatever the cutoff did. Run to its end, for a
+    cancelled caller too: authz asks only that an active bot hold the name, so tokens left
+    uncut would live until they expire, and a CLI run stopped by Ctrl-C closes its loop,
+    which cancels a task left on it. A failure is logged here only when a cancellation
+    hides it from the caller."""
+    name = bot["name"]
+
+    async def run() -> datetime | None:
+        try:
+            try:
+                if existing is None:
+                    return None
+                # Tokens from its old key or wider roles end now, not when they expire. The
+                # cutoff is taken after the save, so a request that read the old row falls
+                # under it. Another revocation of the subject running now refuses it
+                # (GRANT_BUSY), which leaves the saved bot standing.
+                return await end_tokens(machines.subject(name), by=by, reason="bot replaced")
+            finally:
+                if saved:
+                    # The save returned: its rows go in whatever the cutoff did, and before the
+                    # wait a stop may cut, since a resend finds the bot moved and records no
+                    # move. `audit.emit` never raises.
+                    await _audit_created(bot, existing, by=by)
+        except asyncio.CancelledError:  # a loop closing: nobody waits for this any more
+            log.warning(
+                "bot %s: stopped before its cutoff and audit ended; its old tokens may be valid",
+                log_value(name),
+            )
+            raise
+
+    try:
+        return await to_its_end(run(), name=f"bot-create-finish {name}")
+    except asyncio.CancelledError as e:
+        if isinstance(e.__cause__, Exception):  # the cancelled caller never hears of it
+            log.warning(
+                "bot %s: its old tokens are not cut off", log_value(name), exc_info=e.__cause__
+            )
+        raise
+
+
+async def _audit_created(
+    bot: machines.Machine, existing: machines.Machine | None, *, by: str
+) -> None:
+    """The `auth.machine_created` row in the bot's org and, when the create took the name
+    from another org, `auth.machine_moved` in that one. Each org's admins read its rows, so
+    neither names the other org, and the org left learns nothing of the bot it became."""
+    name, org = bot["name"], bot["org"]
+    subject: dict[str, Any] = {
+        "name": name,
+        "key": bool(bot["public_keys"]),
+        "issuer": bot["issuer"],
+        "max_access_token_s": bot["max_access_token_s"],
+        "platform_admin": bool(bot.get("platform_admin", False)),
+        "flags": bot_flags.to_claim(bot_flags.from_row(bot)) or {},
+    }
+    left = org if existing is None else existing["org"]
+    if left != org:
+        subject["moved"] = True
+    await audit.emit("auth.machine_created", org=org, namespace="-", actor=by, subject=subject)
+    if left != org:
+        moved_subject = {"name": name, "moved": True}
         await audit.emit(
-            "auth.machine_created",
-            org=org,
-            namespace="-",
-            actor=by,
-            subject={
-                "name": name,
-                "key": bool(bot["public_keys"]),
-                "issuer": bot["issuer"],
-                "max_access_token_s": bot["max_access_token_s"],
-                "platform_admin": bool(bot.get("platform_admin", False)),
-            },
+            "auth.machine_moved", org=left, namespace="-", actor=by, subject=moved_subject
         )
-    except Exception as e:  # noqa: BLE001 — the bot is saved; its caller must keep the key
-        log.warning("bot %s saved, but its audit row was not: %s", log_value(name), log_value(e))
 
 
-async def _refuse_overlap(name: str) -> None:
+async def _shown(other: dict[str, Any], may_name: Admit | None, kind: str = "") -> str:
+    """How a refusal names `other`, a trust of any org that a create collides with: by its
+    name (after `kind`) where `may_name` passes its org, and for the host CLI, which
+    passes none; else as another trust. The create is refused either way: a trust's name,
+    and the tokens it takes, are one across the deployment."""
+    if may_name is not None and not await may_name(str(other["org"])):
+        return "another trust"
+    return f"{kind}{str(other['name'])!r}"
+
+
+async def _refuse_overlap(name: str, may_name: Admit | None = None) -> None:
     """Trusts `fleet` and `fleet-a` would both name their agents' namespaces
     `fleet-a-b` (agent `a-b` of one, `b` of the other)."""
     for other in await machines.listed():
         theirs = str(other["name"])
         if theirs != name and other["agent_claim"] and other["active"]:
             if f"{name}-".startswith(f"{theirs}-") or f"{theirs}-".startswith(f"{name}-"):
-                raise ValueError(f"name: its agents' namespaces could be those of trust {theirs!r}")
+                whose = await _shown(other, may_name, "trust ")
+                raise ValueError(f"name: its agents' namespaces could be those of {whose}")
 
 
-async def _refuse_shared_tokens(bot: machines.Machine) -> None:
+async def _refuse_shared_tokens(bot: machines.Machine, may_name: Admit | None = None) -> None:
     """An exchange naming no client takes the one trust a token meets: two of
     one issuer that can meet one token, one of them telling agents apart, would
     leave that token to neither."""
@@ -596,7 +1162,8 @@ async def _refuse_shared_tokens(bot: machines.Machine) -> None:
         same = other["issuer"] == bot["issuer"]
         agents_either = bool(other["agent_claim"] or bot["agent_claim"])
         if same and agents_either and _could_both_take(bot["claims"], dict(other["claims"])):
-            raise ValueError(f"a token this trust takes could also meet {other['name']!r}")
+            shown = await _shown(other, may_name)
+            raise ValueError(f"a token this trust takes could also meet {shown}")
 
 
 def _could_both_take(a: dict[str, str], b: dict[str, str]) -> bool:
@@ -616,37 +1183,87 @@ def _could_both_take(a: dict[str, str], b: dict[str, str]) -> bool:
     return True
 
 
-async def disable_bot(name: str, *, by: str) -> bool:
-    """Refuse the bot's proofs and revoke the tokens it holds; False if there
-    is no such bot. Run again, it finishes a disable that stopped part way."""
-    async with bot_change(name):  # a replace running now must not save it active again
-        bot = await machines.get(name, active_only=False)
-        if bot is None:
+async def disable_bot(name: str, *, by: str, admit: Admit | None = None) -> bool:
+    """Refuse the bot's proofs and revoke the tokens it holds, and every consent people gave
+    it in its org to read as them, whether or not its row delegates now; False if there is
+    no such bot. Run again, it finishes a disable that stopped part way.
+    `admit` is awaited for the bot's org before the bot's lock is taken, and a bot of an
+    org it refuses is no such bot; raises GrantBusyError (retry) when a replace moved the
+    bot to another org meanwhile."""
+    from server.auth import consent
+
+    admitted = None
+    if admit:
+        found = await machines.get(name, active_only=False)
+        if found is None or not await admit(found["org"]):
             return False
+        admitted = found["org"]
+    disabled_in = None  # the org of the bot once its save answered
+    consents_in = None  # the org whose consents to the bot the disable revokes
+
+    async def save(bot: machines.Machine) -> None:
+        nonlocal disabled_in
         await machines.save(bot, by=by, active=False)
+        disabled_in = bot["org"]
+
+    with drain_waits_for(f"bot-disable {name}"):  # its row goes in once its claim is released
+        try:
+            try:
+                async with bot_change(name):  # a replace running now must not save it active
+                    bot = await machines.get(name, active_only=False)
+                    if bot is None:
+                        return False
+                    if admitted is not None and bot["org"] != admitted:
+                        raise machines.moved(name)
+                    # Whatever its row says now: build N-1 clears delegation and leaves
+                    # the consents in force.
+                    consents_in = bot["org"]
+                    # To its end, so a cancellation cannot hide that it landed.
+                    await to_its_end_within_claims(save(bot), name=f"bot-disable-save {name}")
+            except Exception:
+                if disabled_in is None:
+                    raise
+                # Only the bound ran out once the save answered: the disable goes on.
+            cutoff = await end_tokens(machines.subject(name), by=by, reason="bot disabled")
+            if consents_in is not None:  # once disabled, so no approval follows
+                await consent.revoke_bot(consents_in, name, by=by, reason="bot disabled")
+        finally:  # a saved disable is audited whatever its cutoff did; a stop may cut the wait
+            if disabled_in is not None:
+                subject = {"name": name}
+                disabled = audit.emit(
+                    "auth.machine_disabled",
+                    org=disabled_in,
+                    namespace="-",
+                    actor=by,
+                    subject=subject,
+                )
+                await to_its_end(disabled, name=f"bot-disable-audit {name}")
     # Waited out, as a replace's is, so a bot made again at once is not refused.
-    await revocation.wait_out(
-        await end_tokens(machines.subject(name), by=by, reason="bot disabled")
-    )
-    await audit.emit(
-        "auth.machine_disabled", org=bot["org"], namespace="-", actor=by, subject={"name": name}
-    )
+    await revocation.wait_out(cutoff)
     return True
 
 
-async def provision_agent(name: str, agent: str, *, by: str) -> tuple[str, str]:
+async def provision_agent(
+    name: str, agent: str, *, by: str, admit: Admit | None = None
+) -> tuple[str, str]:
     """Make the namespace of agent `agent` of the trust `name` before its first
     exchange, as that exchange makes it (`agents.ensure_namespace`: the trust's
     tag, the agent as its one owner, the trust's `max_agents`), so grants can
     name the agent's subject first; its first exchange adopts it. Returns the
     org and the namespace. Run again, it changes nothing. Raises ValueError for
-    a trust that tells no agents apart, or a namespace the trust refuses."""
-    bot = await machines.get(name)
-    if bot is None or not bot["agent_claim"]:
-        raise ValueError(f"no active bot {name!r} with an agent claim")
+    a malformed agent name, a trust that tells no agents apart, or a namespace the
+    trust refuses. `admit` is awaited for the trust's org, where the namespace is
+    made, and a trust of an org it refuses is refused as a name no trust holds;
+    `ensure_namespace` reads the trust again under its lock before it writes,
+    and raises GrantBusyError (retry) when a replace moved it to another org since or
+    changed what it takes a token by since it was read."""
     if not agents.AGENT.fullmatch(agent):
-        # As its claim must give it: the name is refused, never rewritten.
+        # As its claim must give it: the name is refused, never rewritten. Its format is
+        # public, so it is checked before the trust is read or its org admitted.
         raise ValueError("agent: lower-case letters, digits and '-', at most 63")
+    bot = await machines.get(name)
+    if bot is None or not bot["agent_claim"] or (admit and not await admit(bot["org"])):
+        raise ValueError(f"no active bot {name!r} with an agent claim")
     try:
         return bot["org"], await agents.ensure_namespace(bot, agent, by=by)
     except machines.Refused as e:

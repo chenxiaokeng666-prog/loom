@@ -7,7 +7,7 @@ from bisect import bisect_right
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from server.knowledge.app.mcp_worker_enrollment_flow import EnrollmentRoute
 from server.knowledge.app.mcp_worker_read import WorkerReadChannel, live_grant_seconds
@@ -31,12 +31,24 @@ _MAX_WORKER_RESPONSE_BYTES = 25_000_000
 type ProfileKey = tuple[UUID, str]
 
 
+class ProfileFields(NamedTuple):
+    """What the operator states a profile's field profile keeps, and redacts as
+    `<path>: <form>`."""
+
+    keep: tuple[str, ...]
+    redact: tuple[str, ...]
+
+
 @dataclass(frozen=True, repr=False)
 class WorkerProfile:
     org: str
     digest: str
     modes: frozenset[WorkerMode]
     team_access: bool = False
+    # A person connects their own account on the profile from a browser.
+    person_authorization: bool = False
+    # The operator's statement of the profile's field profile; None for none stated.
+    fields: ProfileFields | None = None
 
     # The strict routes model fixes each field's shape; a profile never names every org.
     def __post_init__(self) -> None:
@@ -104,6 +116,12 @@ class WorkerRoutes:
     def enrolls(self, worker_id: UUID) -> bool:
         """Whether the operator gave this worker an enrollment key."""
         return worker_id in self._enrollment
+
+    def grant_signer(self, worker_id: UUID) -> tuple[str, Ed25519PrivateKey] | None:
+        """The issuer and key that sign a grant of the enrollment family for this worker,
+        whatever the collection's approval: a revocation needs none."""
+        identity = self._enrollment.get(worker_id)
+        return None if identity is None else (identity.issuer, identity.request_signer)
 
     def permits(
         self, worker_id: UUID, org: str, profile_digest: str, mode: WorkerMode, team: bool

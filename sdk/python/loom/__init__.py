@@ -16,33 +16,58 @@ repeating those. Every Agent has a client per wire-op group:
 and `.assistant` asks the Loom assistant (`stream` / `ask`).
 """
 
+from loom._canonical_json import canonical_json
 from loom._version import __version__
 from loom.agent import Agent
-from loom.assistant import AssistantAnswer, AssistantCitation, AssistantStep, AssistantText
+from loom.assistant import (
+    AssistantAnswer,
+    AssistantCitation,
+    AssistantCompletion,
+    AssistantHistoryUsed,
+    AssistantNotChecked,
+    AssistantProgress,
+    AssistantStep,
+    AssistantText,
+    AssistantTextRetry,
+    AssistantUsage,
+)
+from loom.audience import WITHHELD_FOR_AUDIENCE, asker_note, choose_audience
 from loom.capabilities import Capabilities
 from loom.client import OpsClient
 from loom.credentials import login, logout, whoami
 from loom.datapack import Datapack
+from loom.delegation import DelegatedToken, DelegationClient, GrantStore, MemoryGrantStore
 from loom.errors import (
     INVALID_RESPONSE_CODE,
     NETWORK_ERROR_CODE,
+    AnswerAlreadyStarted,
     AuthInsufficient,
     AuthInvalid,
     BackendUnavailable,
+    DelegationRequired,
     ErrorCategory,
     IdempotentConflict,
+    Locked,
     LoomError,
+    NotAppliedError,
     NotFound,
+    OlderReplicaError,
+    PastTimeNotAnswered,
     PreconditionFailed,
+    PrivateNotKept,
     RateLimited,
+    SecretRefused,
     ValidationError,
     WrongCell,
 )
+from loom.publication import PartResult, Publication, PublicationError, PublicationSet
+from loom.questions import Question
 from loom.retry import DEFAULT_RETRY_POLICY, RetryPolicy
 from loom.session import Resumed, Session
 from loom.sync import SyncAgent
 from loom.token import ROLE_RANK, TokenClaims, decode_token_claims
-from loom.tools import LOOM_TOOL_SPECS, AgentTools, tool_definitions
+from loom.tools import LOOM_TOOL_SPECS, AgentTools, ToolSource, tool_definitions
+from loom.toolset_tools import ToolsetTools
 from loom.transport import CallResult, RateLimit
 
 __all__ = [
@@ -50,35 +75,64 @@ __all__ = [
     "LOOM_TOOL_SPECS",
     "NETWORK_ERROR_CODE",
     "ROLE_RANK",
+    "WITHHELD_FOR_AUDIENCE",
     "Agent",
     "AgentTools",
+    "AnswerAlreadyStarted",
     "AssistantAnswer",
     "AssistantCitation",
+    "AssistantCompletion",
+    "AssistantHistoryUsed",
+    "AssistantNotChecked",
+    "AssistantProgress",
     "AssistantStep",
     "AssistantText",
+    "AssistantTextRetry",
+    "AssistantUsage",
     "AuthInsufficient",
     "AuthInvalid",
     "BackendUnavailable",
     "CallResult",
     "Capabilities",
     "Datapack",
+    "DelegatedToken",
+    "DelegationClient",
+    "DelegationRequired",
     "ErrorCategory",
+    "GrantStore",
     "IdempotentConflict",
+    "Locked",
     "LoomError",
+    "MemoryGrantStore",
+    "NotAppliedError",
     "NotFound",
+    "OlderReplicaError",
     "OpsClient",
+    "PartResult",
+    "PastTimeNotAnswered",
     "PreconditionFailed",
+    "PrivateNotKept",
+    "Publication",
+    "PublicationError",
+    "PublicationSet",
+    "Question",
     "DEFAULT_RETRY_POLICY",
     "RateLimit",
     "RateLimited",
     "Resumed",
     "RetryPolicy",
+    "SecretRefused",
     "Session",
     "SyncAgent",
     "TokenClaims",
+    "ToolSource",
+    "ToolsetTools",
     "ValidationError",
     "WrongCell",
     "__version__",
+    "asker_note",
+    "canonical_json",
+    "choose_audience",
     "decode_token_claims",
     "login",
     "logout",

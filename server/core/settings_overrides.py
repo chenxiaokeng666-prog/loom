@@ -6,25 +6,38 @@ lays the stored values over its own settings on each refresh (`adopt`), so an
 override binds the whole deployment within `runtime_overrides_refresh_seconds`
 and outlives a restart. Only a LIVE field takes one (`server.settings._live`);
 clearing it puts back the value the process started with (from the environment,
-the dotenv file, the settings file or the default). A build that no longer has
-the field, no longer reads it live, or whose field refuses the stored value, logs the
-row once and ignores it.
+the dotenv file, the settings file or the default). A change, and a reset's
+started-with value, is judged with the settings in force under the rules that join
+settings at startup, and refused when it breaks one. A build that no longer has the
+field, no longer reads it live, or whose field refuses the stored value, logs the row
+once and ignores it, as it does an override that does not hold beside the others
+stored (settings that refuse with no override at all judge none: each is taken as its
+field takes it); `ignored` says why for as long as it lasts, which Health reads for the
+outbound host mode. Another LIVE field a validator settles from an override (a Vertex
+provider routes the assistant's model) is applied with it, stores nothing, and goes back
+with it. A listing, the audit and a refusal show a URL's text after its `//` as `***` at
+least up to its last `@` (`settings_display`). A check judges the values in force in the
+process that runs it: a `loom settings set` from a CLI started with another environment
+than the servers' is judged against the CLI's, and each server judges the stored set
+again when it adopts it.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from pydantic import ValidationError as PydanticValidationError
 
 from server.core import runtime_overrides as ro
 from server.core.errors import LoomServerError, ValidationError
+from server.core.governance_fields import UNREAD
 from server.core.repo_base import _CHClient
-from server.settings import Settings, settings
+from server.core.settings_display import has_url_at, holds_masked_url, redacted, shown
+from server.settings import RERANK_JOINED_LIVE, Settings, rerank_unmatched, settings
 from server.settings._env import is_secret_field
-from server.settings._live import coerce, is_live, to_json
+from server.settings._live import coerce, is_live, is_unechoed, to_json
 
 log = logging.getLogger(__name__)
 
@@ -34,14 +47,24 @@ NOT_GIVEN: Any = object()
 
 # field -> the value this process held before its first override of it.
 _started_with: dict[str, Any] = {}
-# field -> the override in force in this process.
+# field -> the override in force in this process, or the value a validator settled from one.
 _applied: dict[str, Any] = {}
+# The fields of `_applied` a validator settled from another override; none is stored.
+_derived: set[str] = set()
 # Stored rows already reported as unusable, said once each.
 _warned: set[tuple[str, str]] = set()
+# field -> why the last `adopt` left its stored override out (`ignored`).
+_left_out: dict[str, str] = {}
 # Set by the first `adopt` in this process.
 _adopted = False
 # source -> the fields code outside this module set on `settings` (`register_source`).
 _assigned: dict[str, Callable[[], Iterable[str]]] = {}
+# Called after each adopt, the overrides in force (`on_adopt`).
+_adopt_hooks: list[Callable[[], None]] = []
+_LIVE = frozenset(n for n, f in Settings.model_fields.items() if is_live(f))
+# The LIVE fields whose rules name the faulty entry and never its value: a refused value
+# may carry a credential `redacted` does not mask (a URL's query string or fragment).
+_VALUE_UNSHOWN = frozenset(n for n, f in Settings.model_fields.items() if is_unechoed(f))
 
 
 class SettingMovedError(LoomServerError):
@@ -53,7 +76,20 @@ class SettingMovedError(LoomServerError):
 
 
 def check(name: str, value: Any) -> Any:
-    """`value` validated for LIVE field `name`; ValidationError otherwise."""
+    """`value` for LIVE field `name` (`check_field`), validated with the settings in force
+    under the rules that join it to others, as at startup (a local assistant needs a model,
+    Vertex its route, a required inference gateway every host); ValidationError otherwise."""
+    checked = check_field(name, value)
+    try:
+        return _whole({name: checked})[name]
+    except PydanticValidationError as e:
+        raise _refusal(name, value, e, {}) from e
+
+
+def check_field(name: str, value: Any) -> Any:
+    """`value` validated for LIVE field `name` alone, which no other setting can make
+    valid. A live value is stored in loom.runtime_overrides and the setting.changed audit,
+    so no URL in it may hold an `@` after its `//`, which may end a credential."""
     field = Settings.model_fields.get(name)
     if field is None:
         raise ValidationError(f"no setting is named {name!r}")
@@ -61,10 +97,68 @@ def check(name: str, value: Any) -> Any:
         raise ValidationError(
             f"{name} is read once at startup: set LOOM_{name.upper()} and restart instead"
         )
+    if has_url_at(value):
+        raise ValidationError(
+            f"{name}: a live value is stored and audited, so no URL in it may hold an `@` "
+            f"after its `//`: set LOOM_{name.upper()} in the environment instead"
+        )
     try:
         return coerce(Settings, name, value)
     except PydanticValidationError as e:
-        raise ValidationError(f"{name}: {e.errors()[0]['msg']}, not {value!r}") from e
+        raise _refused(name, value, e) from e
+
+
+def _whole(values: Mapping[str, Any]) -> dict[str, Any]:
+    """`values` laid over the settings in force and validated as one object, reading no
+    source again (`Settings.validated`): the values the validators settle on for the
+    names in `values` and for every other LIVE field they move off its value in force.
+    Raises pydantic's ValidationError."""
+    whole = Settings.validated(
+        {**settings.model_dump(), **values},
+        dashboard_local_llm_root=settings._dashboard_local_llm_root,
+    )
+    return {n: getattr(whole, n) for n in values} | {
+        n: getattr(whole, n)
+        for n in _LIVE - values.keys()
+        if getattr(whole, n) != getattr(settings, n)
+    }
+
+
+def _settled(origin: Mapping[str, Any], fields: Mapping[str, Any]) -> dict[str, Any]:
+    """The overrides `fields` laid over `origin` (`_whole`), and every other LIVE field the
+    validators then move off `origin` or the value in force."""
+    whole = _whole({**origin, **fields})
+    return {
+        n: v for n, v in whole.items() if n in fields or v != origin.get(n, getattr(settings, n))
+    }
+
+
+def _refusal(
+    name: str, value: Any, e: PydanticValidationError, base: Mapping[str, Any]
+) -> ValidationError:
+    """Why `value` of `name`, laid over `base` and the settings in force, is refused: the
+    rule it breaks, or, when those settings refuse without it, theirs, so the change is not
+    blamed for them. No change is taken on settings that do not hold."""
+    try:
+        _whole(base)
+    except PydanticValidationError as broken:
+        return ValidationError(redacted(f"{name}: not judged, {_unheld(broken)}"))
+    return _refused(name, value, e)
+
+
+def _refused(name: str, value: Any, e: PydanticValidationError) -> ValidationError:
+    """`value` of `name` refused for the rule it breaks, shown unless `name` is one of
+    `_VALUE_UNSHOWN`."""
+    said = "" if name in _VALUE_UNSHOWN else f", not {value!r}"
+    return ValidationError(redacted(f"{name}: {_rule(e)}{said}"))
+
+
+def _unheld(e: PydanticValidationError) -> str:
+    return f"the settings in force do not hold together ({_rule(e)})"
+
+
+def _rule(e: PydanticValidationError) -> str:
+    return str(e.errors()[0]["msg"])
 
 
 async def refresh(*, ch: _CHClient | None = None) -> ro.Snapshot:
@@ -85,35 +179,94 @@ async def change(
     """Store (or, with `clear`, remove) the override of `name` and apply it here.
     Returns the `row()` before and after, None for a field this build does not
     have. Stored first: a failed write changes no process. Clearing takes any name
-    with a stored override, a field since removed included, and refuses one with none.
+    with a stored override, a field since removed included, and refuses one with none
+    or one whose started-with value does not hold with the settings in force.
     `expected`: refuse unless that is the value in force after a fresh read of the
     table, so a change made since through another replica or the CLI is not
     overwritten unseen; two changes in the same instant can still both pass (the
-    table has no conditional write)."""
+    table has no conditional write). The process applies the rows it read with its own:
+    one another replica stored meanwhile applies here at the next refresh."""
     snapshot = await refresh(ch=ch)
     known = name in Settings.model_fields
     before = row(name) if known else None
     previous = before["value"] if before else None
     if expected is not NOT_GIVEN and known:
         try:
-            matches = coerce(Settings, name, expected) == getattr(settings, name)
+            wanted, current = coerce(Settings, name, expected), getattr(settings, name)
+            # A caller sends back what a listing showed it, a URL at least up to its last `@`
+            # as ***: no override holds an `@` after a `//`, so for a LIVE field the shown
+            # form hides only text from a started-with value. Any other field takes no
+            # override, so its value in force cannot change here.
+            matches = wanted == current or (
+                not is_secret_field(name)
+                and holds_masked_url(expected)
+                and shown(name, wanted) == shown(name, current)
+            )
         except PydanticValidationError:
             matches = False
         if not matches:
             raise SettingMovedError(
-                f"{name} is {previous!r}, not the expected {expected!r}; nothing changed",
+                redacted(f"{name} is {previous!r}, not the expected {expected!r}; nothing changed"),
                 current=previous,
             )
+    _judged(name, value, clear, snapshot)
+    rows = dict(snapshot.get(KIND, {}))
+    # What the governance journal compares an override with: the started-with value.
+    default = to_json(Settings, name, started_with(name)) if known else UNREAD
     if clear:
-        if (name,) not in snapshot.get(KIND, {}):
-            raise ValidationError(f"{name} has no override to reset")
-        await ro.clear(KIND, (name,), ch=ch)
-        _restore(name)
+        await ro.clear(KIND, (name,), default=default, ch=ch)
+        del rows[(name,)]
     else:
-        checked = check(name, value)
-        await ro.put(KIND, (name,), to_json(Settings, name, checked), ch=ch)
-        _apply(name, checked)
+        # Stored as written: what a validator derives from it (a Vertex model's route) holds
+        # only beside the others, so each process derives it at its own adopt.
+        rows[(name,)] = to_json(Settings, name, check_field(name, value))
+        await ro.put(KIND, (name,), rows[(name,)], default=default, ch=ch)
+    # Applied here as every process adopts it, with the fields a validator settles from it.
+    adopt({KIND: rows})
     return before, row(name) if known else None
+
+
+async def check_change(
+    name: str, value: Any = None, *, clear: bool = False, ch: _CHClient | None = None
+) -> Any:
+    """What `change` refuses, judged with the overrides stored now, storing nothing: for a
+    caller that records that a change starts only once it holds. It adopts the stored
+    overrides first (`refresh`), as the periodic refresh does. Returns the checked value
+    (None for `clear`); ValidationError otherwise."""
+    return _judged(name, value, clear, await refresh(ch=ch))
+
+
+def _judged(name: str, value: Any, clear: bool, snapshot: ro.Snapshot) -> Any:
+    if not clear:
+        checked = check(name, value)
+        _rerank_names_kept(name, checked)
+        return checked
+    if (name,) not in snapshot.get(KIND, {}):
+        raise ValidationError(f"{name} has no override to reset")
+    if name in _applied:
+        # The started-with value it goes back to holds with the others, as a set must.
+        try:
+            _whole({name: _started_with[name]})
+        except PydanticValidationError as e:
+            raise _refusal(name, _started_with[name], e, {}) from e
+        _rerank_names_kept(name, _started_with[name])
+    return None
+
+
+def _rerank_names_kept(name: str, value: Any) -> None:
+    """Refuse a live write of the rerank URL map, its options or the knowledge search's
+    default reranker that leaves a token or options entry, or a default, naming no
+    endpoint (`rerank_unmatched`): a default with none would rerank nothing and name no
+    skip. A write of any other setting passes. Not a model validator: the token map is
+    read at startup only, before the stored URL map is laid over the environment. An entry
+    already unmatched is not this write's: the health finding reports it."""
+    if name not in RERANK_JOINED_LIVE:
+        return
+    before = set(rerank_unmatched(settings))
+    # The settings in force with this write: a copy, validated field by field already.
+    after = rerank_unmatched(settings.model_copy(update={name: value}))
+    if added := [s for s in after if s not in before]:
+        raise ValidationError(f"{name}: {added[0]}; add the endpoint first, or clear the entry")
 
 
 def adopted() -> bool:
@@ -127,21 +280,124 @@ def adopted() -> bool:
 
 def adopt(snapshot: ro.Snapshot) -> None:
     """Take the deployment's setting overrides (a `runtime_overrides.load()` snapshot)."""
-    global _adopted
-    wanted: dict[str, Any] = {}
-    for key, raw in snapshot.get(KIND, {}).items():
-        name = key[0] if len(key) == 1 else repr(key)
+    global _adopted, _derived
+    stored = {
+        (key[0] if len(key) == 1 else repr(key)): raw for key, raw in snapshot.get(KIND, {}).items()
+    }
+    _left_out.clear()
+    fields: dict[str, Any] = {}
+    for name, raw in stored.items():
         try:
-            wanted[name] = check(name, raw)
+            fields[name] = check_field(name, raw)
         except ValidationError as e:
-            if (name, repr(raw)) not in _warned:
-                _warned.add((name, repr(raw)))
-                log.warning("setting override %s ignored: %s", name, e.message)
+            _ignored(name, raw, e)
+    # Every override is judged over the value this process started with, not the applied one.
+    origin = {n: _started_with[n] for n in _applied}
+    wanted = _together(origin, fields, stored)
     for name, value in wanted.items():
         _apply(name, value)
     for name in _applied.keys() - wanted.keys():
         _restore(name)
+    _derived = set(wanted.keys() - fields.keys())
     _adopted = True
+    for hook in _adopt_hooks:
+        hook()
+
+
+def on_adopt(hook: Callable[[], None]) -> None:
+    """Call `hook` after each adopt, the overrides in force: state outside the settings
+    that follows a LIVE setting (a metric series per rerank endpoint) follows it at once,
+    before a request reads the value. A hook does not raise; one registered again is
+    called once."""
+    if hook not in _adopt_hooks:
+        _adopt_hooks.append(hook)
+
+
+def reset() -> None:
+    """Test hook: put back each field an override set and forget the adoption, as at
+    import."""
+    global _adopted, _derived
+    for name in list(_applied):
+        _restore(name)
+    _started_with.clear()
+    _warned.clear()
+    _left_out.clear()
+    _derived = set()
+    _adopted = False
+
+
+def _together(
+    origin: Mapping[str, Any], fields: Mapping[str, Any], stored: Mapping[str, Any]
+) -> dict[str, Any]:
+    """The overrides `fields` that hold together over `origin`, as the validators settle
+    them, with the other LIVE fields they settle from them (`_settled`). When the whole
+    set refuses, each is taken, in name order, once it holds beside those taken already (a
+    provider stored before the model it needs is taken after it); one that never holds is
+    logged and left out. Name order, not the table's read order, settles two that hold
+    alone but not together, the same on every refresh and replica.
+    When `origin` refuses with no override at all, nothing can be judged: every override
+    is taken as its field takes it, since one may restrict, and that is logged once."""
+    if not fields:
+        return {}
+    try:
+        return _settled(origin, fields)
+    except PydanticValidationError:
+        pass
+    try:
+        _whole(origin)
+    except PydanticValidationError as broken:
+        said = ("", _rule(broken))
+        if said not in _warned:
+            _warned.add(said)
+            log.warning(
+                "setting overrides taken as stored, not judged: %s", redacted(_unheld(broken))
+            )
+        return dict(fields)
+    taken: dict[str, Any] = {}
+    settled: dict[str, Any] = {}
+    pending = dict(sorted(fields.items()))
+    while pending:
+        refused: dict[str, PydanticValidationError] = {}
+        for name, value in pending.items():
+            try:
+                settled = _settled(origin, {**taken, name: value})
+            except PydanticValidationError as e:
+                refused[name] = e
+                continue
+            taken[name] = value
+        if len(refused) == len(pending):
+            for name, error in refused.items():
+                _ignored(
+                    name, stored[name], _refusal(name, stored[name], error, {**origin, **taken})
+                )
+            break
+        pending = {n: fields[n] for n in refused}
+    return settled
+
+
+def _ignored(name: str, raw: Any, e: ValidationError) -> None:
+    _left_out[name] = e.message
+    if (name, repr(raw)) not in _warned:
+        _warned.add((name, repr(raw)))
+        log.warning("setting override %s ignored: %s", name, e.message)
+
+
+def ignored(name: str) -> str | None:
+    """Why the stored override of `name` is not in force in this process, as the log line
+    says it, from the last `adopt`; None when it is in force or none is stored. The
+    process then runs the value it started with."""
+    return _left_out.get(name)
+
+
+def started_with(name: str) -> Any:
+    """`name`'s value with no override in force: what this process started with."""
+    return _started_with[name] if name in _applied else getattr(settings, name)
+
+
+def as_started() -> Settings:
+    """`settings` with no override in force, as a boot step that runs before the overrides
+    apply reads it (`boot.require_local_rerank_package`)."""
+    return settings.model_copy(update={name: _started_with[name] for name in _applied})
 
 
 def _apply(name: str, value: Any) -> None:
@@ -179,7 +435,8 @@ def _sources() -> dict[str, str]:
     out = {}
     for name, field in Settings.model_fields.items():
         if name in _applied:
-            out[name] = "override"
+            # A field a validator settled from an override was filled in from other settings.
+            out[name] = "inferred" if name in _derived else "override"
         elif name in by_code:
             out[name] = by_code[name]
         elif name in env:
@@ -197,11 +454,6 @@ def _sources() -> dict[str, str]:
         else:
             out[name] = "default"
     return out
-
-
-def _shown(name: str, value: Any) -> Any:
-    """JSON for the listing; a set secret shows only its length (`Settings._mask`)."""
-    return settings._mask(name, value) if is_secret_field(name) else to_json(Settings, name, value)
 
 
 def rows(*, prefix: str = "", changed: bool = False) -> list[dict[str, Any]]:
@@ -224,8 +476,8 @@ def rows(*, prefix: str = "", changed: bool = False) -> list[dict[str, Any]]:
             {
                 "name": name,
                 "env": f"LOOM_{name.upper()}",
-                "value": _shown(name, value),
-                "default": _shown(name, default),
+                "value": shown(name, value),
+                "default": shown(name, default),
                 "source": sources[name],
                 "live": is_live(field),
                 "description": about.get(name, ""),

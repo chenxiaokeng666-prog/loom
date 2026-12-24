@@ -1,0 +1,2270 @@
+"""`loom authority migrate`'s pre-copy: the preconditions, the scope fingerprint and the
+copy of a deployment's memory from ClickHouse into Postgres
+(docs/architecture/authority-migration.md).
+
+A scope, one `(org, namespace)`, is the copy unit of the memory heads and their journal
+floor, the document heads and the dataset catalog: Postgres keeps no migrated version, which
+ClickHouse's history serves under either authority. Copying it deletes its Postgres rows
+and inserts them again from ClickHouse, in one Postgres transaction. An org is the unit of
+the refusals, which are keyed by org and only ever added: only the org's deletion removes
+one, and it removes the org from the copy too (`authority_copy.forget_org`). A pass copies
+only the units whose ClickHouse fingerprint changed since their last copy. The fingerprint
+recorded for a unit is the one computed before its copy read, so a write landing between
+them shows on the next pass."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import math
+import re
+import time
+from collections import Counter
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence, Set
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import UUID, uuid4
+
+from server.core import authority_copy, ch_params, governance_journal, pg, usage_counters
+from server.core.cell_ch import WHOLE_SETTINGS
+from server.core.ch import as_analyst, set_query_tag, statement_timeout
+from server.core.errors import ValidationError
+from server.erasure.app.ledger_reads import LEDGER_CLOCK_MARGIN_S
+from server.erasure.domain.scopes import may_cover
+from server.knowledge.store import datasets, ingestions, pg_datasets, pg_documents
+from server.knowledge.store.documents import DOCUMENT_COLUMNS
+from server.memory.store import pg_memory, refusals
+from server.memory.store.rows import MEMORY_PERSISTED_COLS, parse_memory_value
+from server.settings import settings
+
+log = logging.getLogger(__name__)
+
+# The ClickHouse tables whose content must never expire: a TTL there would delete
+# ClickHouse's rows alone once Postgres holds them.
+CONTENT_TABLES = ("memory", "memory_versions", "documents")
+
+
+@dataclass(frozen=True)
+class Fingerprinted:
+    """How the pre-copy fingerprints a ClickHouse table: the columns that identify a row
+    within its unit (counted with `uniqExact`; none for a table whose duplicates fold into
+    one Postgres row), and the small columns its hash covers, no content bytes. `org_unit`:
+    the unit is an org, recorded with namespace ''."""
+
+    key: str
+    hashed: str
+    final: bool = True
+    org_unit: bool = False
+
+
+# A redaction's rewrite sets `redacted_at` and changes `value_len`.
+_IDENTITY = "agent, user_id, session_id, memory_key"
+_SMALL = (
+    "memory_id, version, content_sha256, tombstoned_at, redacted_at, redaction_reason, "
+    "status, expires_at, updated_at, pinned, memory_type, actor, source_class, value_len"
+)
+# Every column of a refusal: duplicates of one Postgres key count apart.
+REFUSAL_COLUMNS = (
+    "org",
+    "namespace",
+    "agent",
+    "user_id",
+    "session_id",
+    "scope_kind",
+    "scope_value",
+    "actor",
+    "source_class",
+    "kind",
+    "units",
+    "digest",
+    "created_at",
+)
+# The fingerprint's form, which prefixes each recorded one: a partition holding one in
+# another form is read again even when its part set did not change.
+FORM = "f1"
+FINGERPRINTED: Mapping[str, Fingerprinted] = {
+    "memory": Fingerprinted(_IDENTITY, f"{_IDENTITY}, {_SMALL}"),
+    "memory_versions": Fingerprinted(f"{_IDENTITY}, version", f"{_IDENTITY}, {_SMALL}"),
+    # An erasure stamps `superseded_at` and `blob_erased_at` in place, and a user's erasure
+    # blanks the user's name in the people columns of any writer's document.
+    "documents": Fingerprinted(
+        "source_uri",
+        "source_uri, version, revision, doc_id, content_sha256, superseded_at, "
+        "blob_erased_at, user_id, agent, session_id, actor, source_class, ingestion_id, "
+        "published_by, protected_by, hidden_visible_by",
+    ),
+    "datasets": Fingerprinted(
+        "source_uri, dataset_id, doc_version",
+        "source_uri, dataset_id, doc_version, version, snapshot_id, user_id",
+    ),
+    "memory_refusals": Fingerprinted("", ", ".join(REFUSAL_COLUMNS), final=False, org_unit=True),
+}
+# The tables a scope's copy reads, and those of an org's.
+SCOPE_SOURCES = tuple(t for t, f in FINGERPRINTED.items() if not f.org_unit)
+ORG_SOURCES = tuple(t for t, f in FINGERPRINTED.items() if f.org_unit)
+# The tables whose mutations the copy waits for: an erasure rewrites these, and the chunks
+# say which deleted document heads it reached.
+WATCHED = (*FINGERPRINTED, "chunks")
+
+# Rows per ClickHouse page and Postgres batch, which bounds the mover's memory.
+# not a setting: a bound on one command-line run, not on serving
+PAGE_ROWS = 1000
+# A page of documents also stops at this many bytes of text: one holds up to tens of MB.
+# not a setting: a bound on one command-line run, not on serving
+PAGE_BYTES = 64 * 2**20
+# A scope, or an org's refusals, failing verification this many times in a row stops the
+# run.
+VERIFY_TRIES = 3
+# Between tries of a torn read or a short refusal read: a replica's fetch of a part (a
+# version's, or a refusal's).
+# not a setting: a pause of one command-line run, not of serving
+TORN_WAIT_S = 30.0
+HEADROOM = 1.3  # the sizing estimate's margin over the bytes ClickHouse reports
+
+
+class Refused(Exception):
+    """A precondition does not hold: the mover writes nothing more and says why."""
+
+
+Scope = tuple[str, str]
+
+
+# ---- preconditions ----------------------------------------------------------------------
+
+
+async def ch_record(ch: Any) -> dict[str, Any]:
+    """ClickHouse's recorded authority, which must be `clickhouse` for a pre-copy."""
+    from server.core import pg_profile
+
+    ch_authority = await pg_profile.ch_record_if_migrated(ch, warn=False)
+    if ch_authority is None:
+        raise Refused(
+            "this ClickHouse records no authority: boot the deployment once with "
+            "LOOM_BOOT_MIGRATE on before moving it"
+        )
+    if ch_authority["authority"] == "migrating":
+        raise Refused(
+            "ClickHouse records `migrating`: the switch has begun; finish it with "
+            "`loom authority migrate --apply`, or undo it with `--abort`"
+        )
+    if ch_authority["authority"] != "clickhouse":
+        raise Refused(f"this deployment's memory authority is already {ch_authority['authority']}")
+    return ch_authority
+
+
+def check_settings() -> None:
+    if pg.enabled():
+        raise Refused("run the mover with the deployment's LOOM_STORAGE_AUTHORITY=clickhouse")
+    if not settings.pg_dsn:
+        raise Refused("LOOM_PG_DSN must name the Postgres that will hold the memory")
+    if not 0 < settings.ch_timeout_read_s < math.inf:
+        raise Refused(
+            "LOOM_CH_TIMEOUT_READ_S must bound ClickHouse reads: it bounds how long a copy "
+            "that stopped holds the org lock removals from the copy wait on"
+        )
+    if (
+        settings.retention_memory_days
+        or settings.retention_memory_embeddings_days
+        or settings.retention_documents_days
+    ):
+        raise Refused(
+            "LOOM_RETENTION_MEMORY_DAYS, LOOM_RETENTION_MEMORY_EMBEDDINGS_DAYS and "
+            "LOOM_RETENTION_DOCUMENTS_DAYS are ClickHouse TTLs, which the Postgres "
+            "authority refuses: unset them first"
+        )
+
+
+async def check_no_ttl(ch: Any) -> None:
+    rows = await ch.query_all(
+        "SELECT name, create_table_query FROM system.tables "
+        "WHERE database = currentDatabase() AND name IN {names:Array(String)} "
+        f"SETTINGS {WHOLE_SETTINGS}",
+        params={"names": list(CONTENT_TABLES)},
+    )
+    held = [r["name"] for r in rows if deleting_ttl(str(r["create_table_query"]))]
+    if held:
+        raise Refused(f"these tables carry a TTL, which would delete memory: {', '.join(held)}")
+
+
+def deleting_ttl(create_table_query: str) -> bool:
+    """Whether a table's TTLs delete or rewrite content: a column TTL (in the column list,
+    before ENGINE), which clears its values in place, or a table TTL element that does
+    not only move parts (`TO VOLUME`, `TO DISK`, as tiering sets) or recompress them.
+    Read with quoted text removed, so a name or a literal cannot pass for a clause."""
+    columns, _engine, clauses = _unquoted(create_table_query).partition(" ENGINE = ")
+    if " TTL " in columns:
+        return True
+    if " TTL " not in clauses:
+        return False
+    ttl = clauses.partition(" TTL ")[2].partition(" SETTINGS ")[0]
+    return any(
+        not re.search(r" (TO (VOLUME|DISK) '|RECOMPRESS )", element)
+        for element in _top_level_items(ttl)
+    )
+
+
+def _unquoted(text: str) -> str:
+    """`text` without its quoted strings and quoted names (a comment, a default)."""
+    return re.sub(r"'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`", "''", text)
+
+
+def _top_level_items(text: str) -> list[str]:
+    """`text`, with its quoted strings removed, split at the commas outside parentheses."""
+    items, depth, start = [], 0, 0
+    for i, c in enumerate(text):
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+        elif c == "," and depth == 0:
+            items.append(text[start:i])
+            start = i + 1
+    items.append(text[start:])
+    return items
+
+
+# Global privileges that let a user grant privileges or roles, itself included.
+_GRANTS_ACCESS = ("ALL", "ACCESS MANAGEMENT", "ROLE ADMIN")
+
+
+async def check_fenceable(ch: Any, loom_user: str) -> None:
+    """Loom's ClickHouse user can be fenced by a revoke: SQL-managed, no access
+    management, its `loom` privileges held directly, and not the mover's own user."""
+    mover = await ch.query_one(f"SELECT currentUser() AS u SETTINGS {WHOLE_SETTINGS}")
+    if mover["u"] == loom_user:
+        raise Refused(
+            f"the mover runs as {loom_user}, the user it fences: give it a ClickHouse user of "
+            "its own"
+        )
+    user = await ch.query_one(
+        f"SELECT storage FROM system.users WHERE name = {{u:String}} SETTINGS {WHOLE_SETTINGS}",
+        params={"u": loom_user},
+    )
+    if user is None:
+        raise Refused(f"ClickHouse has no user {loom_user}")
+    if user["storage"] == "users_xml":
+        raise Refused(f"{loom_user} is defined in XML, where a REVOKE cannot fence it")
+    grants = await ch.query_all(
+        "SELECT access_type, database, database = currentDatabase() AS own "
+        "FROM system.grants WHERE user_name = {u:String} AND NOT is_partial_revoke "
+        f"SETTINGS {WHOLE_SETTINGS}",
+        params={"u": loom_user},
+    )
+    if any(g["database"] is None and g["access_type"] in _GRANTS_ACCESS for g in grants):
+        raise Refused(f"{loom_user} can manage access, so it could grant itself back")
+    # `ch-setup` grants `CURRENT GRANTS ON loom.*`, which ClickHouse lists as `ALL`
+    # there: a REVOKE of INSERT on one table still fences it (a partial revoke).
+    if not any(
+        g["access_type"] in ("INSERT", "ALL") and (g["database"] is None or g["own"])
+        for g in grants
+    ):
+        raise Refused(
+            f"{loom_user} holds no INSERT directly; a privilege through a role is not fenced"
+        )
+    roles = await ch.query_one(
+        "SELECT count() AS n FROM system.role_grants WHERE user_name = {u:String} "
+        f"SETTINGS {WHOLE_SETTINGS}",
+        params={"u": loom_user},
+    )
+    if roles and int(roles["n"]):
+        # A REVOKE from the user leaves a role's privileges, nested ones included.
+        raise Refused(f"{loom_user} holds roles, whose privileges a REVOKE does not fence")
+
+
+async def check_next_user(ch: Any, loom_user: str, next_user: str, password: str) -> None:
+    """The ClickHouse user the deployment starts on after the switch: SQL-managed, neither
+    the user `--apply` fences nor the mover's own, and it connects and can write memory."""
+    mover = await ch.query_one(f"SELECT currentUser() AS u SETTINGS {WHOLE_SETTINGS}")
+    if next_user in (loom_user, mover["u"]):
+        raise Refused(
+            f"the next user, {next_user}, must be a user of its own: --apply fences "
+            f"{loom_user} and the mover runs as {mover['u']}"
+        )
+    user = await ch.query_one(
+        f"SELECT storage FROM system.users WHERE name = {{u:String}} SETTINGS {WHOLE_SETTINGS}",
+        params={"u": next_user},
+    )
+    if user is None:
+        raise Refused(f"ClickHouse has no user {next_user}")
+    if user["storage"] == "users_xml":
+        raise Refused(
+            f"{next_user} is defined in XML: create it as an SQL user (CREATE USER) and give it "
+            "Loom's grants (`loom ch-setup --print-sql` with LOOM_CH_USER set to it prints them)"
+        )
+    try:
+        with as_analyst(next_user, password, {}):
+            # Its one result column has no name, so it is read as text.
+            granted = (await ch.raw_bytes("CHECK GRANT INSERT ON loom.memory")).strip()
+    except Exception as e:  # noqa: BLE001 — any failure is the refusal, named
+        raise Refused(f"cannot connect as {next_user}: {e}") from None
+    if granted != b"1":
+        raise Refused(f"{next_user} lacks INSERT on loom.memory")
+
+
+# The ClickHouse migration that marks the first build whose privacy purges, org deletions,
+# releases of held documents and erasures of a user's name in another writer's documents
+# reach the copy. It has no statement: a build from the marker's migration, 162, removes
+# from the copy on its erasures and redactions alone, short of another writer's documents
+# that name an erased user, and an older one on none.
+COPY_MIGRATION = 297
+
+
+async def check_live_builds(ch: Any) -> None:
+    """Every live process sharing this ClickHouse runs a build that reaches the copy from
+    its erasures, redactions, privacy purges, org deletions and releases of held documents:
+    an older one leaves erased content, an erased user's name in another writer's document,
+    a purged or released document or a deleted org in the copy
+    (docs/architecture/rolling-upgrades.md, rule 140)."""
+    from server.core import instances
+
+    live = await instances.read_live(ch, all_deployments=True)
+    old = sorted(
+        str(r["label"] or r["instance_id"])
+        for r in live
+        if int(r["schema_version"] or 0) < COPY_MIGRATION
+    )
+    if old:
+        raise Refused(
+            f"these live processes run a build before migration {COPY_MIGRATION}, whose "
+            "privacy purges, org deletions, releases of held documents and erasures of a "
+            "user's name in another writer's documents do not reach the copy (nor, before "
+            "migration 162, its erasures and redactions): "
+            f"{', '.join(old)}; roll this build out first"
+        )
+
+
+async def check_ingestions_drained(ch: Any) -> None:
+    """No document ingestion job is unfinished. Under the Postgres authority a job only
+    ClickHouse holds is never run, and its status reads as not found
+    (docs/architecture/rolling-upgrades.md, rule 376), so the switch refuses until the
+    deployment has ended every one. `--precopy` only warns: the deployment still serves."""
+    n = await ingestions.unfinished_count(ch=ch)
+    if n:
+        raise Refused(
+            f"document ingestion jobs unfinished: {n}; no worker runs them under the Postgres "
+            "authority, so --apply refuses until the deployment has ended every one"
+        )
+
+
+# What a source table's uncompressed ClickHouse byte, once merged, grows to in Postgres,
+# with its indexes and TOAST. Measured on random words at 2.05 to 2.08 for memory, heads
+# alone per byte of `loom.memory` (`memory_current` keeps a fifth of each page free; the
+# copy keeps no version, so `loom.memory_versions` counts 0), 1.26 to 1.31 for documents
+# from a sentence to several kilobytes, 4.0 for catalog rows (a jsonb row repeats each of
+# its 30 column names, which ClickHouse stores once per part) and 5.8 to 7.8 for refusals
+# (a seven-column primary key, two more indexes over its columns, and the 'unmarked' hint
+# beside each long literal a build before the mark wrote alone), each range taken alone
+# and with other orgs' rows already in both stores, by
+# `test_postgres_grows_by_at_most_the_estimates_factor`. Each factor is a fifth or more
+# above its highest measure, room for text Postgres cannot store, which a memory or
+# document row keeps in base64, a third larger than the text alone.
+GROWTH = {
+    "memory": 2.5,
+    # The copy keeps no version in Postgres: ClickHouse's history serves them.
+    "memory_versions": 0.0,
+    "documents": 1.75,
+    "datasets": 5.5,
+    "memory_refusals": 9.5,
+}
+
+
+async def check_capacity(ch: Any, capacity_gb: float) -> int:
+    """The bytes Postgres will hold, estimated from ClickHouse's uncompressed bytes of each
+    copied table grown as Postgres stores it (`GROWTH`), refused past the operator's
+    capacity with headroom."""
+    rows = await ch.query_all(
+        "SELECT table, sum(data_uncompressed_bytes) AS b FROM system.parts "
+        "WHERE database = currentDatabase() AND active AND table IN {t:Array(String)} "
+        f"GROUP BY table SETTINGS {WHOLE_SETTINGS}",
+        params={"t": list(FINGERPRINTED)},
+    )
+    estimate = int(sum(int(r["b"]) * GROWTH[r["table"]] for r in rows))
+    if estimate * HEADROOM > capacity_gb * 1e9:
+        raise Refused(
+            f"the estimate, {estimate / 1e9:.1f} GB, with {HEADROOM - 1:.0%} headroom exceeds "
+            f"--pg-capacity-gb {capacity_gb:g}: one Postgres primary cannot hold this deployment"
+        )
+    return estimate
+
+
+_HELD = "SELECT authority, deployment_id FROM loom.authority"
+
+
+# The tables a pass fills: a copy can hold only the floor of a scope whose every head it
+# left out, and documents or refusals with no memory at all.
+_COPIED = tuple(
+    t
+    for t, c in authority_copy.TABLE_CLASSES.items()
+    if c in ("copied, scope unit", "copied, scope summary", "copied, org unit")
+)
+
+
+async def _holds_copied(fetchval: Callable[..., Awaitable[Any]]) -> bool:
+    """Whether Postgres holds a row of a table a pass fills. Read before the Postgres
+    migrations run, so only the tables its schema has yet."""
+    for table in _COPIED:
+        if await fetchval("SELECT to_regclass($1) IS NOT NULL", f"loom.{table}") and (
+            await fetchval(f"SELECT 1 FROM loom.{table} LIMIT 1")
+        ):
+            return True
+    return False
+
+
+async def _check_binding(
+    held: Mapping[str, Any] | None, deployment: str, fetchval: Callable[..., Awaitable[Any]]
+) -> None:
+    """Refuse a Postgres bound to anything but this mover's copy of `deployment`, and one
+    holding copied rows with no record."""
+    if held is None:
+        if await _holds_copied(fetchval):
+            raise Refused(
+                "this Postgres holds copied rows and records no authority: name an empty one"
+            )
+        return
+    if held["authority"] != "migrating" or held["deployment_id"] != deployment:
+        raise Refused(
+            f"this Postgres records {held['authority']} for deployment {held['deployment_id']}, "
+            f"not this mover's copy of {deployment}"
+        )
+
+
+def _check_copy(held: str | None, marked: authority_copy.Marker | None) -> None:
+    """Refuse a Postgres that is not the copy ClickHouse marks: erasures, redactions,
+    privacy purges and org deletions reach only that one."""
+    if marked is not None and held != marked.copy_id:
+        raise Refused(
+            f"ClickHouse marks the pre-copy {marked.copy_id}, and this Postgres holds "
+            f"{held or 'none'}: point LOOM_PG_DSN at the Postgres that holds it"
+        )
+
+
+async def _check_unmarked(held: str | None, marked: authority_copy.Marker | None) -> None:
+    """Refuse a Postgres holding a copy with copied rows that ClickHouse marks no more: an
+    erasure, a redaction, a privacy purge or an org's deletion since the marker went did not
+    reach it. A copy with no rows yet is the one a pass bound before it could mark it."""
+    if marked is None and held is not None and await _holds_copied(pg.fetchval):
+        raise Refused(
+            f"this Postgres holds the pre-copy {held} with copied rows, and ClickHouse marks no "
+            "pre-copy: erasures, redactions, privacy purges and org deletions since the marker "
+            "went did not reach it; start from an empty Postgres"
+        )
+
+
+async def bind_postgres(
+    ch_authority: Mapping[str, Any], marked: authority_copy.Marker | None
+) -> authority_copy.Marker:
+    """Bind this Postgres to the deployment and return the copy it holds: absent and empty,
+    it records `migrating` with the deployment's id and draws a copy id; holding a record,
+    that record must be this mover's own, and its copy the one ClickHouse marks (`marked`).
+    A record, copied rows or a copy already there is checked before the Postgres migrations
+    run, so a wrong LOOM_PG_DSN changes nothing."""
+    from server.core.schema import pg_migrate
+
+    deployment = str(ch_authority["deployment_id"])
+    if marked is not None and marked.deployment_id != deployment:
+        raise Refused(f"ClickHouse marks a pre-copy of deployment {marked.deployment_id}")
+    if await pg.fetchval("SELECT to_regclass('loom.authority') IS NOT NULL"):
+        await _check_binding(await pg.fetchrow(_HELD), deployment, pg.fetchval)
+    async with pg.connection() as conn:
+        held_copy = await authority_copy.copy_id(conn)
+    _check_copy(held_copy, marked)
+    await _check_unmarked(held_copy, marked)
+    await pg_migrate.migrate()
+    async with pg.transaction() as conn:
+        # Two first passes would both find no record to lock; one binds at a time.
+        if not await conn.fetchval("SELECT pg_try_advisory_xact_lock($1)", _PASS_LOCK):
+            raise Refused(_PASS_HELD)
+        held = await conn.fetchrow(_HELD + " FOR UPDATE")
+        await _check_binding(held, deployment, conn.fetchval)
+        if held is None:
+            await conn.execute(
+                "INSERT INTO loom.authority (authority, epoch, deployment_id) "
+                "VALUES ('migrating', $1, $2)",
+                int(ch_authority["epoch"]),
+                deployment,
+            )
+        copy_id = await authority_copy.copy_id(conn)
+        _check_copy(copy_id, marked)
+        if copy_id is None:
+            copy_id = str(uuid4())
+            await conn.execute(
+                "INSERT INTO loom.authority_mover_copy (copy_id) VALUES ($1)", copy_id
+            )
+    return authority_copy.Marker(deployment, copy_id)
+
+
+# ---- reading ClickHouse ------------------------------------------------------------------
+
+
+class ServerPin:
+    """The ClickHouse server a pass reads from. Each read names its server
+    (`hostName()`), and a pass whose reads land on two servers refuses: a fingerprint
+    read on one replica and a copy read on another that lags it would record a write the
+    copy never read."""
+
+    def __init__(self) -> None:
+        self.host: str | None = None
+
+    def check(self, host: Any) -> None:
+        host = str(host)
+        if self.host is None:
+            self.host = host
+        elif host != self.host:
+            raise Refused(
+                f"the mover's reads reached two ClickHouse servers ({self.host}, {host}): "
+                "point LOOM_CH_HOST at one server of the cluster"
+            )
+
+
+# The keyset columns' parameter types, for `_after`.
+_KEY_TYPES = {
+    "agent": "String",
+    "user_id": "String",
+    "session_id": "String",
+    "memory_key": "String",
+    "version": "UInt64",
+    "source_uri": "String",
+    "dataset_id": "String",
+    "doc_version": "UInt64",
+    "scope_kind": "String",
+    "scope_value": "String",
+    "kind": "String",
+    "units": "UInt32",
+    # Padded by ClickHouse as the column is, so a shorter hash compares as stored.
+    "digest": "FixedString(64)",
+}
+# Each copied table's sort key within a scope.
+HEAD_ORDER = ("agent", "user_id", "session_id", "memory_key")
+VERSION_ORDER = (*HEAD_ORDER, "version")
+# A pass's reads: its thread cap; on a replicated table, the inserts written with a
+# quorum (on SharedMergeTree, every committed insert); and FINAL folding a key's rows
+# across partitions, as a delete and a later write of the key put its heads in two
+# months. The server pin keeps every read of a pass on one server.
+_READ_SETTINGS = (
+    "max_threads = {threads:UInt32}, select_sequential_consistency = 1, "
+    f"do_not_merge_across_partitions_select_final = 0, {WHOLE_SETTINGS}"
+)
+
+
+# Each row a pass read selects, 0 on the row naming the server when there is none (`_read`);
+# not a constant ClickHouse could carry through the outer join.
+_MOVER_ROW = "materialize(1) AS mover_row"
+
+
+async def _read(
+    ch: Any,
+    pin: ServerPin,
+    sql: str,
+    order: str,
+    params: Mapping[str, Any],
+    settings: str = _READ_SETTINGS,
+) -> list[dict[str, Any]]:
+    """The rows of `sql`, a read selecting `_MOVER_ROW`, in `order`, on the pass's server.
+    Joined to a row naming the server, the read answers that row alone when `sql` finds none
+    (`mover_row` 0), so an empty answer names its server too: a lagging replica lacking a
+    unit's rows answers that way. The join holds the server's row in memory, not the page,
+    and is `ALL` whatever the session's `join_default_strictness` (`ANY` would keep one row
+    of the page)."""
+    answer = await ch.query_all(
+        f"SELECT * FROM ({sql}) AS mover_read ALL RIGHT JOIN "
+        "(SELECT hostName() AS mover_host) AS mover_server ON true "
+        f"ORDER BY {order} SETTINGS {settings}",
+        params=params,
+    )
+    pin.check(answer[0]["mover_host"])
+    return [r for r in answer if r["mover_row"]]
+
+
+async def _pages(
+    ch: Any,
+    table: str,
+    scope: Scope,
+    order: tuple[str, ...],
+    threads: int,
+    pin: ServerPin,
+    *,
+    select: str = "*",
+    size: str = "",
+) -> AsyncIterator[list[dict[str, Any]]]:
+    """A scope's rows of `table` FINAL in `order`, a unique key of the table, a page at a
+    time, keyset-paginated on it. With `size`, an expression of a row's bytes, a page also
+    stops at `PAGE_BYTES`: the keys and sizes are read first, then the rows up to the last
+    key that fits (at least one), unless rows land in that range between the two reads. A
+    probe reads at most twice the rows the last one fitted, and one more, so a scope of
+    large rows does not size `PAGE_ROWS` of them for each page. Under `FINAL` a length reads
+    the text itself, not its size stream, so a probe reads the text it sizes: it bounds the
+    mover's memory, not its reads."""
+    params: dict[str, Any] = {
+        "org": scope[0],
+        "ns": scope[1],
+        "limit": PAGE_ROWS,
+        "probe": PAGE_ROWS,
+        "threads": threads,
+    }
+    columns = ", ".join(order)
+    where = f"FROM loom.{table} FINAL WHERE org = {{org:String}} AND namespace = {{ns:String}}"
+    after = ""
+    while True:
+        upto = ""
+        if size:
+            sizes = await _read(
+                ch,
+                pin,
+                f"SELECT {columns}, {size} AS mover_bytes, {_MOVER_ROW} "
+                f"{where}{after} ORDER BY {columns} LIMIT {{probe:UInt32}}",
+                columns,
+                params,
+            )
+            if not sizes:
+                return
+            probed, fit = len(sizes) == params["probe"], _fitting(sizes)
+            last = sizes[fit - 1]
+            params["probe"] = min(PAGE_ROWS, 2 * fit + 1)
+            for i, k in enumerate(order):
+                params[f"u{i}"] = last[k]
+            upto = f" AND {_bound(order, 'u', '<=')}"
+        page = await _read(
+            ch,
+            pin,
+            f"SELECT {select}, {_MOVER_ROW} {where}{after}{upto} "
+            f"ORDER BY {columns} LIMIT {{limit:UInt32}}",
+            columns,
+            params,
+        )
+        if page:
+            yield page
+        if size:
+            # The rows up to the probed key are read (or were deleted since the probe): the
+            # next page starts after it. A full page means rows landed before the probed key
+            # since the probe, so the read goes on after the page; such a page is bounded by
+            # `PAGE_ROWS` alone.
+            if not probed and last is sizes[-1] and len(page) < PAGE_ROWS:
+                return
+            for i, k in enumerate(order):
+                params[f"k{i}"] = page[-1][k] if len(page) == PAGE_ROWS else last[k]
+        else:
+            if len(page) < PAGE_ROWS:
+                return
+            for i, k in enumerate(order):
+                params[f"k{i}"] = page[-1][k]
+        after = f" AND {_after(order)}"
+
+
+async def _scope_totals(ch: Any, scope: Scope, threads: int) -> dict[str, dict[str, Any]]:
+    """The scope's usage totals by memory_id, read once: a read by the ids of each page
+    of heads would read most of the namespace's totals for every page, as one page's ids
+    spread over all of them. The totals may be read on another server than the pass's:
+    no fingerprint or verification covers the counters."""
+    totals = await ch.query_all(
+        f"{usage_counters.SCOPE_TOTALS} "
+        f"SETTINGS max_threads = {{threads:UInt32}}, {WHOLE_SETTINGS}",
+        params={"org": scope[0], "ns": scope[1], "threads": threads},
+    )
+    return {str(t["memory_id"]): t for t in totals}
+
+
+def _counted(page: list[dict[str, Any]], totals: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """A page of heads with their usage counters as a read serves them, raised to the
+    usage totals (`usage_counters`): the usage fold does not write them to `loom.memory`."""
+    return [{**r, **usage_counters.raised(r, totals.get(str(r["memory_id"])))} for r in page]
+
+
+def _fitting(sizes: Sequence[Mapping[str, Any]]) -> int:
+    """How many of `sizes` (each with `mover_bytes`) a running total keeps within
+    `PAGE_BYTES`; one when the first alone exceeds it."""
+    total = 0
+    for i, r in enumerate(sizes):
+        total += int(r["mover_bytes"])
+        if total > PAGE_BYTES:
+            return max(i, 1)
+    return len(sizes)
+
+
+def _after(order: tuple[str, ...]) -> str:
+    """`order` past the last page's key `k0, k1, ...`, spelled as nested comparisons:
+    ClickHouse's primary index narrows on these, and reads the whole scope for a tuple
+    comparison."""
+    return _bound(order, "k", ">")
+
+
+def _bound(order: tuple[str, ...], prefix: str, op: str) -> str:
+    """`order` compared with the key `<prefix>0, <prefix>1, ...` by `op` (`>` or `<=`),
+    spelled as nested comparisons."""
+    strict = op.rstrip("=")
+    i = len(order) - 1
+    pred = f"{order[i]} {op} {{{prefix}{i}:{_KEY_TYPES[order[i]]}}}"
+    for i in range(len(order) - 2, -1, -1):
+        k = f"{{{prefix}{i}:{_KEY_TYPES[order[i]]}}}"
+        pred = f"({order[i]} {strict} {k} OR ({order[i]} = {k} AND {pred}))"
+    return pred
+
+
+# ---- the fingerprint --------------------------------------------------------------------
+
+
+# A recorded fingerprint not yet verified: written with the copy, made the fingerprint
+# once the copy verifies. Its partitions are read again and its scope counts as changed
+# until then, so a copy cut short or failing verification is copied again.
+PENDING = "pending:"
+
+
+@dataclass
+class Pass:
+    """One table's fingerprint pass: the partitions it read again, each with its part
+    set and every scope's fingerprint there, and the scopes that changed."""
+
+    parts: dict[str, str] = field(default_factory=dict)
+    scopes: dict[str, dict[Scope, str]] = field(default_factory=dict)
+    changed: set[Scope] = field(default_factory=set)
+    # Each scope's rows across every partition: counted now where recomputed, as
+    # recorded where skipped.
+    rows: dict[Scope, int] = field(default_factory=dict)
+    # The scopes holding a mover row in each recomputed partition.
+    held_by: dict[str, set[Scope]] = field(default_factory=dict)
+
+
+def row_count(fingerprint: str) -> int:
+    """The rows a fingerprint (`<form>:<count>:<keys>:<hash>`) counted."""
+    return int(fingerprint.split(":")[1])
+
+
+async def _part_sets(ch: Any, table: str, pin: ServerPin) -> dict[str, str]:
+    """Each partition's active part set. A lightweight update writes its patch parts
+    under a partition of their own, `patch-<hash>-<partition>`; they count in the data
+    partition's set, whose own parts it does not rename."""
+    rows = await _read(
+        ch,
+        pin,
+        "SELECT replaceRegexpOne(partition_id, '^patch-[0-9a-f]+-', '') AS partition, "
+        f"toString(cityHash64(arraySort(groupArray(name)))) AS parts, {_MOVER_ROW} "
+        "FROM system.parts WHERE database = currentDatabase() AND table = {t:String} AND active "
+        "GROUP BY partition",
+        "partition",
+        {"t": table},
+        settings=WHOLE_SETTINGS,
+    )
+    return {str(r["partition"]): str(r["parts"]) for r in rows}
+
+
+async def _partition_fingerprints(
+    ch: Any, table: str, partition: str, threads: int, pin: ServerPin
+) -> dict[Scope, str]:
+    spec = FINGERPRINTED[table]
+    # An org's unit groups by org alone; its scope's namespace is ''.
+    unit = "org" if spec.org_unit else "org, namespace"
+    rows = await _read(
+        ch,
+        pin,
+        f"SELECT {unit}, count() AS n, "
+        f"{f'uniqExact({spec.key})' if spec.key else '0'} AS u, "
+        # Hashed as one tuple: cityHash64 of a NULL argument is NULL, which `sum` skips.
+        f"toString(sum(cityHash64(tuple({spec.hashed})))) AS h, {_MOVER_ROW} "
+        f"FROM loom.{table}{' FINAL' if spec.final else ''} WHERE _partition_id = {{p:String}} "
+        f"GROUP BY {unit}",
+        unit,
+        {"p": partition, "threads": threads},
+    )
+    return {(r["org"], r.get("namespace", "")): f"{FORM}:{r['n']}:{r['u']}:{r['h']}" for r in rows}
+
+
+async def fingerprint_pass(ch: Any, table: str, threads: int, pin: ServerPin) -> Pass:
+    """The scopes of `table` whose fingerprint differs from the one recorded at their
+    last verified copy. A partition is skipped only when every row recorded there holds
+    a verified fingerprint in the current form at its current part set; one that left
+    ClickHouse changes every scope recorded in it."""
+    set_query_tag("authority.migrate.fingerprint")
+    mover_rows: dict[str, dict[Scope, tuple[str, str]]] = {}
+    # Every scope's rows of the table: past the pool's statement timeout at scale.
+    async with pg.dedicated() as conn:
+        rows = await conn.fetch(
+            "SELECT org, namespace, partition_id, fingerprint, parts "
+            "FROM loom.authority_mover_scopes WHERE source_table = $1",
+            table,
+        )
+    for r in rows:
+        mover_rows.setdefault(r["partition_id"], {})[(r["org"], r["namespace"])] = (
+            r["fingerprint"],
+            r["parts"],
+        )
+    out = Pass()
+    current = await _part_sets(ch, table, pin)
+    for partition in sorted(set(current) | set(mover_rows)):
+        before = mover_rows.get(partition, {})
+        parts = current.get(partition)
+        if (
+            parts is not None
+            and before
+            and all(p == parts and f.startswith(f"{FORM}:") for f, p in before.values())
+        ):
+            for scope, (fingerprint, _parts) in before.items():
+                out.rows[scope] = out.rows.get(scope, 0) + row_count(fingerprint)
+            continue
+        now = await _partition_fingerprints(ch, table, partition, threads, pin) if parts else {}
+        out.parts[partition] = parts or ""
+        out.scopes[partition] = now
+        out.held_by[partition] = set(before)
+        for scope, fingerprint in now.items():
+            out.rows[scope] = out.rows.get(scope, 0) + row_count(fingerprint)
+        for scope in set(now) | set(before):
+            if now.get(scope) != before.get(scope, (None, None))[0]:
+                out.changed.add(scope)
+    return out
+
+
+# ---- the copy ---------------------------------------------------------------------------
+
+
+def _sha_text(raw: Any) -> str:
+    """A `FixedString(64)` hash as text, without the NUL padding of a shorter value."""
+    text = raw.decode("ascii", "replace") if isinstance(raw, bytes) else str(raw or "")
+    return text.rstrip("\x00")
+
+
+def stored_row(ch_row: Mapping[str, Any]) -> dict[str, Any]:
+    """A `loom.memory` or `loom.memory_versions` row as the Postgres authority stores it:
+    the columns a writer sets, in their insert forms, encoded and sparse as a commit
+    stores them (`pg_memory.encode_row`, `sparse_row`)."""
+    missing = set(MEMORY_PERSISTED_COLS) - set(ch_row)
+    if missing:
+        raise RuntimeError(f"the ClickHouse row lacks {sorted(missing)}")
+    row = {c: ch_row[c] for c in MEMORY_PERSISTED_COLS}
+    row["content_sha256"] = _sha_text(row["content_sha256"])
+    # ClickHouse reads `Array(UUID)` as UUIDs; a writer's row holds their text.
+    row["conflict_with"] = [str(i) for i in row["conflict_with"] or []]
+    # A writer stores the value's own JSON text there for a dict value, else "{}".
+    value = str(row.get("value") or "")
+    row["value_json"] = value if isinstance(parse_memory_value(value), dict) else "{}"
+    return pg_memory.sparse_row(pg_memory.encode_row(row))
+
+
+def digest(record: Mapping[str, Any]) -> int:
+    """One copied row's hash in the canonical form the copy and the read-back share:
+    sorted-key JSON, a time as its UTC instant, a UUID as text."""
+
+    def plain(v: Any) -> Any:
+        if isinstance(v, datetime):
+            return (v if v.tzinfo else v.replace(tzinfo=UTC)).astimezone(UTC).isoformat()
+        return str(v) if isinstance(v, UUID) else v
+
+    text = json.dumps({k: plain(v) for k, v in record.items()}, sort_keys=True, default=str)
+    return int.from_bytes(hashlib.sha256(text.encode()).digest()[:16], "big")
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def committed_at(version: Any) -> datetime:
+    """A migrated write's commit time: its version, nanoseconds since the epoch."""
+    return _EPOCH + timedelta(microseconds=int(version) // 1000)
+
+
+def head(stored: Mapping[str, Any]) -> dict[str, Any]:
+    """The `loom.memory_current` row a merged head becomes, without its `seq`, which the
+    insert numbers among the scope's copied heads."""
+    return {
+        **{c: stored[c] for c in ("agent", "user_id", "session_id", "memory_key")},
+        "memory_id": str(stored["memory_id"]),
+        "version": int(stored["version"]),
+        "content_sha256": stored["content_sha256"],
+        "row": dict(stored),
+    }
+
+
+HEAD_COLUMNS = (
+    "agent",
+    "user_id",
+    "session_id",
+    "memory_key",
+    "memory_id",
+    "version",
+    "content_sha256",
+    "row",
+)
+# The copy's heads read from ClickHouse, in a table dropped at its commit, and the insert of
+# a page of them. Its text sorts by byte, so `SEQ_ORDER` numbers a recopy the same whatever
+# the database's default collation.
+_HEAD_TYPES = {"memory_id": "uuid", "version": "bigint", "row": "jsonb"}
+_BYTE_ORDERED_TEXT = 'text COLLATE "C"'
+_CREATE_STAGING = (
+    "CREATE TEMPORARY TABLE mover_heads ("
+    + ", ".join(f"{c} {_HEAD_TYPES.get(c, _BYTE_ORDERED_TEXT)}" for c in HEAD_COLUMNS)
+    + ") ON COMMIT DROP"
+)
+_STAGE_HEADS = (
+    "INSERT INTO mover_heads SELECT * FROM unnest("
+    + ", ".join(f"${i}::{_HEAD_TYPES.get(c, 'text')}[]" for i, c in enumerate(HEAD_COLUMNS, 1))
+    + ")"
+)
+# A scope's copied heads, numbered 1..n in `SEQ_ORDER`: by version, then by the columns that
+# tell two heads of one version apart, so a recopy numbers them the same. No reader
+# resolves a migrated seq: it need only be unique in its namespace and at or below the
+# namespace's floor, so a reader serves the key's versions from ClickHouse.
+SEQ_ORDER = "version, memory_id, agent, user_id, session_id, memory_key"
+_INSERT_HEADS = (
+    "INSERT INTO loom.memory_current (org, namespace, agent, user_id, session_id, memory_key, "
+    "memory_id, version, seq, content_sha256, row) "
+    "SELECT $1, $2, agent, user_id, session_id, memory_key, memory_id, version, "
+    f"row_number() OVER (ORDER BY {SEQ_ORDER}), content_sha256, row FROM mover_heads"
+)
+# The own version of each head of a page, by the head's identity and version, with its
+# memory id: a primary-key read of the heads' granules, not of the scope's versions.
+_HEAD_VERSIONS = (
+    f"SELECT {', '.join(VERSION_ORDER)}, memory_id, {_MOVER_ROW} "
+    "FROM loom.memory_versions FINAL WHERE org = {org:String} AND namespace = {ns:String} "
+    f"AND ({', '.join(VERSION_ORDER)}) IN "
+    "{keys:Array(Tuple(String, String, String, String, UInt64))}"
+)
+# The scope's versions, counted for the pass's progress, and the newest, whose time the
+# floor carries: read after the heads, so it is at least every copied head's. Not FINAL, as
+# folding a large scope's whole history in one statement outlasts the read deadline: a
+# version's duplicate rows share its sort key, so they only add to the count, and the rows
+# a lightweight delete removed stay masked.
+_SCOPE_VERSIONS = (
+    f"SELECT count() AS n, max(version) AS newest, {_MOVER_ROW} "
+    "FROM loom.memory_versions WHERE org = {org:String} AND namespace = {ns:String}"
+)
+# The scope's floor: the highest seq of its copied heads, and the newest version's time. The
+# journal holds no migrated version, and the floor says so: a reader serves a version at or
+# below a key's head from ClickHouse's history, and `loom reconcile` dates the scope's
+# migrated writes by the floor (`steps_pg.pg_written_after`).
+_WRITE_FLOOR = (
+    "INSERT INTO loom.memory_journal_floor (org, namespace, through_seq, through_committed_at) "
+    "VALUES ($1, $2, $3, $4)"
+)
+
+
+# How long a copy waits for a mutation to finish on its server.
+# not a setting: a wait of one command-line run, not of serving; a pass that gave up is rerun
+MUTATION_WAIT_S = 600.0
+# The usage fold's ALTER UPDATE where lightweight updates are off, as
+# `system.mutations.command` spells it: it sets only the recall counters, which no
+# fingerprint covers and no erasure removes content through, so it holds no pass back. Any
+# other mutation but the deleted-mask rewrite (`MASK_ONLY`) does. A span that carries values
+# holds no `=`, so no further assignment hides in one (a value holding `=` only holds a pass
+# back).
+_PICK = (
+    r"transform\(\(org, namespace, toString\(memory_id\)\), _CAST\([^=]*, "
+    r"'Array\(Tuple\(String, String, String\)\)'\), _CAST\([^=]*, 'Array\({t}\)'\), "
+    r"to{t}\(0\)\)"
+)
+_COUNT, _WHEN = _PICK.format(t="UInt32"), _PICK.format(t="DateTime")
+COUNTERS_ONLY = (
+    rf"^\(?UPDATE evidence_count = greatest\(evidence_count, {_COUNT}\), "
+    rf"recall_count = greatest\(recall_count, {_COUNT}\), "
+    rf"last_recalled_at = multiIf\({_WHEN} = toDateTime\(0\), last_recalled_at, "
+    rf"last_recalled_at IS NULL, {_WHEN}, greatest\(last_recalled_at, {_WHEN}\)\) WHERE "
+)
+# A deleted-mask rewrite (`APPLY DELETED MASK`), of a whole table as the compaction pass
+# runs it (`server/erasure/store/reclaim.py`) or of one partition: it drops only rows a
+# lightweight delete already hid from every read (`apply_deleted_mask` is on in
+# `WHOLE_SETTINGS`), so it holds no pass back. The delete itself is a mutation of its own
+# that does. `system.mutations` lists each command of an ALTER in a row of its own, so a row
+# that starts with the mask holds nothing else.
+MASK_ONLY = r"^\(?APPLY DELETED MASK"
+# not a setting: one run's pause between two reads of the pending mutations
+_MUTATION_POLL_S = 2.0
+
+
+async def pending_mutations(ch: Any, pin: ServerPin) -> dict[str, Any]:
+    """The mutations of a `WATCHED` table the server a pass reads has not applied (`n`,
+    one's `id` and last failure; not the usage fold's, `COUNTERS_ONLY`, nor a deleted-mask
+    rewrite, `MASK_ONLY`), and its replicas of one that are read-only or lost their Keeper
+    session (`degraded`): such a replica never loads a mutation an erasure, a redaction, a
+    privacy purge or an org deletion applied on another, so its rows may be ones that
+    mutation removed."""
+    row = await ch.query_one(
+        "SELECT count() AS n, any(mutation_id) AS id, any(latest_fail_reason) AS failed, "
+        "(SELECT count() FROM system.replicas WHERE database = currentDatabase() "
+        "AND table IN {t:Array(String)} AND (is_readonly OR is_session_expired)) AS degraded, "
+        "hostName() AS mover_host FROM system.mutations WHERE database = currentDatabase() "
+        "AND table IN {t:Array(String)} AND NOT is_done "
+        "AND NOT match(command, {c:String}) AND NOT match(command, {m:String}) "
+        f"SETTINGS {WHOLE_SETTINGS}",
+        params={"t": list(WATCHED), "c": COUNTERS_ONLY, "m": MASK_ONLY},
+    )
+    pin.check(row["mover_host"])
+    return dict(row)
+
+
+def _held_back(pending: Mapping[str, Any]) -> str:
+    """Why the server a pass reads may hold rows an erasure, a redaction, a privacy purge or
+    an org deletion removed, or '' if it holds none."""
+    if int(pending["degraded"]):
+        return f"its replica of {', '.join(WATCHED)} is read-only or lost its Keeper session"
+    if int(pending["n"]):
+        failed = f", failing with: {pending['failed']}" if pending["failed"] else ""
+        return f"mutation {pending['id']} of {', '.join(WATCHED)} is applying{failed}"
+    return ""
+
+
+async def wait_for_mutations(ch: Any, pin: ServerPin) -> None:
+    """Wait, before a pass copies, until the server it reads has applied every mutation of a
+    `WATCHED` table (a copied table or `loom.chunks`) but the usage fold's counter update
+    (`COUNTERS_ONLY`) and a deleted-mask rewrite (`MASK_ONLY`), and none of its replicas of
+    them is degraded (`_held_back`), so its copies are rarely `Deferred`."""
+    deadline = time.monotonic() + MUTATION_WAIT_S
+    while why := _held_back(await pending_mutations(ch, pin)):
+        if time.monotonic() > deadline:
+            raise Refused(
+                f"after {MUTATION_WAIT_S:.0f} s, the ClickHouse server this pass reads still "
+                f"waits: {why}; run the pass again once it is done (a stuck mutation can be "
+                "killed: KILL MUTATION)"
+            )
+        await asyncio.sleep(_MUTATION_POLL_S)
+
+
+class Torn(Exception):
+    """A scope's copy read a live head whose own version it did not read: copied again."""
+
+
+class Deferred(Exception):
+    """A mutation of a `WATCHED` table (a copied table or `loom.chunks`), other than the
+    usage fold's counter update and a deleted-mask rewrite, is applying on the server a
+    scope's copy, or an org's refusal copy, reads, or one of that server's replicas of them
+    is degraded. An erasure, a redaction, a privacy purge or an org's deletion on another
+    replica waits for its own mutation, then removes the rows from the copy, so the copy
+    must not read rows this server has not rewritten yet: the unit is left for the next
+    pass. A scope whose read-back failed after such a removal marked a mover row its copy
+    recorded is left for the next pass too (`_copy_verified`). `added` counts the refusals
+    an org's earlier tries added."""
+
+    def __init__(self, why: str, added: int = 0) -> None:
+        super().__init__(why)
+        self.added = added
+
+
+@dataclass
+class Copied:
+    """What a unit's copy stored from its ClickHouse read: each table's row count and the
+    sum of their `digest`s (`refusals` counts every key read and sent, `added` those
+    Postgres did not hold yet); the scope's versions it counted and the newest one's commit
+    time, which its floor holds (`versions`, `newest`); the rows it read and did not store:
+    per ClickHouse table, those holding text Postgres cannot store or a deleted head's key
+    it may not index (`skipped`), and the deleted document heads an erasure reached
+    (`left_out`); and the refusals it read with text Postgres cannot store in a column no
+    match reads, which it stored with that column as '-' where Postgres did not hold the
+    key yet (`replaced`)."""
+
+    heads: int = 0
+    head_digest: int = 0
+    versions: int = 0
+    newest: datetime | None = None
+    documents: int = 0
+    document_digest: int = 0
+    datasets: int = 0
+    dataset_digest: int = 0
+    refusals: int = 0
+    refusal_digest: int = 0
+    added: int = 0
+    skipped: Counter[str] = field(default_factory=Counter)
+    left_out: int = 0
+    replaced: int = 0
+
+    @property
+    def rows(self) -> int:
+        """The rows a pass's copy time is spent on, counted as `--status` counts a scope's
+        rows to predict it: those sent to Postgres and the scope's versions, among which
+        the copy reads its heads' own. An org's refusals are all sent again, those Postgres
+        holds included."""
+        return self.heads + self.versions + self.documents + self.datasets + self.refusals
+
+
+def _convert(scope: Scope, raw: Mapping[str, Any]) -> dict[str, Any]:
+    """`stored_row`, refused naming the scope and key for a value Postgres cannot store."""
+    try:
+        return stored_row(raw)
+    except ValidationError as e:
+        raise Refused(
+            f"scope {scope[0]}/{scope[1]}, key {raw.get('memory_key')!r} version "
+            f"{raw.get('version')}: {e}; correct or delete it under the ClickHouse authority"
+        ) from None
+
+
+# ---- documents, datasets and refusals ---------------------------------------------------
+
+_INT4 = 2**31 - 1  # a Postgres `integer`
+
+
+def _aware(value: Any) -> datetime:
+    """A ClickHouse time as an aware UTC datetime."""
+    at: datetime = value
+    return at if at.tzinfo else at.replace(tzinfo=UTC)
+
+
+def _naive(value: Any) -> datetime | None:
+    """A ClickHouse time as naive UTC, as a writer's row holds it."""
+    return None if value is None else _aware(value).astimezone(UTC).replace(tzinfo=None)
+
+
+def document_row(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """A `loom.documents` row read from ClickHouse as a writer builds it
+    (`build_document_row`): the id as text, the numbers as ints, times naive UTC."""
+    missing = set(DOCUMENT_COLUMNS) - set(raw)
+    if missing:
+        raise RuntimeError(f"the ClickHouse row lacks {sorted(missing)}")
+    row = {c: raw[c] for c in DOCUMENT_COLUMNS}
+    row["doc_id"] = str(row["doc_id"])
+    for c in ("version", "blob_size", "revision"):
+        row[c] = int(row[c] or 0)
+    for c in ("superseded_at", "ingested_at", "blob_erased_at"):
+        row[c] = _naive(row[c])
+    return row
+
+
+def storable_document(row: Mapping[str, Any]) -> bool:
+    """Whether Postgres can hold the document's head: its keys hold text it can store (the
+    Postgres authority keeps such a document headless), its revision fits, and, deleted, its
+    index texts are within `pg.KEY_MAX_BYTES`. A deleted head over it has no head either, as
+    the Postgres authority serves a source with no head from ClickHouse, where it is deleted
+    too; a live one goes to its insert, which refuses the pass when Postgres refuses it
+    (`_insert`)."""
+    try:
+        pg_documents.refuse_unstorable_keys(row)
+    except ValidationError:
+        return False
+    if row["superseded_at"] is not None and _over_bound((row["org"], row["namespace"]), row):
+        return False
+    return int(row["revision"]) <= _INT4
+
+
+def knowledge_head(row: Mapping[str, Any]) -> dict[str, Any]:
+    """The `loom.knowledge_heads` row a document becomes: the columns a commit writes
+    (`pg_documents.commit`), its commit time from its version, and no chunks recorded, so it
+    serves every chunk of its revision until its next write that inserts chunks
+    (`server/knowledge/domain/serving.py`)."""
+    return {
+        "source_uri": row["source_uri"],
+        "version": int(row["version"]),
+        "revision": int(row["revision"] or 0),
+        "deleted": row["superseded_at"] is not None,
+        "user_id": str(row["user_id"] or "-"),
+        "row": pg_documents.encode_row(row),
+        "committed_at": committed_at(row["version"]),
+        "chunks_revision": None,
+        "chunks_version": None,
+    }
+
+
+def erased_head(
+    row: Mapping[str, Any], erased_chunks: Set[str], ledger: Sequence[Mapping[str, Any]]
+) -> bool:
+    """Whether an erasure reached this deleted document head, which a Postgres-authority
+    erasure deletes: a chunk of its source was erased (`doc_superseded_at`), its original
+    was, it was stamped deleted after its version was written (a writer's tombstone takes
+    its time first), or an erasure in `ledger` covers it."""
+    if row["source_uri"] in erased_chunks or row["blob_erased_at"] is not None:
+        return True
+    if _aware(row["superseded_at"]) > _EPOCH + timedelta(seconds=int(row["version"]) // 10**9):
+        return True
+    return any(_covers(r, row) for r in ledger)
+
+
+def _covers(request: Mapping[str, Any], row: Mapping[str, Any]) -> bool:
+    """Whether the erasure `request` may have reached the document `row`: written before the
+    request finished, give or take the ledger's clock margin, and in its scope (a user's:
+    the user's own documents; another writer's version a purge stamps is stamped after its
+    version was written)."""
+    finished = request["completed_at"]
+    margin = timedelta(seconds=LEDGER_CLOCK_MARGIN_S)
+    if finished is not None and _aware(row["ingested_at"]) >= _aware(finished) + margin:
+        return False
+    if request["scope_type"] == "user_id":
+        return str(request["scope_value"]) == str(row["user_id"])
+    return may_cover(str(request["scope_type"]), str(request["scope_value"]), row["namespace"])
+
+
+# Each answers one row, even when nothing matches (`WHOLE_SETTINGS`), so an empty answer
+# names its server.
+_LEDGER = (
+    "SELECT groupArray(tuple(toString(scope_type), scope_value, completed_at)) AS requests, "
+    "hostName() AS mover_host FROM loom.erasure_requests FINAL WHERE org = {org:String} "
+    f"SETTINGS {_READ_SETTINGS}"
+)
+_ERASED_CHUNKS = (
+    "SELECT groupUniqArray(source_uri) AS uris, hostName() AS mover_host FROM loom.chunks "
+    "WHERE org = {org:String} AND namespace = {ns:String} AND source_uri IN {uris:Array(String)} "
+    f"AND doc_superseded_at IS NOT NULL SETTINGS {_READ_SETTINGS}"
+)
+# A document's bytes, for a page's bound: the length of every text column and list of texts
+# the page reads, which a test holds to the table's columns.
+_DOCUMENT_TEXT = (
+    "org",
+    "namespace",
+    "source_uri",
+    "title",
+    "content",
+    "metadata",
+    "content_sha256",
+    "blob_path",
+    "blob_content_type",
+    "original_filename",
+    "description",
+    "agent",
+    "user_id",
+    "session_id",
+    "actor",
+    "source_class",
+    "format",
+    "artifact_sha256",
+    "parser",
+    "coverage",
+    "ingestion_id",
+    "access_json",
+    "hidden_json",
+    "hidden_visible_by",
+    "protected_by",
+    "protected_channel",
+    "change_note",
+    "published_by",
+    "author_kind",
+    "evidence_class",
+    "derived_from_run",
+)
+_DOCUMENT_LISTS = ("tags", "hidden_visible", "hidden_reviewed", "input_namespaces", "reach_removed")
+_DOCUMENT_BYTES = " + ".join(
+    [f"length({c})" for c in _DOCUMENT_TEXT]
+    + [f"arraySum(arrayMap(t -> length(t), {c}))" for c in _DOCUMENT_LISTS]
+)
+
+KNOWLEDGE_HEAD_COLUMNS = (
+    "source_uri",
+    "version",
+    "revision",
+    "deleted",
+    "user_id",
+    "row",
+    "committed_at",
+    "chunks_revision",
+    "chunks_version",
+)
+# Each column's Postgres type, text when unnamed.
+_KNOWLEDGE_HEAD_TYPES = {
+    "version": "bigint",
+    "revision": "integer",
+    "deleted": "boolean",
+    "row": "jsonb",
+    "committed_at": "timestamptz",
+    "chunks_revision": "integer",
+    "chunks_version": "bigint",
+}
+DATASET_ORDER = ("source_uri", "dataset_id", "doc_version")
+KNOWLEDGE_DATASET_COLUMNS = (
+    "source_uri",
+    "doc_version",
+    "dataset_id",
+    "snapshot_id",
+    "version",
+    "user_id",
+    "row",
+)
+_KNOWLEDGE_DATASET_TYPES = {
+    "doc_version": "bigint",
+    "snapshot_id": "bigint",
+    "version": "bigint",
+    "row": "jsonb",
+}
+
+
+def _scope_insert(table: str, columns: tuple[str, ...], types: Mapping[str, str]) -> str:
+    """The insert of a page of a scope's rows, one array per column after the scope."""
+    arrays = ", ".join(f"${i}::{types.get(c, 'text')}[]" for i, c in enumerate(columns, 3))
+    return (
+        f"INSERT INTO loom.{table} (org, namespace, {', '.join(columns)}) "
+        f"SELECT $1, $2, * FROM unnest({arrays})"
+    )
+
+
+_INSERT_KNOWLEDGE_HEADS = _scope_insert(
+    "knowledge_heads", KNOWLEDGE_HEAD_COLUMNS, _KNOWLEDGE_HEAD_TYPES
+)
+_INSERT_KNOWLEDGE_DATASETS = _scope_insert(
+    "knowledge_datasets", KNOWLEDGE_DATASET_COLUMNS, _KNOWLEDGE_DATASET_TYPES
+)
+
+
+def _bytes(*texts: str) -> int:
+    return sum(len(t.encode()) for t in texts)
+
+
+def _over_bound(scope: Scope, row: Mapping[str, Any]) -> dict[str, tuple[int, str]]:
+    """The texts of a document or catalog row's indexes over `pg.KEY_MAX_BYTES`, the bound
+    within which an index entry holds them uncompressed, by index, each with its bytes and
+    what it holds: the scope with the address (and the dataset), and the org with the user
+    id."""
+    org, namespace = scope
+    uri, dataset = row["source_uri"], row.get("dataset_id", "")
+    key, user = _bytes(org, namespace, uri, dataset), _bytes(org, row["user_id"])
+    over = {}
+    if key > pg.KEY_MAX_BYTES:
+        over["key"] = (key, "address and dataset" if dataset else "address")
+    if user > pg.KEY_MAX_BYTES:
+        over["user"] = (user, "user id")
+    return over
+
+
+def overlong(scope: Scope, rows: list[dict[str, Any]]) -> list[str]:
+    """The addresses of the document or catalog rows `rows` with an index text over the
+    bound (`_over_bound`), each named once, with what each index's text over it holds and
+    the longest one's bytes. A row Postgres refuses as too long for an index has one; a row
+    that has one may fit, as Postgres compresses an entry before it judges its size."""
+    # By the whole address: two addresses alike in their first 100 characters are named
+    # apart, and a document's datasets and their versions, which its delete clears, once.
+    longest: dict[str, dict[str, tuple[int, str]]] = {}
+    for r in rows:
+        for index, (size, what) in _over_bound(scope, r).items():
+            by_index = longest.setdefault(r["source_uri"], {})
+            if size > by_index.get(index, (0, ""))[0]:
+                by_index[index] = (size, what)
+    named = []
+    for uri, by_index in longest.items():
+        said = [f"its {what}, {size:,} bytes of index text" for size, what in by_index.values()]
+        named.append(f"{uri[:100]!r} ({'; '.join(said)})")
+    return named
+
+
+def _too_long(where: str, e: Exception, what: str, named: list[str], then: str) -> Refused:
+    """The refusal of a pass whose insert Postgres refused as too long for an index: its
+    message alone, which names the index, without the hint that follows it."""
+    more = f" and {len(named) - 5} more" if len(named) > 5 else ""
+    among = f"; it is among {', '.join(named[:5])}{more}" if named else ""
+    return Refused(
+        f"{where}: {e.args[0]}; {what} is longer than a Postgres index entry holds{among}; {then}"
+    )
+
+
+async def _insert(
+    conn: Any, sql: str, scope: Scope, rows: list[dict[str, Any]], columns: tuple[str, ...]
+) -> int:
+    """Insert a page of the scope's document heads or catalog rows; the sum of their
+    `digest`s. A key longer than a Postgres index entry holds refuses the pass, naming the
+    scope and the addresses that can be it: under the Postgres authority every write of a
+    head's key fails, a delete included, as does a catalog row's next version (an approval
+    or an edit), and every pass would fail on it. A delete under the ClickHouse authority
+    clears it: it forgets the catalog rows of the version it retires, and the copy leaves
+    out the deleted head (`storable_document`)."""
+    import asyncpg
+
+    try:
+        await conn.execute(sql, *scope, *[[r[c] for r in rows] for c in columns])
+    except asyncpg.exceptions.ProgramLimitExceededError as e:
+        where = f"scope {scope[0]}/{scope[1]}"
+        then = (
+            "to keep the document, add it first at another address with a key that fits, as "
+            "another user where its user id is named; then change or remove a source that "
+            "writes it at the refused address, or leave its path out of a repository that "
+            "writes it (a line of its ignore file, `.loomignore` by default, or its documents "
+            "globs: `code.repo.set_documents`), and delete it there under the ClickHouse "
+            "authority once no legal hold keeps it"
+        )
+        raise _too_long(where, e, "a document's key", overlong(scope, rows), then) from None
+    return sum(digest(r) for r in rows)
+
+
+async def _erased_chunks(
+    ch: Any, scope: Scope, uris: list[str], threads: int, pin: ServerPin
+) -> set[str]:
+    """Which of `uris` have a stamped chunk, read in lists that fit a parameter's field: a
+    page's deleted addresses have no bound on their length."""
+    reached: set[str] = set()
+    for part in ch_params.chunks(uris):
+        (row,) = await ch.query_all(
+            _ERASED_CHUNKS,
+            params={"org": scope[0], "ns": scope[1], "uris": part, "threads": threads},
+        )
+        pin.check(row["mover_host"])
+        reached.update(str(u) for u in row["uris"])
+    return reached
+
+
+async def _ledger(ch: Any, org: str, threads: int, pin: ServerPin) -> list[dict[str, Any]]:
+    """The org's erasures ClickHouse still lists, finished or not."""
+    (row,) = await ch.query_all(_LEDGER, params={"org": org, "threads": threads})
+    pin.check(row["mover_host"])
+    return [
+        {"scope_type": t, "scope_value": v, "completed_at": done} for t, v, done in row["requests"]
+    ]
+
+
+async def _copy_documents(
+    ch: Any, conn: Any, scope: Scope, threads: int, pin: ServerPin, out: Copied
+) -> None:
+    """The scope's document heads, from `loom.documents FINAL`, into the transaction."""
+    ledger: list[dict[str, Any]] | None = None
+    async for page in _pages(
+        ch,
+        "documents",
+        scope,
+        ("source_uri",),
+        threads,
+        pin,
+        select=", ".join(DOCUMENT_COLUMNS),
+        size=_DOCUMENT_BYTES,
+    ):
+        rows = [r for r in map(document_row, page) if storable_document(r)]
+        out.skipped["documents"] += len(page) - len(rows)
+        deleted = [str(r["source_uri"]) for r in rows if r["superseded_at"] is not None]
+        reached: set[str] = set()
+        if deleted:
+            if ledger is None:
+                ledger = await _ledger(ch, scope[0], threads, pin)
+            reached = await _erased_chunks(ch, scope, deleted, threads, pin)
+        heads = []
+        for r in rows:
+            if r["superseded_at"] is not None and erased_head(r, reached, ledger or []):
+                out.left_out += 1
+            else:
+                heads.append(knowledge_head(r))
+        if heads:
+            out.document_digest += await _insert(
+                conn, _INSERT_KNOWLEDGE_HEADS, scope, heads, KNOWLEDGE_HEAD_COLUMNS
+            )
+            out.documents += len(heads)
+
+
+# The catalog's numeric columns, as a writer's row holds them.
+_DATASET_INTS = (
+    "doc_version",
+    "snapshot_id",
+    "revision",
+    "position",
+    "row_start",
+    "row_end",
+    "row_count",
+    "rejected_rows",
+    "version",
+)
+
+
+def dataset_row(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """A `loom.datasets` row read from ClickHouse as a writer builds it
+    (`datasets.dataset_row`): numbers as ints, times naive UTC."""
+    missing = set(datasets.DATASET_COLUMNS) - set(raw)
+    if missing:
+        raise RuntimeError(f"the ClickHouse row lacks {sorted(missing)}")
+    row = {c: raw[c] for c in datasets.DATASET_COLUMNS}
+    for c in _DATASET_INTS:
+        row[c] = int(row[c])
+    for c in pg_datasets.TIME_COLUMNS:
+        row[c] = _naive(row[c])
+    return row
+
+
+def knowledge_dataset(row: Mapping[str, Any]) -> dict[str, Any]:
+    """The `loom.knowledge_datasets` row a catalog row becomes, as `pg_datasets.upsert`
+    writes it."""
+    return {
+        **{c: row[c] for c in KNOWLEDGE_DATASET_COLUMNS if c != "row"},
+        "row": pg_datasets.encode_row(dict(row)),
+    }
+
+
+async def _copy_datasets(
+    ch: Any, conn: Any, scope: Scope, threads: int, pin: ServerPin, out: Copied
+) -> None:
+    """The scope's catalog rows, from `loom.datasets FINAL`, into the transaction."""
+    async for page in _pages(
+        ch, "datasets", scope, DATASET_ORDER, threads, pin, select=datasets.PROJECTION
+    ):
+        rows = [knowledge_dataset(r) for r in map(dataset_row, page) if pg_datasets.storable(r)]
+        out.skipped["datasets"] += len(page) - len(rows)
+        if rows:
+            out.dataset_digest += await _insert(
+                conn, _INSERT_KNOWLEDGE_DATASETS, scope, rows, KNOWLEDGE_DATASET_COLUMNS
+            )
+            out.datasets += len(rows)
+
+
+# A refusal's Postgres key after its org, ClickHouse's sort key too.
+REFUSAL_KEY = ("scope_kind", "scope_value", "user_id", "kind", "units", "digest")
+# Its text columns outside the key, which a match never reads.
+_REFUSAL_TEXT = ("namespace", "agent", "session_id", "actor", "source_class")
+_REFUSAL_TYPES = {"units": "integer", "created_at": "timestamptz"}
+# One row per key: the earliest, ties broken by the other columns, so a copy taken again
+# picks the same one.
+_REFUSAL_ORDER = ", ".join(
+    (*REFUSAL_KEY, "created_at", "namespace", "agent", "session_id", "actor", "source_class")
+)
+# Insert-only: a key the copy holds keeps its row, as a Postgres-authority write does.
+_INSERT_REFUSALS = (
+    f"INSERT INTO loom.memory_refusals ({', '.join(REFUSAL_COLUMNS)}) SELECT * FROM unnest("
+    + ", ".join(
+        f"${i}::{_REFUSAL_TYPES.get(c, 'text')}[]" for i, c in enumerate(REFUSAL_COLUMNS, 1)
+    )
+    + ") ON CONFLICT DO NOTHING"
+)
+
+
+def refusal(raw: Mapping[str, Any]) -> tuple[dict[str, Any] | None, bool]:
+    """The `loom.memory_refusals` row a ClickHouse refusal becomes, and whether a text
+    column outside its key was stored as '-' (Postgres cannot store it, and no match reads
+    it); None for a key Postgres cannot store, which no write it accepts can match."""
+    row = {c: raw[c] for c in REFUSAL_COLUMNS}
+    row["digest"] = _sha_text(row["digest"])
+    row["units"] = int(row["units"])
+    if pg.unstorable([str(row[c]) for c in REFUSAL_KEY if c != "units"]) or row["units"] > _INT4:
+        return None, False
+    replaced = False
+    for c in _REFUSAL_TEXT:
+        if pg.unstorable(row[c]):
+            row[c], replaced = "-", True
+    row["created_at"] = _aware(row["created_at"])
+    return row, replaced
+
+
+def refusal_key(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {c: row[c] for c in ("org", *REFUSAL_KEY)}
+
+
+async def _refusal_pages(
+    ch: Any, org: str, threads: int, pin: ServerPin
+) -> AsyncIterator[list[dict[str, Any]]]:
+    """The org's refusals, one per Postgres key in key order, a page at a time."""
+    params: dict[str, Any] = {"org": org, "limit": PAGE_ROWS, "threads": threads}
+    after = ""
+    while True:
+        sql = (
+            f"SELECT {', '.join(REFUSAL_COLUMNS)}, {_MOVER_ROW} FROM loom.memory_refusals "
+            f"WHERE org = {{org:String}}{after} ORDER BY {_REFUSAL_ORDER} "
+            f"LIMIT 1 BY {', '.join(REFUSAL_KEY)} LIMIT {{limit:UInt32}}"
+        )
+        page = await _read(ch, pin, sql, _REFUSAL_ORDER, params)
+        if not page:
+            return
+        yield page
+        if len(page) < PAGE_ROWS:
+            return
+        for i, k in enumerate(REFUSAL_KEY):
+            params[f"k{i}"] = _sha_text(page[-1][k]) if k == "digest" else page[-1][k]
+        after = f" AND {_after(REFUSAL_KEY)}"
+
+
+# A copy's idle-in-transaction bound: twice one ClickHouse read with its retries
+# (`pg.idle_across_ch_read_ms`), the margin covering the conversion of a page.
+_IDLE_BOUND = "SET LOCAL idle_in_transaction_session_timeout = {ms}"
+
+
+class _Touching:
+    """The ClickHouse client of a copy whose Postgres transaction stays open across its
+    reads: a statement on `conn` follows each read, so the transaction is never idle across
+    more than one, however many pages store nothing."""
+
+    def __init__(self, ch: Any, conn: Any) -> None:
+        self._ch, self._conn = ch, conn
+
+    async def query_all(self, sql: str, **kwargs: Any) -> Any:
+        rows = await self._ch.query_all(sql, **kwargs)
+        await self._conn.execute("SELECT 1")
+        return rows
+
+    async def query_one(self, sql: str, **kwargs: Any) -> Any:
+        row = await self._ch.query_one(sql, **kwargs)
+        await self._conn.execute("SELECT 1")
+        return row
+
+
+async def _record_pending(conn: Any, scope: Scope, recorded: Mapping[tuple[str, str], str]) -> None:
+    """The unit's mover rows of the recomputed partitions, pending its verification."""
+    await conn.execute(
+        "DELETE FROM loom.authority_mover_scopes WHERE org = $1 AND namespace = $2 "
+        "AND (source_table, partition_id) IN (SELECT * FROM unnest($3::text[], $4::text[]))",
+        *scope,
+        [t for t, _p in recorded],
+        [p for _t, p in recorded],
+    )
+    await conn.execute(
+        "INSERT INTO loom.authority_mover_scopes "
+        "(org, namespace, source_table, partition_id, fingerprint, parts) "
+        "SELECT $1, $2, t, p, $5 || f, '' FROM unnest($3::text[], $4::text[], $6::text[]) "
+        "AS k(t, p, f)",
+        *scope,
+        [t for t, _p in recorded],
+        [p for _t, p in recorded],
+        PENDING,
+        list(recorded.values()),
+    )
+
+
+def _erased(stored_head: Mapping[str, Any]) -> bool:
+    """An erased memory: the erasure tombstoned its head in place and deleted the head's
+    version (a summary quoting the user may keep older ones). A Postgres-authority erasure
+    deletes such a head, so the copy leaves it out; a live head without its version is a
+    torn read."""
+    return stored_head["row"].get("tombstoned_at") is not None
+
+
+async def _own_versions(
+    ch: Any, scope: Scope, heads: list[dict[str, Any]], threads: int, pin: ServerPin
+) -> dict[tuple[Any, ...], str]:
+    """The memory id of each of `heads`' own version that ClickHouse holds, by the head's
+    identity and version, read in lists that fit a parameter's field."""
+    found: dict[tuple[Any, ...], str] = {}
+    keys = [tuple(h[c] for c in VERSION_ORDER) for h in heads]
+    for part in ch_params.chunks(keys):
+        params = {"org": scope[0], "ns": scope[1], "keys": part, "threads": threads}
+        for r in await _read(ch, pin, _HEAD_VERSIONS, ", ".join(VERSION_ORDER), params):
+            key = (*(r[c] for c in HEAD_ORDER), int(r["version"]))
+            found[key] = str(r["memory_id"])
+    return found
+
+
+async def _copy_memory(
+    ch: Any, conn: Any, scope: Scope, threads: int, pin: ServerPin, out: Copied
+) -> None:
+    """The scope's memory heads, from `loom.memory FINAL`, and its journal floor, into the
+    transaction. Each page of heads is read before their own versions: on the server that
+    took a write, its version lands with its head (`loom.memory_versions_mv`), so a live
+    head whose own version, of its memory id, is not read is a torn read (`Torn`)."""
+    org, namespace = scope
+    await conn.execute(_CREATE_STAGING)
+    totals = await _scope_totals(ch, scope, threads)
+    async for page in _pages(ch, "memory", scope, HEAD_ORDER, threads, pin):
+        heads = [head(_convert(scope, raw)) for raw in _counted(page, totals)]
+        own = await _own_versions(ch, scope, heads, threads, pin)
+        batch, torn = [], []
+        for h in heads:
+            if own.get(tuple(h[c] for c in VERSION_ORDER)) == h["memory_id"]:
+                batch.append(h)
+            elif not _erased(h):
+                torn.append(h["memory_key"])
+        if torn:
+            raise Torn(f"heads read without their version, keys {sorted(torn)[:3]}")
+        if batch:
+            await conn.execute(_STAGE_HEADS, *[[h[c] for h in batch] for c in HEAD_COLUMNS])
+            out.head_digest += sum(digest(h) for h in batch)
+            out.heads += len(batch)
+    await conn.execute(_INSERT_HEADS, org, namespace)
+    (versions,) = await _read(
+        ch, pin, _SCOPE_VERSIONS, "n", {"org": org, "ns": namespace, "threads": threads}
+    )
+    out.versions = int(versions["n"])
+    if out.versions:
+        out.newest = committed_at(versions["newest"])
+        await conn.execute(_WRITE_FLOOR, org, namespace, out.heads, out.newest)
+
+
+async def copy_scope(
+    ch: Any,
+    scope: Scope,
+    fingerprints_read: Mapping[tuple[str, str], str],
+    threads: int,
+    pin: ServerPin,
+) -> Copied:
+    """Replace the scope's memory heads and journal floor, document heads and catalog rows
+    in Postgres with ClickHouse's, in one transaction, with its mover rows pending:
+    `fingerprints_read` maps each recomputed (table, partition) to this scope's fingerprint
+    there, read before this copy (empty where the scope has no rows there now). Raises
+    `Torn`, having written nothing, when a live head's own version was not read
+    (`_copy_memory`), and `Deferred` when the server could hold rows an erasure, a
+    redaction, a privacy purge or an org's deletion removed (`_held_back`)."""
+    org, namespace = scope
+    out = Copied()
+    set_query_tag("authority.migrate.copy")
+    # A connection without the pool's statement timeout: one statement covers the scope. The
+    # transaction stays open across the ClickHouse reads (`_Touching`); a mover that stops
+    # mid-copy releases the org's lock, which removals from the copy wait on, once its idle
+    # timeout has passed.
+    async with pg.dedicated() as conn, conn.transaction():
+        await conn.execute(_IDLE_BOUND.format(ms=2 * pg.idle_across_ch_read_ms()))
+        # Held to the commit: a removal from the copy waits for this copy, which may have
+        # read ClickHouse before the removal's own deletes ran (`authority_copy`).
+        await authority_copy.lock_org(conn, org)
+        # Under the lock: a removal that ran before it found the copy's rows gone or not yet
+        # copied, and one after it waits for this copy's commit.
+        if why := _held_back(await pending_mutations(ch, pin)):
+            raise Deferred(why)
+        ch = _Touching(ch, conn)
+        # The delete scan does not follow a loop over a tuple built at import: a test holds
+        # the path's tables to the ones deleted here.
+        with governance_journal.not_journalled("authority.move"):
+            for table in authority_copy.SCOPE_TABLES:
+                await conn.execute(
+                    f"DELETE FROM loom.{table} WHERE org = $1 AND namespace = $2", org, namespace
+                )
+        await authority_copy.forget_summaries(conn, org, [namespace])
+        await _copy_memory(ch, conn, scope, threads, pin, out)
+        await _copy_documents(ch, conn, scope, threads, pin, out)
+        await _copy_datasets(ch, conn, scope, threads, pin, out)
+        await _record_pending(conn, scope, fingerprints_read)
+    return out
+
+
+# Why a refusal Postgres cannot index stops the move: skipped, a write it refuses passes.
+_KEPT = (
+    "the Postgres authority cannot keep it, and only the org's deletion removes a refusal, so "
+    "the deployment stays on the ClickHouse authority while it stands"
+)
+
+
+def overlong_refusals(org: str, rows: list[dict[str, Any]]) -> list[str]:
+    """The refusals whose key text, which holds the text of every index of the table, is
+    over `pg.KEY_MAX_BYTES`, named once for each scope and user with the bytes of the
+    longest: a value's refusals of each kind share them."""
+    longest: dict[tuple[str, str, str], int] = {}
+    for r in rows:
+        size = _bytes(org, *(str(r[c]) for c in REFUSAL_KEY if c != "units"))
+        if size > pg.KEY_MAX_BYTES:
+            key = (str(r["scope_kind"]), str(r["scope_value"]), str(r["user_id"]))
+            longest[key] = max(size, longest.get(key, 0))
+    return [
+        f"{scope_kind} {scope[:100]!r} of user {user[:100]!r} ({size:,} bytes of index text)"
+        for (scope_kind, scope, user), size in longest.items()
+    ]
+
+
+async def copy_refusals(
+    ch: Any, org: str, recorded: Mapping[tuple[str, str], str], threads: int, pin: ServerPin
+) -> Copied:
+    """Add the org's refusals Postgres does not hold yet, one per key, in one transaction,
+    with its mover rows (namespace '') pending. Only the org's deletion deletes a refusal,
+    and it deletes the org's from the copy too, so a key the copy holds keeps its row. Under
+    the org's lock, as that deletion's removal takes it: a copy that read the refusals
+    before the deletion commits before the removal, and one after it is `Deferred` while its
+    server still applies the deletion."""
+    import asyncpg
+
+    out = Copied()
+    set_query_tag("authority.migrate.copy")
+    async with pg.dedicated() as conn, conn.transaction():
+        # As in `copy_scope`: the bound ends the transaction when a mover stops mid-copy.
+        await conn.execute(_IDLE_BOUND.format(ms=2 * pg.idle_across_ch_read_ms()))
+        await authority_copy.lock_org(conn, org)
+        ch = _Touching(ch, conn)
+        if why := _held_back(await pending_mutations(ch, pin)):
+            raise Deferred(why)
+        async for page in _refusal_pages(ch, org, threads, pin):
+            rows = []
+            for raw in page:
+                row, replaced = refusal(raw)
+                if row is not None:
+                    rows.append(row)
+                    out.replaced += replaced
+            out.skipped["memory_refusals"] += len(page) - len(rows)
+            if rows:
+                try:
+                    status = await conn.execute(
+                        _INSERT_REFUSALS, *[[r[c] for r in rows] for c in REFUSAL_COLUMNS]
+                    )
+                    # Within a scope and user, `kind` sorts 'anchored' before 'literal', so
+                    # a literal's mark is in its page or already in the table.
+                    await refusals.hint_unmarked(conn, rows)
+                except asyncpg.exceptions.ProgramLimitExceededError as e:
+                    named = overlong_refusals(org, rows)
+                    raise _too_long(f"org {org}", e, "a refusal's key", named, _KEPT) from None
+                out.added += int(status.split()[-1])  # "INSERT 0 <rows>"
+                out.refusals += len(rows)
+                out.refusal_digest += sum(digest(refusal_key(r)) for r in rows)
+        await _record_pending(conn, (org, ""), recorded)
+    return out
+
+
+async def _read_back_digest(conn: Any, sql: str, scope: Sequence[str]) -> tuple[int, int]:
+    n = total = 0
+    async for r in conn.cursor(sql, *scope, prefetch=PAGE_ROWS):
+        n += 1
+        total += digest(dict(r))
+    return n, total
+
+
+def _floor_text(floor: tuple[int, datetime] | None) -> str:
+    return "none" if floor is None else f"seq {floor[0]} at {floor[1].isoformat()}"
+
+
+async def verify_scope(scope: Scope, copied: Copied) -> list[str]:
+    """What the Postgres copy of `scope` gets wrong, read back after its commit a page at a
+    time: the rows hash as the ones the copy stored, the floor is the one it wrote, no head
+    is numbered above the floor, and no delivery is owed."""
+    org, namespace = scope
+    problems: list[str] = []
+    where = "WHERE org = $1 AND namespace = $2"
+    async with pg.dedicated() as conn, conn.transaction():
+        floor = await conn.fetchrow(
+            f"SELECT through_seq, through_committed_at FROM loom.memory_journal_floor {where}",
+            org,
+            namespace,
+        )
+        heads = await _read_back_digest(
+            conn, f"SELECT {', '.join(HEAD_COLUMNS)} FROM loom.memory_current {where}", scope
+        )
+        documents = await _read_back_digest(
+            conn,
+            f"SELECT {', '.join(KNOWLEDGE_HEAD_COLUMNS)} FROM loom.knowledge_heads {where}",
+            scope,
+        )
+        catalog = await _read_back_digest(
+            conn,
+            f"SELECT {', '.join(KNOWLEDGE_DATASET_COLUMNS)} FROM loom.knowledge_datasets {where}",
+            scope,
+        )
+        above = await conn.fetchval(
+            f"SELECT count(*) FROM loom.memory_current {where} AND seq > $3",
+            org,
+            namespace,
+            floor["through_seq"] if floor else 0,
+        )
+        owed = await conn.fetchval(
+            f"SELECT 1 FROM loom.memory_deliveries {where} UNION ALL "
+            f"SELECT 1 FROM loom.knowledge_deliveries {where} LIMIT 1",
+            org,
+            namespace,
+        )
+    for name, got, want in (
+        ("heads", heads, (copied.heads, copied.head_digest)),
+        ("document heads", documents, (copied.documents, copied.document_digest)),
+        ("catalog rows", catalog, (copied.datasets, copied.dataset_digest)),
+    ):
+        if got != want:
+            problems.append(f"{got[0]} {name} read back, {want[0]} copied, or their hashes differ")
+    held = (int(floor["through_seq"]), floor["through_committed_at"]) if floor else None
+    wrote = (copied.heads, copied.newest) if copied.newest else None
+    if held != wrote:
+        problems.append(f"the floor holds {_floor_text(held)}, the copy wrote {_floor_text(wrote)}")
+    if above:
+        problems.append(f"{above} heads are numbered above the floor")
+    if owed:
+        problems.append("a delivery is owed")
+    return problems
+
+
+async def verify_refusals(org: str, copied: Copied) -> list[str]:
+    """What the copy of the org's refusals gets wrong: the keys Postgres holds are the ones
+    the copy read. The copy only adds, so a key Postgres holds that the read lacks is one
+    the server this pass read has not fetched yet, or one of a deleted org whose removal
+    from the copy has not run yet."""
+    async with pg.dedicated() as conn, conn.transaction():
+        held = await _read_back_digest(
+            conn,
+            f"SELECT {', '.join(('org', *REFUSAL_KEY))} FROM loom.memory_refusals "
+            "WHERE org = $1 AND kind <> 'unmarked'",
+            (org,),
+        )
+    if held != (copied.refusals, copied.refusal_digest):
+        return [
+            f"the copy holds {held[0]} refusal keys and ClickHouse {copied.refusals} storable "
+            "ones, or their hashes differ"
+        ]
+    return []
+
+
+async def _verified(scope: Scope) -> None:
+    """The unit's pending mover rows become its fingerprints, and a pending empty one, a
+    partition the unit left, goes. Under the org's lock, as a removal from the copy marks
+    the same rows (an erasure's, a redaction's or a privacy purge's a scope's, the org's
+    deletion every one): without it the two can deadlock."""
+    async with pg.dedicated() as conn, conn.transaction():
+        await authority_copy.lock_org(conn, scope[0])
+        await conn.execute(
+            "DELETE FROM loom.authority_mover_scopes WHERE org = $1 AND namespace = $2 "
+            "AND fingerprint = $3",
+            *scope,
+            PENDING,
+        )
+        await conn.execute(
+            "UPDATE loom.authority_mover_scopes SET fingerprint = substr(fingerprint, $4), "
+            "verified_at = now() WHERE org = $1 AND namespace = $2 AND fingerprint LIKE $3",
+            *scope,
+            PENDING + "%",
+            len(PENDING) + 1,
+        )
+
+
+# ---- a pass -----------------------------------------------------------------------------
+
+
+@dataclass
+class Report:
+    """One pass: the units that changed in each table, the scopes and orgs copied, the rows
+    they sent and the refusals Postgres did not hold yet, the scopes and orgs left for the
+    next pass, the orgs whose name Postgres cannot store, what the copies read and did not
+    store (`Copied`), how long the pass took and how long its copies and verifications took.
+    """
+
+    changed: dict[str, int] = field(default_factory=dict)
+    scopes: int = 0
+    orgs: int = 0
+    deferred: int = 0
+    unstorable_orgs: int = 0
+    rows: int = 0
+    added: int = 0
+    skipped: Counter[str] = field(default_factory=Counter)
+    left_out: int = 0
+    replaced: int = 0
+    seconds: float = 0.0
+    copy_seconds: float = 0.0
+
+    @property
+    def rate(self) -> float:
+        """Rows sent and verified per second of copying."""
+        return self.rows / self.copy_seconds if self.copy_seconds else 0.0
+
+    def add(self, copied: Copied) -> None:
+        self.rows += copied.rows
+        self.added += copied.added
+        self.skipped.update(copied.skipped)
+        self.left_out += copied.left_out
+        self.replaced += copied.replaced
+
+
+# The default deadline of a pass's fingerprint reads (`--fingerprint-timeout`). One read
+# covers a whole partition: 20 million rows take about 6 s at 4 threads.
+# not a setting: the default of the deadline `--fingerprint-timeout` sets
+FINGERPRINT_TIMEOUT_S = 3600.0
+
+
+async def fingerprints(
+    ch: Any, threads: int, pin: ServerPin, timeout_s: float = FINGERPRINT_TIMEOUT_S
+) -> dict[str, Pass]:
+    """Every table's `fingerprint_pass`, each read under `timeout_s` instead of the read
+    class's deadline. No Postgres transaction is open while they run."""
+    with statement_timeout(timeout_s):
+        return {table: await fingerprint_pass(ch, table, threads, pin) for table in FINGERPRINTED}
+
+
+def _fingerprints_for(
+    unit: Scope, passes: Mapping[str, Pass], tables: Sequence[str] = SCOPE_SOURCES
+) -> dict[tuple[str, str], str]:
+    """The unit's fingerprint in each recomputed partition of its `tables` it holds rows or
+    a mover row in: empty where it has no rows there now."""
+    return {
+        (table, partition): now.get(unit, "")
+        for table, p in passes.items()
+        if table in tables
+        for partition, now in p.scopes.items()
+        if unit in now or unit in p.held_by.get(partition, set())
+    }
+
+
+def _changed(passes: Mapping[str, Pass], tables: Sequence[str]) -> set[Scope]:
+    return set().union(*(p.changed for t, p in passes.items() if t in tables))
+
+
+def _units(passes: Mapping[str, Pass]) -> tuple[set[Scope], set[Scope], set[Scope]]:
+    """The changed scopes, the changed orgs a pass copies the refusals of, and the changed
+    orgs whose name Postgres cannot store. Such an org has no refusal under the Postgres
+    authority either, as a refusal key holding such text, and gets no mover row: it reads
+    changed whenever a pass reads its refusals again, and is never copied."""
+    orgs = _changed(passes, ORG_SOURCES)
+    unstorable = {u for u in orgs if pg.unstorable(u)}
+    return _changed(passes, SCOPE_SOURCES), orgs - unstorable, unstorable
+
+
+def _changed_counts(passes: Mapping[str, Pass], unstorable: set[Scope]) -> dict[str, int]:
+    """Each table's changed units, but the orgs whose name Postgres cannot store."""
+    return {t: len(p.changed - unstorable) for t, p in passes.items()}
+
+
+async def _settle_parts(passes: Mapping[str, Pass], left: Set[tuple[str, str]]) -> None:
+    """Record the part set each recomputed partition was read at, so the next pass skips the
+    partitions nothing changed in since, but those in `left`, where a unit the pass left for
+    the next one holds rows or a mover row: its rows there may be held by no mover row or
+    under an older copy's verified fingerprint, which a recorded part set would let the next
+    pass skip. One org at a time, under its lock, as a removal from the copy (an erasure's,
+    a redaction's, a privacy purge's or an org deletion's) marks the same rows: without it
+    the two can deadlock."""
+    read = [
+        (t, partition, parts)
+        for t, p in passes.items()
+        for partition, parts in p.parts.items()
+        if (t, partition) not in left
+    ]
+    if not read:
+        return
+    tables, partitions, part_sets = (list(c) for c in zip(*read, strict=True))
+    async with pg.dedicated() as conn:
+        orgs = await conn.fetch(
+            "SELECT DISTINCT org FROM loom.authority_mover_scopes "
+            "WHERE (source_table, partition_id) IN "
+            "(SELECT * FROM unnest($1::text[], $2::text[]))",
+            tables,
+            partitions,
+        )
+        for org in sorted(r["org"] for r in orgs):
+            async with conn.transaction():
+                await authority_copy.lock_org(conn, org)
+                await conn.execute(
+                    "UPDATE loom.authority_mover_scopes s SET parts = v.parts "
+                    "FROM unnest($2::text[], $3::text[], $4::text[]) AS v(t, p, parts) "
+                    "WHERE s.org = $1 AND s.source_table = v.t AND s.partition_id = v.p "
+                    "AND s.parts <> v.parts",
+                    org,
+                    tables,
+                    partitions,
+                    part_sets,
+                )
+
+
+async def _forgotten(scope: Scope, recorded: Mapping[tuple[str, str], str]) -> bool:
+    """Whether a removal from the copy marked one of the mover rows the scope's copy
+    recorded pending (`recorded`'s partitions). The copy rewrote those under the org's lock,
+    so only a removal after its commit can have marked them; a mark a removal before it left
+    on another partition is not this copy's."""
+    async with pg.dedicated() as conn:
+        return bool(
+            await conn.fetchval(
+                "SELECT 1 FROM loom.authority_mover_scopes WHERE org = $1 AND namespace = $2 "
+                "AND fingerprint = $3 AND (source_table, partition_id) IN "
+                "(SELECT * FROM unnest($4::text[], $5::text[])) LIMIT 1",
+                *scope,
+                authority_copy.FORGOTTEN,
+                [t for t, _p in recorded],
+                [p for _t, p in recorded],
+            )
+        )
+
+
+async def _copy_verified(
+    ch: Any, scope: Scope, passes: Mapping[str, Pass], threads: int, pin: ServerPin
+) -> Copied:
+    """Copy and verify the scope, again after a failure; `VERIFY_TRIES` failures in a row
+    stop the run, the scope's mover rows pending, or as they were when no copy committed. A
+    torn read waits `TORN_WAIT_S` before the next try: on a replica that did not take the
+    insert, a head's part can arrive before its version's. A failed read-back after a
+    removal from the copy marked a mover row the copy recorded (`authority_copy.FORGOTTEN`)
+    raises `Deferred`: that removal, not the copy, emptied the scope, and the mark has the
+    next pass copy it again."""
+    problems: list[str] = []
+    recorded = _fingerprints_for(scope, passes)
+    for attempt in range(VERIFY_TRIES):
+        try:
+            copied = await copy_scope(ch, scope, recorded, threads, pin)
+            problems = await verify_scope(scope, copied)
+        except Torn as e:
+            problems = [str(e)]
+            torn = True
+        else:
+            torn = False
+        if not problems:
+            await _verified(scope)
+            return copied
+        if not torn and await _forgotten(scope, recorded):
+            raise Deferred(
+                "a removal from the copy ran before its read-back: " + "; ".join(problems)
+            )
+        log.warning("scope %s/%s failed verification (%s)", *scope, "; ".join(problems))
+        if torn and attempt < VERIFY_TRIES - 1:
+            await asyncio.sleep(TORN_WAIT_S)
+    raise Refused(
+        f"scope {scope[0]}/{scope[1]} failed verification {VERIFY_TRIES} times: "
+        + "; ".join(problems)
+    )
+
+
+async def _refusals_verified(
+    ch: Any, org: str, passes: Mapping[str, Pass], threads: int, pin: ServerPin
+) -> Copied:
+    """Copy and verify the org's refusals, again after `TORN_WAIT_S` when Postgres holds a
+    key the read lacked: a replica that has not fetched a refusal's part yet (an earlier
+    pass may have read another server) catches up. `VERIFY_TRIES` failures in a row stop the
+    run, the org's rows left pending. Each try commits what it adds, so the copy returned,
+    or the `Deferred` a later try raises, counts the refusals every try added; its rows are
+    the last try's, so a retry lowers the copy rate, as it does for a scope."""
+    unit = (org, "")
+    added = 0
+    for attempt in range(VERIFY_TRIES):
+        try:
+            copied = await copy_refusals(
+                ch, org, _fingerprints_for(unit, passes, ORG_SOURCES), threads, pin
+            )
+        except Deferred as e:
+            raise Deferred(str(e), added) from None
+        added += copied.added
+        if not (problems := await verify_refusals(org, copied)):
+            await _verified(unit)
+            copied.added = added
+            return copied
+        log.warning("org %s's refusals failed verification (%s)", org, "; ".join(problems))
+        if attempt < VERIFY_TRIES - 1:
+            await asyncio.sleep(TORN_WAIT_S)
+    raise Refused(
+        f"org {org}'s refusals failed verification {VERIFY_TRIES} times: "
+        + "; ".join(problems)
+        + ". A refusal is deleted only with its org, whose deletion removes it from the copy "
+        "too, so a key Postgres holds is missing from the server this pass read, or the org "
+        "was deleted and its deletion has not removed it from the copy yet: run the pass "
+        "again once every replica has caught up, or once the deletion has run (the org_delete "
+        f"worker needs LOOM_PG_DSN set to this Postgres; `loom org erase --org {org}` runs a "
+        "stuck one again), and start from an empty Postgres only if neither is the cause"
+    )
+
+
+# One pass at a time: two interleaved passes could record one's older copy over the
+# other's newer one.
+_PASS_LOCK = 0x6C6F6F6D_6D6F7665  # "loommove"
+_PASS_HELD = "another `loom authority migrate` pass holds this Postgres"
+
+
+def check_storable(scopes: set[Scope]) -> None:
+    """Refuse, before any copy, scopes whose org or namespace holds text Postgres cannot
+    store (a NUL character, a lone surrogate): the ClickHouse authority accepted their
+    memory, and the Postgres authority could not serve it."""
+    if bad := sorted(s for s in scopes if pg.unstorable(s)):
+        raise Refused(
+            f"these scopes' org or namespace hold text Postgres cannot store: {bad!r}; erase "
+            "or move their memory before the move"
+        )
+
+
+async def precopy(
+    ch: Any, threads: int, fingerprint_timeout_s: float = FINGERPRINT_TIMEOUT_S
+) -> Report:
+    """One pre-copy pass: fingerprint every table, then copy and verify each scope that
+    changed and each org whose refusals changed, then record the part sets read."""
+    started = time.monotonic()
+    # The session lock is held through the whole ClickHouse copy, so it is taken on a
+    # connection of its own: closing it frees the lock even if the unlock never runs.
+    # A long place, so the pass's own short sessions still open under a cap of 1.
+    async with pg.dedicated(session_class="long") as lock:
+        if not await lock.fetchval("SELECT pg_try_advisory_lock($1)", _PASS_LOCK):
+            raise Refused(_PASS_HELD)
+        try:
+            pin = ServerPin()
+            await wait_for_mutations(ch, pin)
+            passes = await fingerprints(ch, threads, pin, fingerprint_timeout_s)
+            scopes, orgs, unstorable = _units(passes)
+            check_storable(scopes)
+            report = Report(
+                changed=_changed_counts(passes, unstorable), unstorable_orgs=len(unstorable)
+            )
+            copying = time.monotonic()
+            # Partitions of units left for the next pass, whose part sets go unrecorded.
+            left: set[tuple[str, str]] = set()
+            for scope in sorted(scopes):
+                try:
+                    copied = await _copy_verified(ch, scope, passes, threads, pin)
+                except Deferred as e:
+                    log.info("scope %s/%s left for the next pass (%s)", *scope, e)
+                    report.deferred += 1
+                    left.update(_fingerprints_for(scope, passes))
+                    continue
+                report.scopes += 1
+                report.add(copied)
+            for org, _none in sorted(orgs):
+                try:
+                    copied = await _refusals_verified(ch, org, passes, threads, pin)
+                except Deferred as e:
+                    log.info("org %s's refusals left for the next pass (%s)", org, e)
+                    report.deferred += 1
+                    report.added += e.added
+                    left.update(_fingerprints_for((org, ""), passes, ORG_SOURCES))
+                    continue
+                report.add(copied)
+                report.orgs += 1
+            report.copy_seconds = time.monotonic() - copying
+            await _settle_parts(passes, left)
+        finally:
+            await lock.execute("SELECT pg_advisory_unlock($1)", _PASS_LOCK)
+    report.seconds = time.monotonic() - started
+    return report
+
+
+PASS_EVENT = "authority.migrate.precopy"
+
+
+async def record_pass(ch: Any, report: Report) -> None:
+    """The pass's `authority.migrate.precopy` event in `loom.agent_events`, whose copy
+    rate `--status` predicts the window from."""
+    from server.core.ch_writes import batched_insert_settings
+    from server.observability.events import AgentEvent
+
+    event = AgentEvent(
+        ts=datetime.now(UTC).replace(tzinfo=None),
+        org="-",
+        namespace="-",
+        agent="authority_mover",
+        user_id="-",
+        session_id="-",
+        operation=PASS_EVENT,
+        request_id="",
+        latency_ms=int(report.seconds * 1000),
+        success=True,
+        kind="worker",
+        args={
+            "scopes": str(report.scopes),
+            "orgs": str(report.orgs),
+            "rows": str(report.rows),
+            "added": str(report.added),
+            "unstorable_orgs": str(report.unstorable_orgs),
+            "left_out": str(report.left_out),
+            "deferred": str(report.deferred),
+            "replaced": str(report.replaced),
+            **{f"skipped_{t}": str(n) for t, n in report.skipped.items()},
+            "copy_ms": str(int(report.copy_seconds * 1000)),
+            **{f"changed_{t}": str(n) for t, n in report.changed.items()},
+        },
+    )
+    await ch.insert("loom.agent_events", [event.to_row()], settings=batched_insert_settings())
+
+
+@dataclass
+class Status:
+    """What a pass would copy now, and how long the last pass's copy rate predicts it
+    takes."""
+
+    changed: dict[str, int]
+    rows: int
+    fingerprint_seconds: float
+    last_rate: float | None
+    # Changed scopes a pass refuses (`check_storable`).
+    unstorable: list[Scope] = field(default_factory=list)
+    # Orgs whose name Postgres cannot store, whose refusals a pass skips.
+    unstorable_orgs: list[str] = field(default_factory=list)
+
+    @property
+    def predicted_seconds(self) -> float | None:
+        if not self.last_rate:
+            return None
+        return self.fingerprint_seconds + self.rows / self.last_rate
+
+
+async def last_rate(ch: Any) -> float | None:
+    """Rows per second of copying in the last pass that copied rows."""
+    last = await ch.query_one(
+        "SELECT args['rows'] AS rows, args['copy_ms'] AS copy_ms FROM loom.agent_events "
+        "WHERE org = '-' AND namespace = '-' AND agent = 'authority_mover' "
+        "AND operation = {op:String} AND toUInt64OrZero(args['rows']) > 0 "
+        "AND toUInt64OrZero(args['copy_ms']) > 0 ORDER BY ts DESC LIMIT 1 "
+        f"SETTINGS {WHOLE_SETTINGS}",
+        params={"op": PASS_EVENT},
+    )
+    if not last:
+        return None
+    return int(last["rows"]) / (int(last["copy_ms"]) / 1000)
+
+
+async def status(
+    ch: Any, threads: int, deployment: str, fingerprint_timeout_s: float = FINGERPRINT_TIMEOUT_S
+) -> Status:
+    """A read-only fingerprint pass: the units (scopes, and orgs for the refusals) changed
+    since their last copy, the rows they hold now, and the window the last pass's copy rate
+    predicts. Only over this mover's copy of `deployment`."""
+    held = None
+    if await pg.fetchval("SELECT to_regclass('loom.authority') IS NOT NULL"):
+        held = await pg.fetchrow(_HELD)
+    if held is None:
+        raise Refused("no pre-copy pass has run: start with `loom authority migrate --precopy`")
+    await _check_binding(held, deployment, pg.fetchval)
+    try:
+        marked = await authority_copy.marker(ch)
+    except authority_copy.TwoMarkers as e:
+        raise Refused(str(e)) from e
+    async with pg.connection() as conn:
+        held_copy = await authority_copy.copy_id(conn)
+    _check_copy(held_copy, marked)
+    await _check_unmarked(held_copy, marked)
+    started = time.monotonic()
+    passes = await fingerprints(ch, threads, ServerPin(), fingerprint_timeout_s)
+    elapsed = time.monotonic() - started
+    scopes, orgs, unstorable = _units(passes)
+    changed = scopes | orgs
+    # A changed scope is copied whole: every row it holds in every partition.
+    rows = sum(n for p in passes.values() for scope, n in p.rows.items() if scope in changed)
+    return Status(
+        changed=_changed_counts(passes, unstorable),
+        rows=rows,
+        fingerprint_seconds=elapsed,
+        last_rate=await last_rate(ch),
+        unstorable=sorted(s for s in scopes if pg.unstorable(s)),
+        unstorable_orgs=sorted(org for org, _none in unstorable),
+    )

@@ -154,8 +154,9 @@ func TestSearchSendsTheQueryAndReturnsTheHits(t *testing.T) {
 	if rec.path != "/v1/memory.search" {
 		t.Errorf("path = %s", rec.path)
 	}
+	// Every agent's rows, as the server's default reads them, not the bound agent's.
 	assertBody(t, rec, map[string]any{
-		"org": "acme", "namespace": "support", "agent": "assistant",
+		"org": "acme", "namespace": "support", "agent": "*",
 		"query": "when can I deploy?", "top_k": float64(2), "tags": []any{"ops"},
 	})
 	want := []SearchHit{
@@ -165,16 +166,78 @@ func TestSearchSendsTheQueryAndReturnsTheHits(t *testing.T) {
 	if !reflect.DeepEqual(out.Results, want) {
 		t.Errorf("results\n got: %+v\nwant: %+v", out.Results, want)
 	}
+	if out.Degraded != nil {
+		t.Errorf("degraded = %v, want nil for an answer without the key", out.Degraded)
+	}
 }
 
-func TestSearchWithoutOptionsSendsOnlyTheQuery(t *testing.T) {
+func TestSearchHitCarriesADecisionsOriginConfirmationAndCheckFlags(t *testing.T) {
+	srv, _ := fakeServer(t, 200, `{"results":[
+		{"memory_key":"d1","memory_type":"decision","content_excerpt":"Ship on Tuesday.","similarity":0.8,"version":1,
+		 "origin":"meeting","confirmation":{"state":"unconfirmed","by":[]},
+		 "check_flags":[{"category":"number","text":"Tuesday","field":"outcome","char_start":8,"char_end":15}]},
+		{"memory_key":"f1","memory_type":"semantic","content_excerpt":"Deploys run Tue.","similarity":0.6},
+		{"memory_key":"d2","memory_type":"decision","content_excerpt":"Use Postgres.","similarity":0.5,"version":1,
+		 "origin":"recorded","confirmation":{"state":"confirmed","by":[]},"check_flags":[]}
+	]}`, nil)
+
+	out, err := newClient(srv).Search(context.Background(), "when do we ship?", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := out.Results[0]
+	byHit := map[SearchHit]string{d: "decision"}
+	if byHit[out.Results[0]] != "decision" {
+		t.Fatal("a copy of the hit could not retrieve its map entry")
+	}
+	if d.Origin != "meeting" || d.Confirmation == nil || d.Confirmation.State == nil || *d.Confirmation.State != "unconfirmed" {
+		t.Errorf("decision hit = %+v, want an unconfirmed meeting decision", d)
+	}
+	if d.CheckFlags == nil || len(*d.CheckFlags) != 1 || (*d.CheckFlags)[0].Text != "Tuesday" {
+		t.Errorf("check flags = %+v", d.CheckFlags)
+	}
+	f := out.Results[1]
+	if f.Origin != "" || f.Confirmation != nil || f.CheckFlags != nil {
+		t.Errorf("a row that is no decision carries no trust fields: %+v", f)
+	}
+	r := out.Results[2]
+	if r.CheckFlags == nil || len(*r.CheckFlags) != 0 {
+		t.Errorf("a decision not from a meeting has an empty list of check flags: %+v", r.CheckFlags)
+	}
+}
+
+func TestSearchReturnsTheDegradedNotes(t *testing.T) {
+	srv, _ := fakeServer(t, 200, `{"results":[],"degraded":["memory.search: read_your_writes_unchecked (Timeout)"]}`, nil)
+
+	out, err := newClient(srv).Search(context.Background(), "deploys", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"memory.search: read_your_writes_unchecked (Timeout)"}
+	if !reflect.DeepEqual(out.Degraded, want) {
+		t.Errorf("degraded\n got: %v\nwant: %v", out.Degraded, want)
+	}
+	if len(out.Results) != 0 {
+		t.Errorf("results = %+v, want none", out.Results)
+	}
+}
+
+func TestSearchWithoutOptionsReadsEveryAgent(t *testing.T) {
 	srv, rec := fakeServer(t, 200, `{"results":[]}`, nil)
 
 	if _, err := New(Config{BaseURL: srv.URL, Org: "acme", Namespace: "support"}).Search(context.Background(), "deploys", nil); err != nil {
 		t.Fatal(err)
 	}
-	// No agent bound: the server's default reads every agent's rows.
-	assertBody(t, rec, map[string]any{"org": "acme", "namespace": "support", "query": "deploys"})
+	assertBody(t, rec, map[string]any{"org": "acme", "namespace": "support", "agent": "*", "query": "deploys"})
+}
+
+func TestSearchReadsTheAgentTheCallNames(t *testing.T) {
+	srv, rec := fakeServer(t, 200, `{"results":[]}`, nil)
+
+	if _, err := newClient(srv).Search(context.Background(), "deploys", &SearchOptions{Agent: "reviewer"}); err != nil {
+		t.Fatal(err)
+	}
+	assertBody(t, rec, map[string]any{"org": "acme", "namespace": "support", "agent": "reviewer", "query": "deploys"})
 }
 
 func TestDeleteTombstonesTheKey(t *testing.T) {
@@ -255,7 +318,7 @@ func TestErrorsCarryTheServersClass(t *testing.T) {
 		t.Run(string(tc.category), func(t *testing.T) {
 			srv, _ := fakeServer(t, tc.status, tc.body, map[string]string{"X-Request-Id": "req-1"})
 
-			_, err := newClient(srv).Set(context.Background(), "k", "v", nil)
+			_, err := newClient(srv).Set(WithIdempotencyKey(context.Background(), "server-class"), "k", "v", nil)
 
 			var e *Error
 			if !errors.As(err, &e) {
@@ -269,6 +332,74 @@ func TestErrorsCarryTheServersClass(t *testing.T) {
 				t.Errorf("message %q does not name the code", err.Error())
 			}
 		})
+	}
+}
+
+// TestARefusalsDetailHoldsTheNextCall reads the next of a refused change to a protected
+// memory and sends it as it stands.
+func TestARefusalsDetailHoldsTheNextCall(t *testing.T) {
+	const detail = `{"code":"LOCKED","message":"only a person changes this memory","category":"input","retryable":false,` +
+		`"reason":"memory_protected","next":{"op":"memory.suggest_change","arguments":{"org":"acme","namespace":"support",` +
+		`"memory_id":"m-1","action":"text","if_version":"42","value":"Deploys run on Friday."}}}`
+	srv, rec := fakeServer(t, 423, `{"detail": `+detail+`}`, nil)
+	client := newClient(srv)
+
+	_, err := client.Set(context.Background(), "deploy_window", "Deploys run on Friday.", nil)
+
+	var e *Error
+	if !errors.As(err, &e) || e.Code != "LOCKED" {
+		t.Fatalf("err = %v, want LOCKED", err)
+	}
+	if got := string(e.Detail()); got != detail {
+		t.Fatalf("Detail() = %s, want %s", got, detail)
+	}
+	if want := "memory.set: HTTP 423 LOCKED: only a person changes this memory"; e.Error() != want {
+		t.Errorf("Error() = %q, want %q", e.Error(), want)
+	}
+	e.Detail()[0] = 'x'
+	if got := string(e.Detail()); got != detail {
+		t.Errorf("a caller's write to one Detail() changed the next: %s", got)
+	}
+	// An Error stays comparable: a caller may compare one or key a map by it.
+	if other := *e; other != *e || !map[Error]bool{*e: true}[other] {
+		t.Error("an Error with a detail is not equal to its copy")
+	}
+
+	var refusal struct {
+		Next *struct {
+			Op        string                   `json:"op"`
+			Arguments MemorySuggestChangeInput `json:"arguments"`
+		} `json:"next"`
+	}
+	if err := json.Unmarshal(e.Detail(), &refusal); err != nil || refusal.Next == nil {
+		t.Fatalf("next = %v, err = %v", refusal.Next, err)
+	}
+	rec.body = nil // the recorder decodes each request into the map of the one before
+	// The fake server refuses this call too: what it was sent is the point.
+	_, _ = client.Memory.SuggestChange(context.Background(), WithInput(refusal.Next.Arguments))
+	if rec.path != "/v1/"+refusal.Next.Op {
+		t.Errorf("path = %q, want the op of next", rec.path)
+	}
+	assertBody(t, rec, map[string]any{"org": "acme", "namespace": "support", "agent": "assistant",
+		"memory_id": "m-1", "action": "text", "if_version": "42", "value": "Deploys run on Friday."})
+}
+
+func TestAnErrorWithNoDetailObjectHasANilDetail(t *testing.T) {
+	for name, body := range map[string]string{
+		"empty":     "",
+		"not JSON":  "<html>bad gateway</html>",
+		"no detail": `{"code":"LOCKED","message":"at the top level"}`,
+		"string":    `{"detail":"Not Found"}`,
+		"list":      `{"detail":[{"loc":["body"]}]}`,
+		"null":      `{"detail":null}`,
+	} {
+		if got := errorFromResponse("memory.set", 423, []byte(body), "id", "").Detail(); got != nil {
+			t.Errorf("%s: Detail() = %s, want nil", name, got)
+		}
+	}
+	redirect := errorFromResponse("memory.set", 307, []byte(`{"detail":{"next":{}}}`), "id", "")
+	if got := redirect.Detail(); got != nil {
+		t.Errorf("redirect: Detail() = %s, want nil", got)
 	}
 }
 
@@ -371,5 +502,241 @@ func TestACallersRedirectPolicyIsKept(t *testing.T) {
 
 	if _, err := New(Config{BaseURL: origin.URL, HTTPClient: follow}).Get(context.Background(), "k"); err != nil {
 		t.Fatalf("a client that allows redirects should follow one: %v", err)
+	}
+}
+
+const runHeader = "X-Loom-Run-Id"
+
+// Ids that label a call, and the label each sends.
+var sendableRunIDs = map[string]string{
+	" run-1 ":       "run-1",
+	"\trun-1\r\n":   "run-1",
+	"run 1 ~ {a=b}": "run 1 ~ {a=b}",
+}
+
+// Ids that cannot be a header value: the call is made without a label.
+var unsendableRunIDs = []string{"", "   ", "rün", "a\nb", "a\tb", "a\x7fb"}
+
+func TestWithRunSendsTheRunHeader(t *testing.T) {
+	for id, want := range sendableRunIDs {
+		srv, rec := fakeServer(t, 200, `{"found":false}`, nil)
+
+		// Through a generated service, so every op of the bound client is covered.
+		if _, err := newClient(srv).WithRun(id).Memory.Get(context.Background(), "deploy_window"); err != nil {
+			t.Fatalf("%q: %v", id, err)
+		}
+
+		if got := rec.header.Values(runHeader); len(got) != 1 || got[0] != want {
+			t.Errorf("%q: %s = %q, want %q", id, runHeader, got, want)
+		}
+		// The label is a header only: a body run_id would filter a recall read.
+		assertBody(t, rec, map[string]any{"org": "acme", "namespace": "support", "agent": "assistant", "memory_key": "deploy_window"})
+	}
+}
+
+func TestWithRunLabelsTheHandWrittenCalls(t *testing.T) {
+	srv, rec := fakeServer(t, 200, `{"results":[]}`, nil)
+
+	if _, err := newClient(srv).WithRun("run-1").Search(context.Background(), "deploy window", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := rec.header.Get(runHeader); got != "run-1" {
+		t.Errorf("%s = %q, want run-1", runHeader, got)
+	}
+	if _, named := rec.body["run_id"]; named {
+		t.Errorf("the body names the run: %v", rec.body)
+	}
+}
+
+func TestWithRunLeavesTheParentUnlabelled(t *testing.T) {
+	srv, rec := fakeServer(t, 200, `{"found":false}`, nil)
+	parent := newClient(srv)
+	bound := parent.WithRun("run-1")
+
+	if _, err := bound.Get(context.Background(), "k"); err != nil {
+		t.Fatal(err)
+	}
+	if got := rec.header.Get(runHeader); got != "run-1" {
+		t.Fatalf("bound client: %s = %q", runHeader, got)
+	}
+	for _, call := range []func() error{
+		func() error { _, err := parent.Get(context.Background(), "k"); return err },
+		func() error { _, err := parent.Memory.Get(context.Background(), "k"); return err },
+	} {
+		if err := call(); err != nil {
+			t.Fatal(err)
+		}
+		if got, sent := rec.header[runHeader]; sent {
+			t.Errorf("the parent sent %s = %q", runHeader, got)
+		}
+	}
+}
+
+func TestAnUnsendableRunIDSendsNoHeader(t *testing.T) {
+	for _, id := range unsendableRunIDs {
+		srv, rec := fakeServer(t, 200, `{"found":false}`, nil)
+
+		// From a labelled client: the id given replaces its label.
+		bound := newClient(srv).WithRun("run-1").WithRun(id)
+		if _, err := bound.Memory.Get(context.Background(), "k"); err != nil {
+			t.Errorf("%q: the label failed the call: %v", id, err)
+		}
+
+		if got, sent := rec.header[runHeader]; sent {
+			t.Errorf("%q: sent %s = %q", id, runHeader, got)
+		}
+	}
+}
+
+func TestWithRunLabelsEveryAttemptOfARetriedCall(t *testing.T) {
+	var labels [][]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		labels = append(labels, r.Header.Values(runHeader))
+		if len(labels) < 3 {
+			w.WriteHeader(503)
+			_, _ = io.WriteString(w, `{"detail":{"code":"BACKEND_UNAVAILABLE"}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"found":false}`)
+	}))
+	defer srv.Close()
+	bound := New(Config{BaseURL: srv.URL, Retry: fastRetry()}).WithRun("run-1")
+
+	if _, err := bound.Memory.Get(context.Background(), "k"); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(labels) != 3 {
+		t.Fatalf("attempts = %d, want 3", len(labels))
+	}
+	for attempt, got := range labels {
+		if len(got) != 1 || got[0] != "run-1" {
+			t.Errorf("attempt %d: %s = %q", attempt+1, runHeader, got)
+		}
+	}
+}
+
+func TestWithRunSharesTheParentsPacingState(t *testing.T) {
+	srv, _ := fakeServer(t, 200, `{"found":false}`, map[string]string{
+		"X-RateLimit-Limit": "100", "X-RateLimit-Remaining": "99", "X-RateLimit-Reset": "1",
+	})
+	parent := newClient(srv)
+	bound := parent.WithRun("run-1")
+
+	if _, err := bound.Get(context.Background(), "k"); err != nil {
+		t.Fatal(err)
+	}
+
+	// One token is one bucket on the server: what the bound client reads paces the parent.
+	if rate := parent.RateLimit("memory.get"); rate == nil || rate.Remaining != 99 {
+		t.Errorf("the parent's reading of memory.get = %+v", rate)
+	}
+}
+
+// TestAnOlderServerThatDroppedASentFieldIsNotApplied answers as a server a release behind
+// does: it names a field it does not know in ignored_args, or answers without the proof.
+func TestAnOlderServerThatDroppedASentFieldIsNotApplied(t *testing.T) {
+	srv, rec := fakeServer(t, 200, `{"rows":[],"ignored_args":["person_email"]}`, nil)
+	_, err := newClient(srv).Erasure.List(context.Background(),
+		WithInput(ErasureListInput{PersonEmail: Ptr("ada@example.com")}))
+	var e *Error
+	if !errors.As(err, &e) {
+		t.Fatalf("err = %v, want *Error", err)
+	}
+	want := Error{
+		Op: "erasure.list", Status: 200, Code: CodeNotApplied, Category: CategoryDependency, Retryable: true,
+		RequestID: rec.header.Get("X-Request-Id"),
+		Message:   "erasure.list: this server does not support person_email; it answered without it",
+	}
+	if e.Op != want.Op || e.Status != want.Status || e.Code != want.Code || e.Category != want.Category ||
+		e.Retryable != want.Retryable || e.RequestID != want.RequestID || e.Message != want.Message ||
+		e.Stored() || !reflect.DeepEqual(e.Fields(), []string{"person_email"}) {
+		t.Fatalf("error = %+v, want %+v naming person_email", *e, want)
+	}
+	if e.Error() != want.Message {
+		t.Fatalf("Error() = %q, want the message once", e.Error())
+	}
+	// An Error stays comparable: a caller may compare one or key a map by it.
+	if seen := map[Error]bool{*e: true}; !seen[*e] {
+		t.Fatal("a NOT_APPLIED Error is not found under itself")
+	}
+
+	srv, _ = fakeServer(t, 200, `{"deleted":true,"chunks_tombstoned":1,"ignored_args":["expected_revision"]}`, nil)
+	_, err = newClient(srv).Knowledge.Delete(context.Background(), "https://example.com/a",
+		WithInput(KnowledgeDeleteInput{ExpectedRevision: Some[int64](6)}))
+	if !errors.As(err, &e) || e.Code != CodeNotApplied || !e.Stored() || e.Retryable ||
+		!reflect.DeepEqual(e.Fields(), []string{"expected_revision"}) {
+		t.Fatalf("err = %v, want a stored NOT_APPLIED naming expected_revision", err)
+	}
+}
+
+// TestAnAppliedAnswerReturnsANilError returns an untyped nil, never a nil *Error, for an
+// answer that applied the sent field and for one whose ignored_args names a field the
+// call did not send.
+func TestAnAppliedAnswerReturnsANilError(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		in         ErasureListInput
+	}{
+		{"applied", `{"rows":[]}`, ErasureListInput{PersonEmail: Ptr("ada@example.com")}},
+		{"not sent", `{"rows":[],"ignored_args":["person_email"]}`, ErasureListInput{Status: Some("done")}},
+	} {
+		srv, _ := fakeServer(t, 200, tc.body, nil)
+		out, err := newClient(srv).Erasure.List(context.Background(), WithInput(tc.in))
+		if err != nil || out == nil {
+			t.Fatalf("%s: out = %v, err = %v, want an answer and a nil error", tc.name, out, err)
+		}
+	}
+	srv, _ := fakeServer(t, 200, `{"deleted":true,"chunks_tombstoned":1,"outcome":"deleted","revision":7}`, nil)
+	out, err := newClient(srv).Knowledge.Delete(context.Background(), "https://example.com/a",
+		WithInput(KnowledgeDeleteInput{ExpectedRevision: Some[int64](6)}))
+	if err != nil || out == nil || !out.Deleted {
+		t.Fatalf("out = %v, err = %v, want the applied answer", out, err)
+	}
+}
+
+func TestTheAudienceHeaderCountsInAnyCase(t *testing.T) {
+	header := http.Header{"x-LOOM-audience": {"group:g1"}}
+	if !audienceSent(header) || audienceSent(http.Header{"X-Loom-Audience": {" "}}) || audienceSent(nil) {
+		t.Fatal("the audience header is read by its name in any case, and only when it is not blank")
+	}
+	request := []byte(`{"query":"q"}`)
+	check := func(op, answer string) *Error {
+		return notApplied(op, 200, request, []byte(answer), header, "rid")
+	}
+	if e := check("ops.capabilities", `{}`); e != nil {
+		t.Fatalf("ops.capabilities names no audience in its row, so it is not checked: %v", e)
+	}
+	e := check("memory.search", `{"results":[]}`)
+	if e == nil || !reflect.DeepEqual(e.Fields(), []string{"audience"}) || e.Stored() || e.Status != 200 || e.RequestID != "rid" {
+		t.Fatalf("error = %+v, want audience not applied on a read", e)
+	}
+	if e := check("memory.search", `{"results":[],"audience":"group:g1"}`); e != nil {
+		t.Fatalf("an echoed audience was applied: %v", e)
+	}
+}
+
+func TestAnAudienceAnOlderServerIgnoredIsNotAppliedAndItsEchoReturns(t *testing.T) {
+	// A build before audiences names the field in ignored_args and echoes none.
+	for _, tc := range []struct {
+		name   string
+		header http.Header
+		body   map[string]any
+	}{
+		{"field", nil, map[string]any{"query": "renewal", "audience": "group:g"}},
+		{"header", http.Header{"X-Loom-Audience": {"group:g"}}, map[string]any{"query": "renewal"}},
+	} {
+		request, err := json.Marshal(tc.body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		older := notApplied("search.query", 200, request, []byte(`{"results":[],"ignored_args":["audience"]}`), tc.header, "rid")
+		if older == nil || !reflect.DeepEqual(older.Fields(), []string{"audience"}) || older.Stored() {
+			t.Fatalf("%s: error = %+v, want audience not applied", tc.name, older)
+		}
+		if e := notApplied("search.query", 200, request, []byte(`{"results":[],"audience":"group:g"}`), tc.header, "rid"); e != nil {
+			t.Fatalf("%s: an echoed audience was applied: %v", tc.name, e)
+		}
 	}
 }

@@ -23,6 +23,13 @@ vi.mock("../api", async (importOriginal) => {
     }),
   };
 });
+// A person's handle or email is added through grants.invite, which refuses an unknown one.
+vi.mock("../api/invites", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api/invites")>()),
+  invite: vi.fn(async () => {
+    throw new Error("No such subject");
+  }),
+}));
 vi.mock("../api/tasks", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/tasks")>();
   return {
@@ -59,7 +66,7 @@ describe("a field with an error is invalid and described by it", () => {
   });
 
   it("CopyToNamespaceDialog's destination key", async () => {
-    render(<CopyToNamespaceDialog open onOpenChange={noop} source={identity} memoryKey="user_coffee" />);
+    render(<CopyToNamespaceDialog open onOpenChange={noop} source={identity} memoryKey="user_coffee" searchable />);
     const key = screen.getByRole("textbox", { name: /^Key in destination/ });
     await userEvent.setup().type(key, "Bad Key");
     await expectInvalid(key, /lower_snake_case, start with a letter/);

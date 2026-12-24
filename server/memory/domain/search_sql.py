@@ -8,9 +8,21 @@ from __future__ import annotations
 
 from typing import Any
 
-from server.core.tag_sql import tag_predicate
+from server.core import label_scope
+from server.core.label_scope import LabelScope
+from server.core.listed_names import quoted_name
+from server.core.tag_sql import TagFilter, exact_tag_filter, tag_where
+from server.memory.domain.fact_scope import same_repository_sql
+from server.memory.domain.record_kinds import private_where
 from server.memory.domain.search_types import SearchQuery
-from server.memory.domain.temporal_sql import as_of_predicate, status_predicate, tombstone_predicate
+from server.memory.domain.temporal_sql import served_status_sql
+
+
+def attested_copy_sql(alias: str = "e") -> str:
+    """A leg's narrowing under `reviewed_only`: the search copy's flag, which any live
+    attestation sets, a process's included. The review check decides; this only keeps
+    rows it would drop out of the scan. `alias=""` renders the bare column."""
+    return f"{alias}.verified = 1" if alias else "verified = 1"
 
 
 def _plane_enabled(q: SearchQuery, plane: str) -> bool:
@@ -18,14 +30,34 @@ def _plane_enabled(q: SearchQuery, plane: str) -> bool:
     return not q.execution_planes or plane in set(q.execution_planes)
 
 
-def hard_tag_filter(tags: Any, tags_soft: Any) -> list[str]:
-    """The tags a request's HARD filter names: its `tags`,
-    unless `tags_soft` turned them into a rank boost. [] = no hard filter.
-    One reading of the request for every candidate-producing leg, so the
-    predicate cannot be honoured by the fact leg and forgotten by another."""
-    if bool(tags_soft):
-        return []
-    return [str(t) for t in (tags or []) if t]
+def hard_tag_filter(q: Any) -> TagFilter | None:
+    """The HARD tag filter of a search request or SearchQuery: rows carrying any one of
+    its `tags` (every one under `tags_every`), unless `tags_soft` turned them into a rank
+    boost, and none of its `exclude_tags`, which `tags_soft` leaves hard. Tags match as
+    written. None = no hard filter. One reading of the request for every
+    candidate-producing leg, so the predicate cannot be honoured by the fact leg and
+    forgotten by another."""
+    return exact_tag_filter(
+        None if getattr(q, "tags_soft", False) else getattr(q, "tags", None),
+        every=bool(getattr(q, "tags_every", False)),
+        exclude=getattr(q, "exclude_tags", None),
+    )
+
+
+def hard_tag_where(q: Any, params: dict[str, Any], alias: str = "e") -> list[str]:
+    """The predicates on the tags of a leg's rows, [] with none: `q`'s hard tag filter, the
+    repositories an automatic surface serves (`repo_tags` of a SearchQuery, `_repo_tags`
+    of a search request), and the private notes it reads (`private_tag`, `_private_tag`).
+    `params` gains the tags they bind. `alias=""` renders the bare column."""
+    dot = f"{alias}." if alias else ""
+    where = []
+    if (tag_filter := hard_tag_filter(q)) is not None:
+        where.append(tag_where(tag_filter, params, f"{dot}tags"))
+    if repo_tags := getattr(q, "repo_tags", ()) or getattr(q, "_repo_tags", ()):
+        where.append(same_repository_sql(dot))
+        params["repo_tags"] = list(repo_tags)
+    private_tag = getattr(q, "private_tag", getattr(q, "_private_tag", None))
+    return where + private_where(private_tag, params, f"{dot}tags")
 
 
 def agent_filter(agent: Any) -> str:
@@ -34,6 +66,19 @@ def agent_filter(agent: Any) -> str:
     the `*` wildcard and the `-` identity default `_build_where` also skips."""
     value = str(agent or "")
     return "" if value in ("*", "-") else value
+
+
+def agent_filter_note(agent: Any, scope: str) -> str:
+    """What an abstaining `memory.search` adds to its reason when an agent filter narrowed
+    it (a concrete agent under `scope="private"`): an empty answer otherwise reads as the
+    namespace holding nothing on the query. '' when the search read every agent."""
+    named = agent_filter(agent) if scope == "private" else ""
+    if not named:
+        return ""
+    return (
+        f'; it was narrowed to agent {quoted_name(named)}: leave out agent, or send "*", '
+        "to read every agent's rows"
+    )
 
 
 def agent_or_shared_predicate(alias: str = "e") -> str:
@@ -47,43 +92,127 @@ def agent_or_shared_predicate(alias: str = "e") -> str:
     return f"({agent_col} = {{agent:String}} OR {scope_col} = 'shared')"
 
 
+def reads_whole_namespace(q: Any) -> bool:
+    """Whether a search reads every row of its namespace's scope: none of `_build_where`'s
+    sort-key predicates (agent, user_id, session_id, session_ids) applies. `q` is a
+    memory.search or memory.search_trace input after `pin_read_filters`, which drops a `-`
+    or empty user or session. A blank agent counts as whole, as memory.search reads every
+    agent for it. A new sort-key predicate in `_build_where` or `read_bounds` is added here too."""
+    if q.scope != "private" or agent_filter(q.agent):
+        return False
+    return q.user_id is None and q.session_id is None and not q.session_ids
+
+
+def label_of(q: SearchQuery) -> LabelScope:
+    """What `q` may read of its namespace: the request's label scope, which
+    `retrieval.label.labelled` loads where a search starts. While a loader is installed, a
+    query that skipped the load is refused, so no leg reads past the request's lapsed
+    removals. Without one (unit tests, the CLI) it reads the namespace's plain filter, as
+    `label_scope.scope` answers there. A scope loaded for another namespace is refused
+    either way: its condition would read that namespace's rows."""
+    if q.label is not None:
+        if q.label.targets != (q.namespace,):
+            raise RuntimeError("a memory search leg read a label scope of another namespace")
+        return q.label
+    if label_scope.installed():
+        raise RuntimeError("a memory search leg read a query whose label scope was not loaded")
+    return label_scope.every_row(q.namespace)
+
+
+def names_sql(q: SearchQuery, params: dict[str, Any], alias: str = "e") -> str:
+    """`q`'s namespace condition over a table of memory rows (`alias.` on each column; ""
+    for none), its values bound in `params` (`label_scope.namespaces_sql`). It decides which
+    rows a read serves, so it goes where versions are resolved: a FINAL read's WHERE, never
+    its PREWHERE."""
+    return label_scope.namespaces_sql(label_of(q), params, alias=alias)
+
+
+def names_key_sql(q: SearchQuery, params: dict[str, Any], alias: str = "e") -> str:
+    """`q`'s namespace names alone (`label_scope.key_sql`), the same for every version of a
+    row: the pruning term of a PREWHERE, and the term of a read that serves no row of its
+    own, which leaves the rows to `names_sql`: a key set (the parent keys a date join reads,
+    key match's pre-check) or an idf count."""
+    return label_scope.key_sql(label_of(q), params, alias=alias)
+
+
+def read_bounds(q: SearchQuery, params: dict[str, Any], alias: str = "e") -> list[str]:
+    """The read's user, session and run bounds over a table of memory rows (`alias.` on
+    each column; "" for none), binding `user_id`, `session_id`, `session_ids` and
+    `run_id`. The fact leg and the chunk leg, its chunks and the parent rows that decide
+    them, bound a read with these, so a row outside the read decides nothing."""
+    col = f"{alias}." if alias else ""
+    bounds: list[str] = []
+    if q.user_id is not None:
+        bounds.append(f"{col}user_id = {{user_id:String}}")
+        params["user_id"] = q.user_id
+    # Read scope. `session_id` sits in the sort key of memory_embeddings next to user_id,
+    # so both predicates prune parts before the distance sort: the cheapest place to bound
+    # how far one read can reach.
+    if q.session_id is not None:
+        bounds.append(f"{col}session_id = {{session_id:String}}")
+        params["session_id"] = q.session_id
+    if q.session_ids:
+        # The caller's session set; same sort-key prune.
+        bounds.append(f"{col}session_id IN {{session_ids:Array(String)}}")
+        params["session_ids"] = [str(s) for s in q.session_ids]
+    if q.run_id is not None:
+        bounds.append(f"{col}run_id = {{run_id:String}}")
+        params["run_id"] = q.run_id
+    return bounds
+
+
 def _build_where(q: SearchQuery, *, ranked: bool = True) -> tuple[list[str], dict[str, Any]]:
     """The fact leg's WHERE over `loom.memory_embeddings AS e` and its params. `ranked`
     False leaves out what only ranking a vector needs (its model and dimension, the query
-    vector): the rows the leg would serve, whatever their vectors."""
-    replaying = q.as_of is not None
+    vector): the rows the leg would serve, whatever their vectors. With `q.as_of_set` the
+    WHERE is the identity, the vector's model and the semi-join on that set."""
     vector = ("e.embedding_model = {model:String}", "e.embedding_dim > 0") if ranked else ()
+    # `ns` stays bound for the tables the legs read beside the rows (categories, digests).
+    params: dict[str, Any] = {"org": q.org, "ns": q.namespace, "scope": q.scope}
+    identity = ["e.org = {org:String}", names_sql(q, params), "e.scope = {scope:String}"]
+    if ranked:
+        params.update(model=q.embedding_model, q=q.query_vec, top_k=int(q.top_k))
+    if q.as_of_set is not None:
+        # A search at another time: the set names each head then by its content hash, so
+        # a stored vector ranks only while it is the vector of that text. The set has
+        # applied the request's filters and the state of then; no test of today's row
+        # stands beside it. A row with no hash matches nothing.
+        heads, set_params = q.as_of_set
+        semi_join = (
+            "e.content_sha256 != '' AND (e.agent, e.user_id, e.session_id, e.memory_key,"
+            f" e.content_sha256) IN ({heads})"
+        )
+        return [*identity, *vector, semi_join], {**set_params, **params}
     where = [
-        "e.org = {org:String}",
-        "e.namespace = {ns:String}",
-        "e.scope = {scope:String}",
+        *identity,
         *vector,
-        # Deleted rows are gone — except under knowledge_time replay, where a
-        # row deleted AFTER the anchor was still known at the anchor.
-        tombstone_predicate(q.as_of_basis, alias="e", replaying=replaying),
+        "e.tombstoned_at IS NULL",
         # TTL drop; NULL = no expiry.
         "(e.expires_at IS NULL OR e.expires_at > now())",
         # Stated validity window: a fact whose own end date has
         # passed ("on antibiotics until the 14th", "worked at Acme until 2024")
-        # is not current. Under as_of the valid_time predicate below owns the
-        # window instead, so a closed interval stays readable at a date inside
-        # it. NULL = open interval.
-        *(() if replaying else ("(e.valid_to IS NULL OR e.valid_to > now())",)),
-        # Exclude superseded / rejected by default; knowledge_time replay
-        # re-admits a row superseded after the anchor (server/temporal_sql).
-        status_predicate(
-            q.as_of_basis,
+        # is not current. NULL = open interval.
+        "(e.valid_to IS NULL OR e.valid_to > now())",
+        # Exclude superseded / rejected by default.
+        served_status_sql(
             alias="e",
-            replaying=replaying,
             include_duplicates=bool(getattr(q, "include_duplicates", False)),
             include_superseded=bool(getattr(q, "include_superseded", False)),
             include_proposed=bool(getattr(q, "include_proposed", False)),
         ),
     ]
-    params: dict[str, Any] = {"org": q.org, "ns": q.namespace, "scope": q.scope}
-    if ranked:
-        params.update(model=q.embedding_model, q=q.query_vec, top_k=int(q.top_k))
-    # Private is per-agent; shared rows carry sentinel agent='_shared', so the
+    if q.reviewed_only:
+        where.append(attested_copy_sql("e"))
+    # A copy's created_at is its embed time, never earlier than the head's first write:
+    # it may narrow `since`, but under `until` an undated row revised or re-embedded after
+    # the bound would fall out. `date_window` dates that row by its head.
+    if q.since is not None:
+        where.append("ifNull(e.valid_at, e.created_at) >= {since:DateTime}")
+        params["since"] = q.since
+    if q.until is not None:
+        where.append("(e.valid_at IS NULL OR e.valid_at <= {until:DateTime})")
+        params["until"] = q.until
+    # Scope `private` is per-agent; shared rows carry sentinel agent='_shared', so the
     # scope filter alone is right for shared reads. Wildcard `*` AND the `-`
     # identity sentinel (the default when no agent is set) both drop the
     # per-agent filter for cross-agent search — `-` is never a stored agent
@@ -95,6 +224,9 @@ def _build_where(q: SearchQuery, *, ranked: bool = True) -> tuple[list[str], dic
     if q.memory_type:
         where.append("e.memory_type = {type:String}")
         params["type"] = q.memory_type
+    elif q.memory_types:
+        where.append("e.memory_type IN {types:Array(String)}")
+        params["types"] = list(q.memory_types)
     else:
         # NON_SEARCHABLE_TYPES (episodic = session replay, profile =
         # always-loaded context) pollute NL-query ranking, and
@@ -105,42 +237,11 @@ def _build_where(q: SearchQuery, *, ranked: bool = True) -> tuple[list[str], dic
 
         where.append("e.memory_type NOT IN {non_searchable:Array(String)}")
         params["non_searchable"] = excluded_from_unfiltered_search()
-    # Hard tag filter — unless tags_soft, in which case tags become a ranking
-    # boost (built in vector_search) rather than an eligibility gate.
-    hard_tags = hard_tag_filter(q.tags, q.tags_soft)
-    if hard_tags:
-        where.append(tag_predicate("e"))
-        params["tags"] = hard_tags
-    if q.user_id is not None:
-        where.append("e.user_id = {user_id:String}")
-        params["user_id"] = q.user_id
-    # Read scope. `session_id` sits in the sort key of memory_embeddings next
-    # to user_id, so both predicates prune parts before the distance sort —
-    # the cheapest place to bound how far one read can reach.
-    if q.session_id is not None:
-        where.append("e.session_id = {session_id:String}")
-        params["session_id"] = q.session_id
-    if getattr(q, "session_ids", None):
-        # The caller's session set; same sort-key prune.
-        where.append("e.session_id IN {session_ids:Array(String)}")
-        params["session_ids"] = [str(s) for s in q.session_ids]
-    if q.run_id is not None:
-        where.append("e.run_id = {run_id:String}")
-        params["run_id"] = q.run_id
-    if q.as_of is not None:
-        # Both axes come from server/temporal_sql so every leg agrees:
-        # knowledge_time = written by T and not retired/deleted by T;
-        # valid_time = valid_at, else the event date (temporal_anchor), else
-        # the ingest clock — OR-form so the created_at prune stays fast.
-        where.append(
-            as_of_predicate(
-                q.as_of_basis,
-                alias="e",
-                invalid_col="invalid_at",
-                tomb_col="tombstoned_at",
-            )
-        )
-        params["as_of"] = q.as_of
+    # Hard tag filter — `tags` unless tags_soft, in which case they become a ranking
+    # boost (built in vector_search) rather than an eligibility gate. `exclude_tags` is
+    # always a hard gate, tags_soft or not.
+    where += hard_tag_where(q, params)
+    where += read_bounds(q, params)
     if q.category and not q.category_soft:
         # Hard-filter to memory_keys linked to a category with this name;
         # subquery resolves name → id then joins through memory_categories.

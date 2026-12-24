@@ -1,46 +1,34 @@
 """The repository-job sandbox's pieces that need no bubblewrap: the seccomp
-program, the mounts a job gets, and the fallback when the host has no sandbox."""
+program, the mounts a job gets, and the fallback when the host has no sandbox.
+Linux's sandbox on any host (macOS's Seatbelt one: test_repo_job_seatbelt.py)."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import os
+import shutil
 import signal
-import struct
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from server.code.app.index import sandbox
+from server.code.app.index import bootstrap, gitrepo, sandbox
 from server.code.app.index.output_mask import Unmasked
-from tests.unit.code_fixtures import git_config, repo_config
+from tests.fixtures.bpf import run_bpf
+from tests.unit.code_fixtures import ample_disk_space, git_config, repo_config
 
 EPERM = sandbox.SECCOMP_RET_ERRNO_EPERM
 KILL = sandbox.SECCOMP_RET_KILL_PROCESS
 ALLOW = sandbox.SECCOMP_RET_ALLOW
 
 
-def _run_bpf(program: bytes, arch: int, nr: int, arg0: int = 0) -> int:
-    """Evaluate the classic-BPF seccomp program for one (arch, syscall nr, first
-    argument): the five instructions it uses — load word, jeq, jge, jset, ret."""
-    ins = [struct.unpack("=HBBI", program[i : i + 8]) for i in range(0, len(program), 8)]
-    data = {0: nr, 4: arch, 16: arg0}
-    acc, pc = 0, 0
-    while True:
-        code, jt, jf, k = ins[pc]
-        if code == 0x20:
-            acc = data[k]
-        elif code in (0x15, 0x35, 0x45):
-            hit = {0x15: acc == k, 0x35: acc >= k, 0x45: bool(acc & k)}[code]
-            pc += jt if hit else jf
-        elif code == 0x06:
-            return k
-        else:
-            raise AssertionError(f"unexpected BPF opcode {code:#x}")
-        pc += 1
+@pytest.fixture(autouse=True)
+def _bwrap(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sandbox, "_SEATBELT", False)
 
 
 @pytest.mark.parametrize(("machine", "column"), [("x86_64", 0), ("aarch64", 1)])
@@ -48,11 +36,11 @@ def test_seccomp_refuses_each_denied_syscall_and_allows_the_rest(machine: str, c
     program = sandbox.seccomp_filter(machine)
     arch = sandbox._AUDIT_ARCH[machine]
     for name, numbers in sandbox._DENIED_SYSCALLS.items():
-        assert _run_bpf(program, arch, numbers[column]) == EPERM, name
+        assert run_bpf(program, arch, numbers[column]) == EPERM, name
     # read, write, openat, clone, execve stay allowed
     allowed = {"x86_64": (0, 1, 257, 56, 59), "aarch64": (63, 64, 56, 220, 221)}[machine]
     for nr in allowed:
-        assert _run_bpf(program, arch, nr) == ALLOW
+        assert run_bpf(program, arch, nr) == ALLOW
 
 
 @pytest.mark.parametrize(
@@ -66,17 +54,17 @@ def test_seccomp_refuses_a_clone_into_a_new_user_namespace(
     program = sandbox.seccomp_filter(machine)
     arch = sandbox._AUDIT_ARCH[machine]
     fork_flags = 0x01200011  # CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SIGCHLD
-    assert _run_bpf(program, arch, clone, fork_flags) == ALLOW
-    assert _run_bpf(program, arch, clone, fork_flags | sandbox.CLONE_NEWUSER) == EPERM
-    assert _run_bpf(program, arch, clone3) == sandbox.SECCOMP_RET_ERRNO_ENOSYS
+    assert run_bpf(program, arch, clone, fork_flags) == ALLOW
+    assert run_bpf(program, arch, clone, fork_flags | sandbox.CLONE_NEWUSER) == EPERM
+    assert run_bpf(program, arch, clone3) == sandbox.SECCOMP_RET_ERRNO_ENOSYS
 
 
 def test_seccomp_kills_another_architecture_and_x32_calls() -> None:
     program = sandbox.seccomp_filter("x86_64")
     i386 = 0x40000003
-    assert _run_bpf(program, i386, 26) == KILL  # ptrace by its i386 number
+    assert run_bpf(program, i386, 26) == KILL  # ptrace by its i386 number
     x32_unshare = 0x40000000 | 272
-    assert _run_bpf(program, sandbox._AUDIT_ARCH["x86_64"], x32_unshare) == EPERM
+    assert run_bpf(program, sandbox._AUDIT_ARCH["x86_64"], x32_unshare) == EPERM
 
 
 def test_seccomp_names_the_syscalls_the_plan_lists() -> None:
@@ -179,7 +167,8 @@ def test_toolchains_on_path_are_mounted_but_nothing_under_the_server_home(
 
 def test_network_jobs_reach_the_relay_only() -> None:
     env = {"YARN_HTTP_PROXY": "", "YARN_HTTPS_PROXY": ""}
-    sandbox._network_env(env)
+    sock = f"{sandbox._EGRESS_INSIDE}/proxy.sock"
+    sandbox._network_env(env, sandbox.RELAY_URL, sandbox._RELAY_INSIDE, sock, "/tmp/home")
     assert env["HTTPS_PROXY"] == env["https_proxy"] == sandbox.RELAY_URL
     assert env["YARN_HTTP_PROXY"] == env["YARN_HTTPS_PROXY"] == sandbox.RELAY_URL
     assert git_config(env)["http.proxy"] == sandbox.RELAY_URL
@@ -319,6 +308,96 @@ def test_the_probe_says_no_without_prlimit(monkeypatch) -> None:
     assert sandbox._probe() is False
 
 
+CHOOM = ["/usr/bin/choom", "-n", "1000", "--"]
+
+
+def _spawns(monkeypatch: pytest.MonkeyPatch, *, run: bool) -> list[list[str]]:
+    """The argv of each job started; with `run` the job runs, else its start fails."""
+    real = asyncio.create_subprocess_exec
+    seen: list[list[str]] = []
+
+    async def spawn(*argv, **kw):
+        seen.append(list(argv))
+        if not run:
+            raise OSError("not started")
+        return await real(*argv, **kw)
+
+    monkeypatch.setattr(sandbox.asyncio, "create_subprocess_exec", spawn)
+    return seen
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the sandbox is Linux-only")
+async def test_choom_starts_a_sandboxed_job_in_front_of_prlimit(monkeypatch, tmp_path) -> None:
+    """The score is set before the job's first instruction, so every process it
+    forks inherits it: no write after the spawn, which would race that fork."""
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "code_sandbox_cpu_seconds", 60)
+    monkeypatch.setattr(sandbox, "_available", True)
+    monkeypatch.setattr(sandbox.shutil, "which", lambda name: f"/usr/bin/{name}")
+    seen = _spawns(monkeypatch, run=False)
+    with pytest.raises(OSError, match="not started"):
+        await sandbox.run_sandboxed(
+            ["true"], env={"PATH": "/usr/bin:/bin"}, timeout_s=5, cwd=tmp_path
+        )
+    assert seen[0][:6] == [*CHOOM, "/usr/bin/prlimit", "--cpu=60:60"]
+
+
+@pytest.mark.parametrize(("linux", "prefix"), [(True, CHOOM), (False, [])])
+async def test_without_the_sandbox_choom_starts_the_job_on_linux(
+    monkeypatch, linux: bool, prefix: list[str]
+) -> None:
+    monkeypatch.setattr(sandbox, "_LINUX", linux)
+    monkeypatch.setattr(sandbox.shutil, "which", lambda name: f"/usr/bin/{name}")
+    seen = _spawns(monkeypatch, run=False)
+    with pytest.raises(OSError, match="not started"):
+        await sandbox.run_job(["true"], env={"PATH": "/usr/bin:/bin"}, timeout_s=5)
+    assert seen == [[*prefix, "true"]]
+
+
+async def test_without_choom_jobs_run_at_the_servers_score_after_one_warning(
+    monkeypatch, caplog
+) -> None:
+    monkeypatch.setattr(sandbox, "_LINUX", True)
+    monkeypatch.setattr(sandbox.shutil, "which", lambda _name: None)
+    seen = _spawns(monkeypatch, run=True)
+    for _ in range(2):
+        done = await sandbox.run_job(["true"], env={"PATH": "/usr/bin:/bin"}, timeout_s=10)
+        assert done.returncode == 0
+    assert seen == [["true"], ["true"]]
+    warned = [r for r in caplog.records if "choom not on PATH" in r.getMessage()]
+    assert len(warned) == 1 and warned[0].levelname == "WARNING"
+
+
+def test_the_probe_needs_no_choom(monkeypatch) -> None:
+    monkeypatch.setattr(
+        sandbox.shutil, "which", lambda name: None if name == "choom" else f"/usr/bin/{name}"
+    )
+    monkeypatch.setattr(sandbox.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(
+        sandbox.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="")
+    )
+    monkeypatch.setattr(sandbox, "_probe_job", lambda: subprocess.CompletedProcess([], 0, b"", b""))
+    monkeypatch.setattr(sandbox, "_disable_userns", False)
+    assert sandbox._probe() is True
+
+
+def _own_score() -> str:
+    return Path("/proc/self/oom_score_adj").read_text()
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or not shutil.which("choom"), reason="choom sets the score on Linux"
+)
+async def test_a_plain_job_and_what_it_forks_start_at_oom_score_1000(monkeypatch) -> None:
+    monkeypatch.setattr(sandbox, "_available", False)
+    own = _own_score()
+    script = "cat /proc/self/oom_score_adj; sh -c 'cat /proc/self/oom_score_adj'"
+    done = await sandbox.run_job(["sh", "-c", script], env={"PATH": "/usr/bin:/bin"}, timeout_s=10)
+    assert (done.returncode, done.stdout) == (0, b"1000\n1000\n")
+    assert _own_score() == own
+
+
 def test_a_relative_or_home_holding_path_entry_mounts_nothing(tmp_path: Path, monkeypatch) -> None:
     home = tmp_path / "home" / "loom"
     home.mkdir(parents=True)
@@ -340,7 +419,7 @@ def test_without_the_sandbox_the_ingest_pass_skips_self_registered_network_entri
     from server.code.app.index.pass_budget import CodeIngestResult
 
     entries = [
-        SimpleNamespace(org="o", namespace=ns, source=source, git_remote=remote)
+        SimpleNamespace(org="o", namespace=ns, repo="acme/a", source=source, git_remote=remote)
         for ns, source, remote in [
             ("operator-net", "config", "https://github.com/a/b.git"),
             ("self-net", "registry", "https://evil.example:8123/a.git"),
@@ -371,7 +450,9 @@ def test_the_git_waiver_lets_only_the_git_callers_reach_a_self_registered_networ
     from server.settings import settings
 
     network, local = (
-        SimpleNamespace(org="o", namespace=ns, source="registry", git_remote=remote)
+        SimpleNamespace(
+            org="o", namespace=ns, repo="acme/widgets", source="registry", git_remote=remote
+        )
         for ns, remote in [
             ("self-net", "https://git.example:8443/acme/widgets.git"),
             ("self-local", "/srv/mirrors/widgets.git"),
@@ -563,7 +644,21 @@ def test_a_path_holding_no_loom_data_gets_no_cover(tmp_path: Path, monkeypatch) 
     tools = tmp_path / "tools"
     tools.mkdir()
     monkeypatch.chdir(tmp_path)
-    assert sandbox._hidden([str(tools), "/usr"]) == []
+    assert sandbox._hidden([str(tools), "/usr"], [tools]) == []
+
+
+def test_a_read_only_prefix_is_mounted_without_its_var(tmp_path: Path, monkeypatch) -> None:
+    """A toolchain's prefix (Homebrew's, whose bin/ is on PATH) is mounted whole, and an
+    empty mount after it covers the var/ its services keep their data in."""
+    prefix = tmp_path / "brew"
+    for d in ("bin", "etc", "var/postgresql@17"):
+        (prefix / d).mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    argv = sandbox._binds([], sandbox.tool_mounts(prefix / "bin"), "")
+    shown = argv.index(str(prefix))
+    assert argv[shown - 1 : shown + 2] == ["--ro-bind", str(prefix), str(prefix)]
+    assert argv[argv.index("--tmpfs", shown) + 1] == str(prefix / "var")
+    assert str(prefix / "etc") not in argv
 
 
 @pytest.mark.parametrize("where", ["checkouts", "checkouts/py"])
@@ -664,12 +759,13 @@ def test_a_refused_layout_is_a_health_problem(tmp_path: Path, monkeypatch) -> No
     ]
 
 
-def _layout_codes(monkeypatch, tmp_path: Path, probed, bwrap_on_path: bool):
+def _layout_codes(monkeypatch, tmp_path: Path, probed, bwrap_on_path: bool, macos=False):
     from server.observability import problems as problems_mod
     from server.observability.problems import HealthState, collect_problems
     from server.settings import settings
 
     monkeypatch.setattr(settings, "code_ingest_enabled", True)
+    monkeypatch.setattr(problems_mod, "_SEATBELT_HOST", macos)
     found = "/usr/bin/bwrap" if bwrap_on_path else None
     monkeypatch.setattr(problems_mod.shutil, "which", lambda name: found)
     state = HealthState(repo_sandbox=probed, repo_sandbox_refusal="sandbox: /x is inside")
@@ -685,6 +781,8 @@ def test_a_refused_layout_before_the_probe_is_an_error_only_with_bwrap(
     # No bwrap: jobs will run unsandboxed and succeed, so health is not degraded.
     assert _layout_codes(monkeypatch, tmp_path, None, bwrap_on_path=False) == warn
     assert _layout_codes(monkeypatch, tmp_path, True, bwrap_on_path=False) == error
+    # macOS has its sandbox without bwrap: there jobs will fail.
+    assert _layout_codes(monkeypatch, tmp_path, None, bwrap_on_path=False, macos=True) == error
 
 
 def test_the_layout_check_and_the_mount_refusal_read_one_list(tmp_path: Path, monkeypatch) -> None:
@@ -756,6 +854,88 @@ def test_the_missing_sandbox_warning_says_what_the_git_waiver_changes(monkeypatc
     assert "not cloned or fetched" not in waived.message and "refused" not in waived.message
 
 
+def _tiers(monkeypatch, on: str | None = None) -> None:
+    """Every compiler tier switched off, but `on`."""
+    from server.observability.problems import COMPILER_TIER_SWITCHES
+    from server.settings import settings
+
+    for switch in COMPILER_TIER_SWITCHES:
+        monkeypatch.setattr(settings, switch, switch == on)
+
+
+@pytest.mark.parametrize(
+    ("waived", "proxy", "tier_on", "severity"),
+    [
+        (True, "http://proxy.example:3128", None, "info"),
+        # Each condition alone keeps the warning: git that reaches remotes directly, a
+        # deployment whose self-registered repositories are not fetched, and any tier
+        # whose jobs would run here.
+        (True, "", None, "warn"),
+        (False, "http://proxy.example:3128", None, "warn"),
+        (True, "http://proxy.example:3128", "code_scip_delta_enabled", "warn"),
+        (True, "http://proxy.example:3128", "code_scip_ts_delta_enabled", "warn"),
+        (True, "http://proxy.example:3128", "code_scip_py_delta_enabled", "warn"),
+        (True, "http://proxy.example:3128", "code_scip_go_delta_enabled", "warn"),
+        (True, "http://proxy.example:3128", "code_scip_jvm_delta_enabled", "warn"),
+        (True, "http://proxy.example:3128", "code_scip_full_enabled", "warn"),
+    ],
+)
+def test_the_missing_sandbox_is_info_where_proxied_git_is_the_only_background_job(
+    monkeypatch, waived: bool, proxy: str, tier_on: str | None, severity: str
+) -> None:
+    """With the git waiver, the operator's proxy and every compiler-tier worker off, the
+    only repository jobs a background worker runs are git jobs that connect to the
+    proxy, and the dashboard's banner does not carry the report. The report still names
+    the build `loom code scip-full` runs by hand, which no switch stops."""
+    from server.observability.problems import HealthState, collect_problems
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "code_ingest_enabled", True)
+    monkeypatch.setattr(settings, "code_self_service_git_unsandboxed", waived)
+    monkeypatch.setattr(settings, "code_git_proxy_url", proxy)
+    _tiers(monkeypatch, tier_on)
+    problems = collect_problems(settings, HealthState(repo_sandbox=False))
+    (found,) = [p for p in problems if p.code == "repo_jobs_unsandboxed"]
+    assert found.severity == severity
+    if severity == "info":
+        assert "LOOM_CODE_GIT_PROXY_URL" in found.message
+        assert "no background job" in found.message
+        assert "`loom code scip-full`, run by hand, still runs" in found.message
+        assert "no egress proxy" not in found.message
+        assert "execute repository code" not in found.message
+
+
+def test_a_required_sandbox_is_an_error_whatever_else_is_set(monkeypatch) -> None:
+    from server.observability.problems import HealthState, collect_problems
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "code_ingest_enabled", True)
+    monkeypatch.setattr(settings, "code_sandbox_required", True)
+    monkeypatch.setattr(settings, "code_git_proxy_url", "http://proxy.example:3128")
+    _tiers(monkeypatch)
+    problems = collect_problems(settings, HealthState(repo_sandbox=False))
+    (found,) = [p for p in problems if p.code == "repo_jobs_unsandboxed"]
+    assert found.severity == "error"
+
+
+def test_the_tier_switches_are_those_of_the_workers_that_run_a_compiler_tier() -> None:
+    """A new tier worker joins the list, or its jobs would run behind an `info` and on
+    the chart's web pods (`scripts/gates/helm_compiler_tiers.py`). A tier worker is one
+    whose module runs the compiler-tier pass."""
+    from importlib.util import find_spec
+
+    from server.observability.problems import COMPILER_TIER_SWITCHES
+    from server.workers.registry import _WORKERS
+
+    def runs_a_tier(module: str) -> bool:
+        spec = find_spec(module)
+        assert spec is not None and spec.origin is not None
+        return "compiler_tier import" in Path(spec.origin).read_text()
+
+    tiers = {row.enabled for row in _WORKERS if runs_a_tier(row.module)}
+    assert tiers == set(COMPILER_TIER_SWITCHES)
+
+
 @pytest.mark.parametrize(
     ("proxy", "sandboxed", "reported"),
     [
@@ -806,6 +986,7 @@ async def test_scip_full_runs_its_harness_as_a_gated_repository_job(
     repo.get_state.return_value = "a" * 40
     monkeypatch.setattr(store_index, "CodeRepo", lambda: repo)
     monkeypatch.setattr(scip_full, "move_checkout", AsyncMock())
+    ample_disk_space(monkeypatch)
     harness = AsyncMock(return_value=(1, "harness output\n", Unmasked(b"harness output\n")))
     monkeypatch.setattr(compiler_tier, "run_harness", harness)
     cfg = repo_config(
@@ -839,6 +1020,7 @@ async def test_scip_full_runs_in_the_clang_tree_when_clang_is_an_extra_tier(
     repo.get_state.return_value = "a" * 40
     monkeypatch.setattr(store_index, "CodeRepo", lambda: repo)
     monkeypatch.setattr(scip_full, "move_checkout", AsyncMock())
+    ample_disk_space(monkeypatch)
     harness = AsyncMock(return_value=(1, "harness output\n", Unmasked(b"harness output\n")))
     monkeypatch.setattr(compiler_tier, "run_harness", harness)
     cfg = repo_config(
@@ -1005,6 +1187,7 @@ async def test_scip_full_hands_the_sandbox_an_absolute_checkout(
     monkeypatch.setattr(store_index, "CodeRepo", lambda: repo)
     move = AsyncMock()
     monkeypatch.setattr(scip_full, "move_checkout", move)
+    ample_disk_space(monkeypatch)
     harness = AsyncMock(return_value=(1, "", Unmasked(b"")))
     monkeypatch.setattr(compiler_tier, "run_harness", harness)
     cfg = repo_config(git_dir=str(tmp_path / "bare.git"), scip_checkout_dir="")
@@ -1013,3 +1196,224 @@ async def test_scip_full_hands_the_sandbox_an_absolute_checkout(
     checkout = (tmp_path / "checkout").resolve()
     assert move.await_args.args[0] == checkout
     assert harness.await_args.args[1] == checkout
+
+
+@pytest.mark.parametrize(
+    ("remote", "named"),
+    [
+        ("mirror.git", "{cwd}/mirror.git"),
+        ("../up/x.git", "{parent}/up/x.git"),
+        ("file:///abs/x.git", "file:///abs/x.git"),
+        ("file://rel/x.git", "file://rel/x.git"),
+        ("/abs/x.git", "/abs/x.git"),
+        ("https://github.com/o/r.git", "https://github.com/o/r.git"),
+        ("git@github.com:o/r.git", "git@github.com:o/r.git"),
+    ],
+)
+def test_a_job_names_a_local_remote_by_its_absolute_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, remote: str, named: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    expected = named.format(cwd=tmp_path, parent=tmp_path.parent)
+    assert gitrepo.job_remote(remote) == expected
+    if gitrepo.is_local_remote(remote):
+        assert gitrepo.remote_access(remote)["readonly"] == [Path(expected.removeprefix("file://"))]
+
+
+@pytest.mark.parametrize(
+    ("remote", "mounted"),
+    [
+        ("{work}/src/team/widgets", "{work}/src"),
+        ("file://{work}/src/team/widgets", "{work}/src"),
+        ("{work}/src", "{work}/src"),
+        # under two listed directories, one under the other: the outer one
+        ("{work}/src/deep/widgets.git", "{work}/src"),
+        # under no listed directory: the path itself
+        ("{work}/src-old/widgets", "{work}/src-old/widgets"),
+        ("/srv/mirrors/widgets.git", "/srv/mirrors/widgets.git"),
+        ("file:///srv/mirrors/widgets.git", "/srv/mirrors/widgets.git"),
+        # under a listed directory that is not there, which no job mounts: the path itself
+        ("{work}/gone/widgets", "{work}/gone/widgets"),
+        # in the `var` a job hides under the listed directory it mounts: the path itself
+        ("{work}/src/var/widgets.git", "{work}/src/var/widgets.git"),
+        ("file://{work}/src/var", "{work}/src/var"),
+        ("{work}/src/variant/widgets.git", "{work}/src"),
+    ],
+)
+def test_a_job_mounts_the_listed_directory_that_holds_a_local_remote(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, remote: str, mounted: str
+) -> None:
+    """Fails when a job reading a path under a directory LOOM_CODE_LOCAL_ROOTS lists
+    mounts the path itself: a link put at the path after it was admitted would then be
+    mounted through, out of the listed directory. It mounts the listed directory that
+    holds the path, the outer one where another is listed under it, and nothing else of
+    the host; a path under no listed directory, under one no job mounts, or in a place
+    a job hides under the one it mounts, is mounted itself, and no remote job has the
+    network."""
+    from server.settings import settings
+
+    base = Path(os.path.realpath(tmp_path))
+    work = base / "work"
+    (work / "src" / "deep").mkdir(parents=True)
+    (base / "home").mkdir()
+    monkeypatch.setenv("HOME", str(base / "home"))
+    remote, mounted = remote.format(work=work), mounted.format(work=work)
+    # the inner of the two nested ones first: the outer one is kept in any order
+    monkeypatch.setattr(settings, "code_local_roots", f"{work}/src/deep,{work}/src,{work}/gone")
+    assert gitrepo.remote_access(remote) == {"readonly": [Path(mounted)]}
+    monkeypatch.setattr(settings, "code_local_roots", "")
+    assert gitrepo.remote_access(remote) == {"readonly": [Path(remote.removeprefix("file://"))]}
+
+
+def test_a_read_of_a_local_remote_asks_git_to_fetch_no_missing_object() -> None:
+    """Fails when the environment of a job that reads a path lacks GIT_NO_LAZY_FETCH=1:
+    the repository at the path has a config of its own, which can name a remote for its
+    missing objects. A network remote's job does not carry it."""
+    for remote in ("/srv/mirrors/widgets.git", "file:///srv/mirrors/widgets.git", "mirror.git"):
+        assert gitrepo.auth_env("", remote)["GIT_NO_LAZY_FETCH"] == "1", remote
+    for remote in ("https://github.com/o/r.git", "git@github.com:o/r.git"):
+        assert "GIT_NO_LAZY_FETCH" not in gitrepo.auth_env("", remote), remote
+    assert "GIT_NO_LAZY_FETCH" not in gitrepo.auth_env()
+
+
+def test_a_path_no_job_mounts_is_told_why(tmp_path: Path, monkeypatch) -> None:
+    """Fails when `mount_refusal` and the mounts of a job disagree: the server's HOME
+    and each directory above it, a path of the host's system and a path that is not
+    there are refused, each with its kind, and are the paths `_readonly_paths` leaves
+    out; a directory under HOME and one beside it are mounted."""
+    home = tmp_path / "home" / "loom"
+    (home / "src").mkdir(parents=True)
+    (tmp_path / "work").mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    kinds = {
+        home: "home",
+        home.parent: "home",
+        Path("/"): "home",
+        Path("/usr"): "system",
+        Path("/usr/share"): "system",
+        tmp_path / "absent": "missing",
+        home / "src": "",
+        tmp_path / "work": "",
+    }
+    for path, kind in kinds.items():
+        assert sandbox.mount_refusal(path) == kind, path
+    mounted = sandbox._readonly_paths({"PATH": ""}, list(kinds))
+    for path, kind in kinds.items():
+        assert (path in mounted) is (kind == ""), path
+
+
+def test_a_path_a_job_hides_under_its_mount_is_told_where(tmp_path: Path, monkeypatch) -> None:
+    """Fails when `hidden_by` and the mounts of a job disagree: each directory `_hidden`
+    covers with an empty mount under a read-only mount (its `var`, Loom's mirrors and
+    checkouts) is one `hidden_places` names, and is answered for itself and for a path
+    below it, and for no path beside it. Nothing under the mount is resolved or read:
+    the places are compared as written."""
+    from server.settings import settings
+
+    base = Path(os.path.realpath(tmp_path))
+    mount = base / "src"
+    for d in ("var/lib", "data/repos", "checkouts", "variant"):
+        (mount / d).mkdir(parents=True)
+    (base / "home").mkdir()
+    monkeypatch.setenv("HOME", str(base / "home"))
+    monkeypatch.setattr(settings, "code_repos_root", str(mount / "data" / "repos"))
+    monkeypatch.setattr(settings, "code_scip_checkout_dir", str(mount / "checkouts"))
+    covered = {dest for dest, _args in sandbox._hidden([str(mount)], [mount])}
+    assert covered == {str(mount / d) for d in ("var", "data/repos", "checkouts")}
+    assert set(sandbox.hidden_places(mount)) == covered
+    hidden = {
+        "var": "var",
+        "var/lib/x.git": "var",
+        "var/absent": "var",
+        "data/repos/acme/widgets.git": "data/repos",
+        "checkouts/acme": "checkouts",
+    }
+    for path, by in hidden.items():
+        assert sandbox.hidden_by(mount, mount / path) == str(mount / by), path
+    for shown in ("", "variant", "variant/x.git", "data", "data/repos-old", "checkouts-old"):
+        assert sandbox.hidden_by(mount, mount / shown) == "", shown
+    # mounted itself, a path under a hidden directory has nothing at or above it hidden
+    inner = mount / "var" / "lib" / "x.git"
+    assert sandbox.hidden_by(inner, inner) == ""
+    assert sandbox.hidden_by(mount / "var", inner) == ""
+
+
+def test_a_hidden_place_that_is_a_link_is_a_mount_no_answer_is_given_for(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Fails when a mount is answered for though a place a job hides under it is a link
+    or passes through one. The job hides such a place where the link leads (`_hidden`
+    resolves it), and the comparison of text names the place as written: for a path
+    under the directory the link leads to the two disagree, so `mount_fault` answers
+    the link, with the place, before any path is compared."""
+    from server.settings import settings
+
+    base = Path(os.path.realpath(tmp_path))
+    (base / "home").mkdir()
+    monkeypatch.setenv("HOME", str(base / "home"))
+    var_link, through = base / "var-link", base / "through"
+    (var_link / "team").mkdir(parents=True)
+    (var_link / "var").symlink_to(var_link / "team")
+    (through / "real" / "checkouts").mkdir(parents=True)
+    (through / "link").symlink_to(through / "real")
+    monkeypatch.setattr(settings, "code_scip_checkout_dir", str(through / "link" / "checkouts"))
+    layouts = {
+        var_link: ("var", "team"),
+        through: ("link/checkouts", "real/checkouts"),
+    }
+    for mount, (written, leads_to) in layouts.items():
+        covered = {dest for dest, _args in sandbox._hidden([str(mount)], [mount])}
+        assert covered & {str(mount / written), str(mount / leads_to)}, mount
+        assert os.path.samefile(mount / written, mount / leads_to)
+        inside = mount / leads_to / "x.git"
+        assert sandbox.hidden_by(mount, inside) == ""
+        assert gitrepo.mount_fault(str(inside), str(mount)) == ("link", str(mount / written))
+
+
+def test_a_path_in_loom_data_is_told_from_one_beside_it(tmp_path: Path, monkeypatch) -> None:
+    """Fails when `in_data` misses a mirror, a checkout or the directories that hold
+    them, in any spelling, or names a path beside them: it is the test the mounts Loom
+    adds on its own are refused by."""
+    from server.settings import settings
+
+    for d in ("repos/acme/widgets.git", "checkouts/acme", "beside"):
+        (tmp_path / d).mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "repos" / "acme")
+    monkeypatch.setattr(settings, "code_repos_root", str(tmp_path / "repos"))
+    monkeypatch.setattr(settings, "code_scip_checkout_dir", str(tmp_path / "checkouts"))
+    for inside in ("repos", "repos/acme/widgets.git", "checkouts/acme", "repos/absent", "link"):
+        assert sandbox.in_data(tmp_path / inside), inside
+    for outside in ("beside", "repos-old", "."):
+        assert not sandbox.in_data(tmp_path / outside), outside
+    with pytest.raises(PermissionError, match="is inside Loom's data"):
+        sandbox._refuse_in_data([tmp_path / "beside", tmp_path / "link"])
+    sandbox._refuse_in_data([tmp_path / "beside"])
+
+
+async def test_relative_mirror_and_remote_reach_the_job_absolute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A macOS job runs in its scratch directory: every path it is given is absolute,
+    as the paths it may read and write are. The options of the fetch and of the clone
+    end before the path each reads: `--` stands directly before it."""
+    jobs: list[tuple[list[str], dict[str, Any]]] = []
+
+    async def run_job(argv: list[str], **kw: Any) -> sandbox.JobResult:
+        jobs.append((argv, kw))
+        return sandbox.JobResult(0, b"", b"")
+
+    monkeypatch.setattr(sandbox, "run_job", run_job)
+    monkeypatch.chdir(tmp_path)
+    await gitrepo.fetch("mirror.git", "source", "main")
+    cfg = repo_config(git_dir="clone.git", git_remote="source")
+    assert await bootstrap.clone_mirror(cfg) == ""
+    (fetch_argv, fetch_kw), (clone_argv, clone_kw) = jobs
+    source = str(tmp_path / "source")
+    assert fetch_argv[fetch_argv.index("--git-dir") + 1] == str(tmp_path / "mirror.git")
+    assert source in fetch_argv and "source" not in fetch_argv
+    assert fetch_argv[fetch_argv.index(source) - 1] == "--"
+    assert fetch_kw["writable"] == [tmp_path / "mirror.git"]
+    assert source in clone_argv
+    assert clone_argv[clone_argv.index(source) - 1] == "--"
+    assert Path(clone_argv[-1]).is_absolute() and clone_kw["writable"] == [Path(clone_argv[-1])]
+    assert fetch_kw["readonly"] == clone_kw["readonly"] == [tmp_path / "source"]

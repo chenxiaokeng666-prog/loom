@@ -1,11 +1,13 @@
 """The dashboard is served at the server root without taking any API answer:
-only its views' paths are pages, and any other path keeps the router's 404."""
+only its views' paths are pages, a browser's page load of another path outside the API is
+the page with a 404, and any other request keeps the router's JSON 404."""
 
 from __future__ import annotations
 
 import os
 import re
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -61,8 +63,9 @@ def _state_ts_page_segments() -> set[str]:
 def test_page_segments_are_the_frontend_views() -> None:
     from server.identity.app.dashboard_routes import PAGE_SEGMENTS
 
-    # `assistant` and `help` are no views: bookmarked addresses the dashboard answers.
-    assert _state_ts_page_segments() | {"assistant", "help"} == set(PAGE_SEGMENTS)
+    # `assistant`, `help` and `library` are no views: bookmarked addresses the dashboard
+    # answers.
+    assert _state_ts_page_segments() | {"assistant", "help", "library"} == set(PAGE_SEGMENTS)
 
 
 def test_no_api_route_uses_a_page_segment() -> None:
@@ -108,6 +111,53 @@ def test_api_answers_are_unchanged(client, path: str, status: int, body) -> None
         assert r.json() == body
 
 
+_PAGE_LOAD = {"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"}
+
+
+@pytest.mark.parametrize("path", ["/sharing", "/memoriesx", "/me/tokens", "/robots.txt/x"])
+def test_a_page_load_of_an_unknown_path_is_the_dashboard_with_a_404(
+    client, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A browser that opens an address no route serves gets the dashboard, whose router says
+    no page is there, with status 404, also where page loads go to an aggregator. Fails when
+    it is the raw JSON 404 again, a redirect, or a 200 a crawler or a probe would take for a
+    page."""
+    from server.settings import settings
+
+    for redirect in ("", "https://aggregator.example/"):
+        monkeypatch.setattr(settings, "dashboard_redirect_url", redirect)
+        r = client.get(path, headers=_PAGE_LOAD, follow_redirects=False)
+        assert r.status_code == 404, redirect
+        assert _PAGE_MARK in r.text and "window.__LOOM_AUTH_DISABLED" in r.text
+        assert r.headers["cache-control"] == "no-store"
+        assert "nonce-" in r.headers["content-security-policy"]
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "headers", "status"),
+    [
+        # The API and its discovery keep the JSON 404 for a browser too.
+        ("GET", "/v1/x", _PAGE_LOAD, 404),
+        ("GET", "/v1/me/x", _PAGE_LOAD, 404),
+        ("GET", "/.well-known/oauth-protected-resource/mcp", _PAGE_LOAD, 404),
+        ("GET", "/mcp/x", _PAGE_LOAD, 404),
+        # No page load: a client that does not accept HTML, or a write.
+        ("GET", "/sharing", {"Accept": "application/json"}, 404),
+        ("GET", "/sharing", {"Accept": "*/*"}, 404),
+        ("POST", "/sharing", _PAGE_LOAD, 404),
+        # A missing asset is no page, whatever the browser accepts.
+        ("GET", "/assets/x.js", _PAGE_LOAD, 404),
+    ],
+)
+def test_other_unknown_paths_keep_the_json_404(
+    client, method: str, path: str, headers: dict[str, str], status: int
+) -> None:
+    r = client.request(method, path, headers=headers, follow_redirects=False)
+    assert r.status_code == status, r.text
+    assert _PAGE_MARK not in r.text
+    assert r.headers["content-type"].startswith("application/json")
+
+
 @pytest.mark.parametrize(
     "path,statuses",
     [
@@ -136,9 +186,15 @@ def test_get_routes_still_answer_json(client, path: str, statuses: tuple[int, ..
         "/memories",
         "/memories/",
         "/memories/m-1",
+        "/clean-up",
         "/copy-rules",
+        "/documents?collection=col-q3",
+        # every link the server builds names it: the page moves it to /documents
+        "/library?collection=col-q3",
         "/admin/review_queue",
         "/settings?tab=tokens",
+        # where a source worker profile's authorization server sends the browser back
+        "/worker-connect/callback?state=s&code=c",
     ],
 )
 def test_page_paths_serve_the_dashboard(client, path: str) -> None:
@@ -150,6 +206,28 @@ def test_page_paths_serve_the_dashboard(client, path: str) -> None:
     assert "nonce-" in csp
     # No window of another origin keeps a handle on the dashboard to navigate it.
     assert r.headers["cross-origin-opener-policy"] == "same-origin"
+
+
+@pytest.mark.parametrize(
+    ("path", "policy"),
+    [
+        ("/worker-connect/callback?state=s&code=c", "no-referrer"),
+        ("/worker-connect/callback", "no-referrer"),
+        ("/worker-connect/callback/", "no-referrer"),
+        ("/worker-connect", "no-referrer"),
+        ("/", "same-origin"),
+        ("/memories", "same-origin"),
+        ("/settings?tab=tokens", "same-origin"),
+    ],
+)
+def test_only_the_worker_connect_page_sends_no_referrer(client, path: str, policy: str) -> None:
+    """The address an authorization server sends the browser back to holds a code until the
+    page's script takes it out, so no request that page causes carries the address. Fails
+    when that page answers the default policy or two policies, or when another page stops
+    answering `same-origin`."""
+    r = client.get(path, follow_redirects=False)
+    assert r.status_code == 200 and _PAGE_MARK in r.text
+    assert r.headers.get_list("referrer-policy") == [policy]
 
 
 _NAV = {"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
@@ -186,6 +264,31 @@ def test_the_page_says_whether_the_assistant_chat_is_set_up(client, monkeypatch,
     monkeypatch.setattr(settings, "assistant_enabled", url)
     r = client.get("/memories")
     assert f"window.__LOOM_ASSISTANT = {'true' if on else 'false'};" in r.text
+
+
+def test_a_signed_in_page_names_no_single_user(client) -> None:
+    r = client.get("/memories")
+    assert "__LOOM_AUTH_OFF_SUBJECT" not in r.text
+    assert "__LOOM_AUTH_OFF_ORG" not in r.text
+
+
+def test_an_auth_off_page_names_the_single_user_and_its_org(client, monkeypatch) -> None:
+    """With auth off the dashboard acts as the subject and org a no-token MCP or HTTP call
+    acts as, written as script-safe literals: the org is operator text."""
+    from server.auth import default_namespace
+    from server.settings import settings
+
+    async def _provisioned() -> None:
+        return None
+
+    monkeypatch.setattr(default_namespace, "ensure_default_namespace_cached", _provisioned)
+    monkeypatch.setattr(settings, "auth_required", False)
+    monkeypatch.setattr(settings, "identity_provider", "single-user")
+    monkeypatch.setattr(settings, "self_signup_org", "acme</script>")
+    r = client.get("/memories")
+    assert "window.__LOOM_AUTH_DISABLED = true;" in r.text
+    assert 'window.__LOOM_AUTH_OFF_SUBJECT = "you";' in r.text
+    assert 'window.__LOOM_AUTH_OFF_ORG = "acme<\\/script>";' in r.text
 
 
 def test_a_referer_on_the_default_port_is_the_public_origin(client, monkeypatch) -> None:
@@ -231,6 +334,9 @@ def test_a_missing_build_answers_503_on_pages(client, tmp_path, monkeypatch) -> 
     monkeypatch.setattr(_assets_mount(app).app, "all_directories", [tmp_path / "absent/assets"])
     assert client.get("/memories").status_code == 503
     assert client.get("/assets/index-deadbeef.js").status_code == 404
+    # With no page to serve, a browser's load of an unknown address keeps the JSON 404.
+    miss = client.get("/sharing", headers=_PAGE_LOAD)
+    assert miss.status_code == 404 and miss.headers["content-type"].startswith("application/json")
 
 
 @pytest.mark.parametrize("path", ["/v1/whoami", "/", "/assets/index-deadbeef.js"])
@@ -247,3 +353,35 @@ def test_hsts_max_age_zero_sends_no_hsts(client, monkeypatch: pytest.MonkeyPatch
     r = client.get("/v1/whoami")
     assert "strict-transport-security" not in r.headers
     assert r.headers["x-frame-options"] == "DENY"
+
+
+@pytest.mark.parametrize(
+    ("over", "peer", "on"),
+    [
+        ({}, "127.0.0.1", True),
+        ({}, "10.0.0.7", False),
+        ({"public_base_url": "https://loom.example"}, "127.0.0.1", False),
+        ({"identity_provider": "gateway", "auth_required": True}, "127.0.0.1", False),
+    ],
+)
+def test_the_page_says_whether_its_user_decides_as_the_single_user(
+    client, monkeypatch, over: dict[str, Any], peer: str, on: bool
+) -> None:
+    """Fails when the dashboard offers the single user's decisions (publish, accept,
+    review) on a server others can reach, to a page loaded from another host, or with
+    sign-in on; or withholds them from the local single user."""
+    from starlette.testclient import TestClient
+
+    from server.auth import default_namespace
+    from server.main import app
+    from tests.unit.single_user import serve
+
+    async def provisioned() -> None:
+        return None
+
+    monkeypatch.setattr(default_namespace, "ensure_default_namespace_cached", provisioned)
+    serve(monkeypatch, **over)
+    page = TestClient(app, client=(peer, 50000), base_url="http://localhost:7777")
+    r = page.get("/memories")
+    assert r.status_code == 200, r.text
+    assert f"window.__LOOM_SINGLE_USER = {'true' if on else 'false'};" in r.text

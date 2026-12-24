@@ -11,38 +11,57 @@ test.beforeAll(({ browser }, testInfo) => warmUp(browser, testInfo));
 
 const LCP_BUDGET_MS = 2000;
 const LONG_TASK_BUDGET_MS = 1500;
-// The most a route reads is 14 times, the sidebar's Auto-resolved probe and its count of the
-// skill drafts that wait included: Library, Review queue, Guardrails and Usage read that
-// many. The budget is that ceiling, so one more read on any of those routes fails here.
-const CALL_BUDGET = 14;
+// Every route makes 12 reads besides its own: the shell's health, whoami, the caller's
+// namespaces and, for an org or platform admin, the org's namespaces (`namespace.list`),
+// the header's grants and task counts, and the sidebar's badges (the review counts, two
+// calls since one names at most 20 kinds, the budget, the new clients, whether the namespace
+// holds a watched edge, and the Runs badge). The most a route reads is 16 times, four of
+// them its own: Usage reads that many. The budget is that ceiling, so one more read on it
+// fails here.
+const CALL_BUDGET = 16;
+// An empty Documents page reads 17 times: it also reads the kinds of file the server takes
+// (`knowledge.formats`), which its text names. Its Sources panel open on the Live tab reads
+// once more, the live sources. The worker accounts wait for the Sources tab, but the
+// panel's list does not: that read draws the header's toggle that closes the panel, with
+// its count and marks, and the toggle hides until the list is read.
+const ROUTE_CALL_BUDGET: Record<string, number> = {
+  "/documents": 17,
+  "/library?sources=open&sources_tab=live": 18,
+};
 
 // A read a route makes exactly once on load: none means the page did not read what it
 // shows, and a second is a duplicate read.
 const ONE_READ: Record<string, string> = {
   "/copy-rules": "memory.copy_rule.list",
+  "/library?sources=open&sources_tab=live": "live.source.list",
 };
 
 // An op a route calls only when its reader asks: a preview is asked for from a rule's
-// menu, and the past runs are read when their section is opened.
+// menu, the past runs are read when their section is opened, and the live sources when
+// their tab is shown.
 const NOT_ON_LOAD: Record<string, string> = {
   "/copy-rules": "memory.copy_rule.run",
+  "/documents": "live.source.list",
 };
 
 const ROUTES: Array<[string, string]> = [
   ["Memories", "/memories"],
+  ["Clean up", "/clean-up"],
   ["Recall", "/recall"],
   ["Copy rules", "/copy-rules"],
   ["Settings", "/settings"],
   ["Connected accounts", "/settings/connected-accounts"],
   ["Repositories", "/repositories"],
   ["Flow", "/flow"],
-  ["Library", "/library"],
+  ["Documents", "/documents"],
+  ["Library live sources", "/library?sources=open&sources_tab=live"],
   ["Skills", "/skills"],
   ["Conversations", "/conversations"],
   ["Graph", "/graph"],
   ["Namespaces in your org", "/spaces"],
   ["Profile", "/profile"],
   ["Runs", "/runs"],
+  ["Runs history", "/runs?runs_tab=history"],
   ["Tasks", "/tasks"],
   ["Review queue", "/admin/review_queue"],
   ["Health", "/admin/health"],
@@ -51,7 +70,7 @@ const ROUTES: Array<[string, string]> = [
   ["Regression suites", "/admin/suites"],
   ["Audit log", "/admin/activity"],
   ["Usage", "/admin/usage"],
-  ["Agents", "/admin/agents"],
+  ["Usage: Clients", "/admin/usage?tab=clients"],
   ["Users", "/admin/users"],
 ];
 
@@ -72,7 +91,7 @@ for (const [name, path] of ROUTES) {
       }
     });
     // The Runs route renders rows, projected by the request's fields — a field the page reads but did not ask for fails here.
-    const api = await installApi(page, path === "/runs" ? { runRows: 12 } : {});
+    const api = await installApi(page, path === "/runs?runs_tab=history" ? { runRows: 12 } : {});
     // A route that crashes still paints its heading (the error boundary's), so the budget listens for the crash itself.
     const crashes: string[] = [];
     page.on("pageerror", (e) => crashes.push(String(e.message).slice(0, 160)));
@@ -107,10 +126,10 @@ for (const [name, path] of ROUTES) {
     expect(lt, `${name}: ${Math.round(lt)} ms of long tasks over ${LONG_TASK_BUDGET_MS}`).toBeLessThanOrEqual(
       LONG_TASK_BUDGET_MS,
     );
-    expect(
-      calls.length,
-      `${name}: ${calls.length} reads (${calls.join(", ")}) over ${CALL_BUDGET}`,
-    ).toBeLessThanOrEqual(CALL_BUDGET);
+    const budget = ROUTE_CALL_BUDGET[path] ?? CALL_BUDGET;
+    expect(calls.length, `${name}: ${calls.length} reads (${calls.join(", ")}) over ${budget}`).toBeLessThanOrEqual(
+      budget,
+    );
     const once = ONE_READ[path];
     if (once)
       expect(

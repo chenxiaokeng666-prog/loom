@@ -71,7 +71,7 @@ def test_the_entity_extractor_leaves_a_held_row_without_a_failure(monkeypatch, e
     monkeypatch.setattr(memory_repo, "find_unentitied_memories", find)
     monkeypatch.setattr(memory_repo, "apply_entities_batch", apply)
     monkeypatch.setattr(ee, "namespaces_over_cap", under_cap)
-    monkeypatch.setattr(ee, "emit_worker_cost_event_for", lambda **kw: None)
+    monkeypatch.setattr(ee, "emit_split_cost_events", lambda *a, **kw: None)
     monkeypatch.setattr(ee, "_extract", _raise(error))
     result = asyncio.run(ee.run_pass(ee.EntityExtractorConfig()))
     assert result.failures == [] and result.skipped_switched_off == 1 and applied == []
@@ -211,7 +211,8 @@ def test_no_card_task_outlives_a_held_file(error, paths, queued) -> None:
 def test_a_summary_card_whose_embed_is_held_is_a_stub_with_no_warning(error, caplog) -> None:
     from server.code.workers import summary as w
 
-    embedder = SimpleNamespace(embed=_raise(error), model_name="m", dim=3)
+    # A card is stored as a document: the hold comes from its document embed.
+    embedder = SimpleNamespace(embed_many=_raise(error), model_name="m", dim=3)
     live = {"org": "acme", "namespace": "code-a", "scope_type": "file", "scope_path": "a.py"}
     row = asyncio.run(w._card_row(embedder, live, "what a.py does", "llm", "h"))
     assert row["summary"] == "what a.py does" and not row.get("embedding")
@@ -226,7 +227,7 @@ def test_tracker_embedding_records_no_error_for_a_held_namespace(monkeypatch, er
         async def upstream_embeddings_populated(self, org: str, ns: str) -> bool:
             return False
 
-    namespaces = {"t-a": SimpleNamespace(org="acme")}
+    namespaces = [SimpleNamespace(org="acme", namespace="t-a")]
     monkeypatch.setattr(
         "server.tracker.domain.namespaces.configured_namespaces", lambda: namespaces
     )
@@ -248,7 +249,7 @@ def test_tracker_embedding_records_no_error_for_a_held_namespace(monkeypatch, er
 def test_tracker_links_record_no_error_for_a_held_namespace(monkeypatch, error) -> None:
     from server.tracker.workers import links as w
 
-    namespaces = {"t-a": SimpleNamespace(org="acme", restricted=False)}
+    namespaces = [SimpleNamespace(org="acme", namespace="t-a", restricted=False)]
     monkeypatch.setattr(
         "server.tracker.domain.namespaces.configured_namespaces", lambda: namespaces
     )
@@ -265,10 +266,10 @@ def test_session_judging_and_contrasts_record_no_failure_when_held(monkeypatch, 
     llm = SimpleNamespace(complete=_raise(error))
     result = so.DistillResult()
     ch = _CH([{"org": "acme", "namespace": "n", "session_id": "s", "summary_text": "x"}])
-    asyncio.run(so.label_sessions(ch, llm, so.DistillConfig(), result))
+    asyncio.run(so.label_sessions(ch, llm, so.DistillConfig(), result, refused=()))
     assert result.failures == [] and ch.inserted == []
     monkeypatch.setattr(so, "_contrast_pair", _raise(error))
-    asyncio.run(so.distil_contrasts(ch, llm, so.DistillConfig(), result))
+    asyncio.run(so.distil_contrasts(ch, llm, so.DistillConfig(), result, refused=()))
     assert result.failures == [] and result.reflections_written == 0
 
 
@@ -390,10 +391,17 @@ def test_a_held_commit_ends_the_entrys_pass_with_no_error(monkeypatch, error) ->
     monkeypatch.setattr("server.workers.cost_event.emit_worker_cost_event_for", lambda **k: None)
     result = ps.CodeIngestResult()
     cfg = SimpleNamespace(org="acme", namespace="code-a", git_dir="/x", label="a")
-    stream = ps.CommitStream(cfg, object(), "h", "w", ["c1", "c2"], result)
+    state: dict[str, str] = {}
+
+    class _Repo:
+        async def set_state(self, org: str, ns: str, key: str, value: str, **k: Any) -> None:
+            state[key] = value
+
+    stream = ps.CommitStream(cfg, _Repo(), "h", "w", ["c1", "c2"], result)
     stream._ctx = {}
     assert asyncio.run(stream.step(clock=None)) is False
-    assert not result.errors and stream.remaining == 0  # the watermark stays at "w"
+    assert not result.errors and stream.remaining == 0
+    assert state == {ps.SLICE_KEY: "w..c1:0"}  # the watermark stays at "w"
 
 
 @held
@@ -514,29 +522,32 @@ def test_a_bulk_write_answers_a_held_conflict_check(monkeypatch, error) -> None:
     from server.memory.app import bulk_set
     from server.memory.app import conflicts as cf
 
-    async def policy(*_a, **_k) -> str:
-        return "auto_reinforce"
-
     async def threshold(*_a, **_k) -> float:
         return 0.85
 
     monkeypatch.setattr(cf, "check_on_commit", _raise(error))
-    # the call's one policy and threshold read, without a ClickHouse
-    monkeypatch.setattr(cf, "namespace_conflict_policy", policy)
+    # the type's threshold read, without a ClickHouse
     monkeypatch.setattr(cf, "_resolve_threshold", threshold)
     entry = SimpleNamespace(memory_type="semantic", memory_key="k", valid_at=None)
     put = SimpleNamespace(
-        org="acme", namespace="n", agent="a", user_id="-", run_id="-", valid_at=None
+        org="acme",
+        namespace="n",
+        agent="a",
+        user_id="-",
+        session_id="-",
+        run_id="-",
+        valid_at=None,
     )
     with pytest.raises(type(error)):  # not "unchecked": the org's write is held
         asyncio.run(
             bulk_set._bulk_conflict_verdicts(
                 put,
                 [{}],
-                [(entry, "v", None, None, None)],
+                [(entry, "v", [], None, None)],
                 [(0, None, None, None)],
                 [[0.1]],
                 floors={},
+                ns_row=None,
             )
         )
 
@@ -570,7 +581,13 @@ def test_bisect_fusion_lets_a_held_embed_and_rerank_through(monkeypatch, error) 
     with pytest.raises(type(error)):  # not "window_unavailable" with no vector leg
         asyncio.run(
             bf._read_window(
-                _Window(), "acme", "t-a", versions=[], bounds=(None, None), text="crash"
+                _Window(),
+                "acme",
+                "t-a",
+                versions=[],
+                bounds=(None, None),
+                text="crash",
+                carried=(),
             )
         )
     with pytest.raises(type(error)):  # nor the weak path's wider window: `([], {})`
@@ -587,6 +604,7 @@ def test_bisect_fusion_lets_a_held_embed_and_rerank_through(monkeypatch, error) 
                 in_window=set(),
                 text="crash",
                 paths=[],
+                carried=(),
             )
         )
     monkeypatch.setattr(
@@ -595,7 +613,7 @@ def test_bisect_fusion_lets_a_held_embed_and_rerank_through(monkeypatch, error) 
     )
     pool = [bi.Candidate(pr_number=1, title="t", author="a", merged_at="", minor_version="")]
     with pytest.raises(type(error)):  # not "failed" with the fused order kept
-        asyncio.run(bf.rerank_stage(pool, text="crash", force=True))
+        asyncio.run(bf.rerank_stage(pool, text="crash", force=True, carried=()))
 
 
 @held
@@ -776,7 +794,7 @@ def test_a_held_reconcile_heal_records_no_reconcile(monkeypatch, error) -> None:
     monkeypatch.setattr(settings, "code_reconcile_enabled", True)
     monkeypatch.setattr(settings, "code_ingest_dependents_enabled", False)
     monkeypatch.setattr(reconcile, "find_stale_paths", stale)
-    monkeypatch.setattr(ip, "_scope_of", scope)
+    monkeypatch.setattr(ip, "scope_at", scope)
     cfg = SimpleNamespace(
         org="acme", namespace="code-a", git_dir="/g", label="r", embed_reuse_from=""
     )

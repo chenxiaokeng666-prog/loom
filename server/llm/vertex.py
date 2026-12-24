@@ -7,19 +7,22 @@ import json
 import re
 import time
 from collections.abc import Mapping
-from typing import Any
+from dataclasses import replace
+from typing import Any, ClassVar
 
 import httpx
 
 from server.clients._http import get_model_client
 from server.clients._http_errors import raise_for_status_with_detail
+from server.clients._retry import call_budget, unavailable_after_retries
 from server.core.errors import GatewayRequiredError
 from server.core.llm_provider import vertex_route
 from server.llm import customer, traits, vertex_auth
 from server.llm._retry import retrying
+from server.llm.billing import Billed
 from server.llm.client import LLMResult
 from server.llm.json_text import strip_code_fence
-from server.llm.openai import Call, Reply, _report
+from server.llm.openai import Call, Reply
 from server.observability import cost_accumulator
 from server.observability.genai import generation_span
 from server.observability.provider_health import recording
@@ -62,6 +65,18 @@ _SCHEMA_FIELDS = frozenset(
         "propertyOrdering",
     }
 )
+
+
+def _summed(starved: Reply, resent: Reply) -> Reply:
+    """The re-send's reply, counting the tokens of both requests: a starved reply and its
+    re-send are both billed."""
+    return replace(
+        resent,
+        tokens_in=starved.tokens_in + resent.tokens_in,
+        tokens_out=starved.tokens_out + resent.tokens_out,
+        cached_in=starved.cached_in + resent.cached_in,
+        hidden=starved.hidden + resent.hidden,
+    )
 
 
 def _check_schema(schema: object) -> None:
@@ -162,6 +177,15 @@ def _reply(data: dict[str, Any], *, json_mode: bool) -> tuple[Reply, bool]:
     return Reply(text, prompt, output + hidden, cached, hidden, stop), True
 
 
+def _report(gen: Any, model: str, call: Call, reply: Reply) -> None:
+    """A request's reply, booked as it is read, and its usage and content to the request's
+    own span."""
+    billed = Billed(model)
+    billed.add(reply.usage)
+    billed.record(gen)
+    gen.record_content(system=call.system, user=call.user, output=reply.text)
+
+
 def _report_unreported(
     gen: Any, model: str, call: Call, reply: Reply, payload: dict[str, Any], cap: int
 ) -> None:
@@ -209,6 +233,9 @@ async def _post(url: str, payload: dict[str, Any], timeout_s: float) -> dict[str
 
 
 class VertexLLMClient:
+    # The module that reports this client's usage (usage meter): each reply's tokens go
+    # through `Billed` (`_report`); a reply with no usage is charged here.
+    usage_reporter: ClassVar[str] = "server.llm.billing"
     provider = "vertex"
 
     def __init__(self, model: str) -> None:
@@ -237,13 +264,23 @@ class VertexLLMClient:
         response_options = _response_options(call.response_format)
         timeout_s = settings.llm_request_timeout_s
         deadline = time.monotonic() + timeout_s
-        with recording(_SOURCE):
+        # One retry budget for both sends: a starved-cap resend gets no second one.
+        with (
+            unavailable_after_retries(self.provider, self.model),
+            recording(_SOURCE),
+            call_budget(settings.llm_retry_total_s),
+        ):
             async with asyncio.timeout(timeout_s):
                 cap = traits.output_cap(self.model, call.max_tokens)
                 reply = await self._send(call, cap, response_options, deadline)
                 if reply.starved and reply.hidden:
-                    cap = traits.starved_cap(self.model, call.max_tokens, reply.hidden)
-                    reply = await self._send(call, cap, response_options, deadline)
+                    # Only a reply that reports its reasoning count is re-sent; `_send`
+                    # has noted that count.
+                    room = traits.starved_cap(self.model, call.max_tokens, cap)
+                    if room is not None:
+                        # Each send books its own ledger entry; the result counts both.
+                        resent = await self._send(call, room, response_options, deadline)
+                        reply = _summed(reply, resent)
         return LLMResult(
             text=reply.text,
             tokens_in=reply.tokens_in,
@@ -259,7 +296,7 @@ class VertexLLMClient:
     ) -> Reply:
         payload = _payload(call, cap, response_options)
         with generation_span(provider=self.provider, model=self.model) as gen:
-            async for attempt in retrying():
+            async for attempt in retrying(self.provider):
                 with attempt:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:

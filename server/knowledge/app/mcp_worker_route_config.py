@@ -10,16 +10,37 @@ from uuid import UUID
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key, load_pem_public_key
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationError,
+    model_validator,
+)
 
-from server.knowledge.app.mcp_worker_routes import WorkerProfile, WorkerRoute
+from server.knowledge.app.mcp_worker_routes import ProfileFields, WorkerProfile, WorkerRoute
 from server.knowledge.domain.mcp_worker_source import WorkerMode
 
-_MAX_CONFIG_BYTES = 262_144  # not a setting: bounds input to the routes file parser
+# not a setting: bounds input to the routes file parser, which holds up to 4,096 profiles
+# and may state each one's field profile
+_MAX_CONFIG_BYTES = 4_194_304
 _MAX_KEY_BYTES = 8192  # not a setting: bounds input to the signing key parser
 _MAX_ERROR_LOCATIONS = 5  # not a setting: bounds the startup error message
 _Org = Annotated[str, StringConstraints(min_length=1, max_length=255)]
 _Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+
+
+# A path of a worker's field profile, and a redaction: `<path>: domain|mask|drop`.
+_KeptPath = Annotated[str, StringConstraints(min_length=1, max_length=1100)]
+_Redaction = Annotated[str, StringConstraints(min_length=1, max_length=1110)]
+
+
+class _FieldsFile(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True, strict=True)
+
+    keep: Annotated[list[_KeptPath], Field(min_length=1, max_length=500)]
+    redact: Annotated[list[_Redaction], Field(max_length=500)] = []
 
 
 class _ProfileFile(BaseModel):
@@ -28,6 +49,11 @@ class _ProfileFile(BaseModel):
     digest: _Digest
     modes: Annotated[list[WorkerMode], Field(min_length=1, max_length=3)]
     team_access: bool = False
+    # The operator's statement that the worker's profile carries an authorization block.
+    person_authorization: bool = False
+    # The operator's statement of the profile's field profile, as the worker's
+    # `profile_fields` prints it: shown to an administrator, never enforced here.
+    fields: _FieldsFile | None = None
 
 
 _Profiles = Annotated[list[_ProfileFile], Field(min_length=1, max_length=4096)]
@@ -46,6 +72,17 @@ class _WorkerFile(BaseModel):
     enrollment_verifier_file: Path | None = None
     profiles: Annotated[dict[_Org, _Profiles], Field(min_length=1, max_length=256)]
     max_live_requests: Annotated[int, Field(ge=1, le=64)] = 8
+
+    @model_validator(mode="after")
+    def _person_authorization_enrolls(self) -> _WorkerFile:
+        # An account a person authorizes is linked through the worker's enrollment.
+        if self.enrollment_verifier_file is None and any(
+            profile.person_authorization
+            for profiles in self.profiles.values()
+            for profile in profiles
+        ):
+            raise ValueError("person_authorization needs enrollment_verifier_file")
+        return self
 
 
 class _RoutesFile(BaseModel):
@@ -96,7 +133,16 @@ def _build(root: Path, worker: _WorkerFile) -> WorkerRoute:
         worker.issuer,
         _grant_key(root / worker.grant_key_file),
         tuple(
-            WorkerProfile(org, profile.digest, frozenset(profile.modes), profile.team_access)
+            WorkerProfile(
+                org,
+                profile.digest,
+                frozenset(profile.modes),
+                profile.team_access,
+                profile.person_authorization,
+                ProfileFields(tuple(profile.fields.keep), tuple(profile.fields.redact))
+                if profile.fields is not None
+                else None,
+            )
             for org, profiles in worker.profiles.items()
             for profile in profiles
         ),
@@ -106,10 +152,16 @@ def _build(root: Path, worker: _WorkerFile) -> WorkerRoute:
 
 
 def _location(loc: tuple[int | str, ...]) -> str:
+    """The key path a startup error names: a profile's org key as `[org]`, and under a
+    profile's `fields` only the object that holds the key, `fields`, `fields.keep` or
+    `fields.redact`, since a key there may be a record path pasted with a token in it."""
     parts = [str(part) for part in loc]
     for i in range(len(parts) - 1):
         if parts[i] == "profiles" and isinstance(loc[i + 1], str):
             parts[i + 1] = "[org]"
+        elif parts[i] == "fields":
+            parts = parts[: i + 2 if parts[i + 1] in ("keep", "redact") else i + 1]
+            break
     return ".".join(part for part in parts if part != "[key]") or "(file)"
 
 

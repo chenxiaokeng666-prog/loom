@@ -9,7 +9,9 @@ Two files under `sdk/ruby/lib/clickhouse/loom/generated/`:
   `/v1/<group>.<rest>`: the group is the op name's first segment and the method is
   the rest with `.` turned into `_`, as in the Python SDK (`tracker.source.add` →
   `client.tracker.source_add`). A method that would shadow a method every Ruby
-  object has takes a trailing underscore (`memory.inspect` → `memory.inspect_`).
+  object has takes a trailing underscore (`memory.inspect` → `memory.inspect_`), and so
+  does a group that would shadow one or a method of the client (`identity.members_in` →
+  `client.identity_.members_in`).
 - `errors.rb`: one `Error` subclass per server error code (`PINNED_CONFLICT` →
   `ClickHouse::Loom::PinnedConflict`), from the same sources as the errors
   reference (`docs_reference.py`), and `ERROR_CLASSES`, the code → class map
@@ -33,7 +35,15 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:  # run as a file
     sys.path.insert(0, str(ROOT))
 
-from scripts.codegen.common import GeneratedFile, OpFacts, pascal  # noqa: E402
+from scripts.codegen.common import (  # noqa: E402
+    GeneratedFile,
+    OpFacts,
+    applied_fields,
+    every_agent_ops,
+    pascal,
+    past_time_ops,
+    session_content_ops,
+)
 
 COMMAND = "python scripts/codegen/sdk_rb_gen.py"
 OUT_DIR = ROOT / "sdk" / "ruby" / "lib" / "clickhouse" / "loom" / "generated"
@@ -58,8 +68,8 @@ RUBY_OBJECT_METHODS = frozenset(
 )
 
 #: Methods the client defines by hand. A group of one of these names would be
-#: hidden behind it; `search` is the one the client resolves itself (`client.search`
-#: with no query is the `search.*` group).
+#: hidden behind it, so it takes a trailing underscore; `search` is the one the client
+#: resolves itself (`client.search` with no query is the `search.*` group).
 CLIENT_METHODS = frozenset(
     {"base_url", "call", "delete", "get", "identity", "op_group", "retry_policy", "set"}
 )
@@ -69,6 +79,7 @@ CLIENT_METHODS = frozenset(
 #: names would hide it inside the module, so it takes an `Error` suffix instead.
 RESERVED_CONSTANTS = frozenset(
     {
+        "AutomaticCaptureSuppressed",
         "CATEGORIES",
         "Client",
         "Configuration",
@@ -76,12 +87,16 @@ RESERVED_CONSTANTS = frozenset(
         "Error",
         "Generated",
         "Memory",
+        "NotApplied",
+        "NotAppliedError",
         "OpGroup",
         "OpSpec",
         "RetryAfter",
         "RetryPolicy",
         "SearchHit",
         "SearchResult",
+        "SessionProtection",
+        "SessionProtectionUnavailable",
         "SetResult",
         # top-level constants the hand-written code uses unqualified
         "DidYouMean",
@@ -89,6 +104,7 @@ RESERVED_CONSTANTS = frozenset(
         "Float",
         "IOError",
         "JSON",
+        "Mutex",
         "Net",
         "OpenSSL",
         "SecureRandom",
@@ -101,13 +117,14 @@ RESERVED_CONSTANTS = frozenset(
 )
 
 #: The keyword a generated method takes its transport options under
-#: (`idempotency_key:`, `retry_policy:`); no op may have a field of this name.
+#: (`idempotency_key:`, `retry_policy:`, `automatic_capture:`); no op may have a field
+#: of this name.
 OPTIONS_KEYWORD = "request_options"
 
 
 def split_op(name: str) -> tuple[str, str]:
     """`tracker.source.add` → (`tracker`, `source_add`); `memory.inspect` → (`memory`,
-    `inspect_`)."""
+    `inspect_`); `identity.members_in` → (`identity_`, `members_in`)."""
     group, _, rest = name.partition(".")
     method = rest.replace(".", "_")
     if method in RUBY_OBJECT_METHODS:
@@ -115,12 +132,18 @@ def split_op(name: str) -> tuple[str, str]:
     if not (group.isidentifier() and method.isidentifier() and group.islower()):
         raise SystemExit(f"op {name!r} has no valid Ruby method name")
     if group in RUBY_OBJECT_METHODS or group in CLIENT_METHODS:
-        raise SystemExit(f"op group {group!r} would shadow a method of the Ruby client")
+        group += "_"
     return group, method
 
 
 def _words(values: list[str]) -> str:
     return "%w[" + " ".join(values) + "].freeze" if values else "[].freeze"
+
+
+def _pairs(fields: dict[str, str]) -> str:
+    """A frozen Ruby Hash of string keys and values, in `fields`' order."""
+    pairs = ", ".join(f"{json.dumps(k)} => {json.dumps(v)}" for k, v in fields.items())
+    return "{ " + pairs + " }.freeze"
 
 
 def _summary(schema: dict[str, object]) -> str:
@@ -162,9 +185,11 @@ def build_ops() -> str:
         "  module Loom",
         "    # Every served operation: its spec in OPS, and one method per op on the class",
         "    # of its group (`client.memory.set(...)` is `memory.set`).",
+        "    # A method's comment names the op's role, `read-only` when the registry declares that",
+        "    # a call changes nothing a reader could observe, `Idempotency-Key` when the client",
+        "    # sends one, `no replay` when the server keeps no answer of a keyed call, and a",
+        "    # maturity other than stable.",
         "    module Generated",
-        f"      OP_COUNT = {len(rows)}",
-        "",
         "      # The declared spec of every served op, by name; the HTTP path is /v1/<name>.",
         "      OPS = {",
     ]
@@ -174,9 +199,51 @@ def build_ops() -> str:
             f"        {json.dumps(facts.name)} => OpSpec.new({json.dumps(facts.name)}, "
             f"{json.dumps(group)}, {json.dumps(method)}, {str(facts.idempotent).lower()}, "
             f"{str(facts.read_only).lower()}, {json.dumps(facts.role)}, "
-            f"{json.dumps(facts.maturity)}, {_words(fields)}, {_words(required)}),"
+            f"{json.dumps(facts.maturity)}, {_words(fields)}, {_words(required)}"
+            + ("" if facts.replays else ", false")
+            + "),"
         )
-    out += ["      }.freeze", ""]
+    out += [
+        "      }.freeze",
+        # The table's size, not a written number: every new op would rewrite that line,
+        # so two changes that each add one would merge cleanly into a count one short.
+        "      OP_COUNT = OPS.size",
+        "",
+        "      # Each op whose answer carries the coverage block: the request fields that ask it",
+        "      # for another time, and the answer field that holds the block.",
+        "      PAST_TIME_OPS = {",
+        *[
+            f"        {json.dumps(name)} => [{_words(list(fields))}, {json.dumps(block)}].freeze,"
+            for name, (fields, block) in past_time_ops().items()
+        ],
+        "      }.freeze",
+        "",
+        "      # Each op whose request fields a client checks were applied: per field, in the",
+        "      # order the server lists them, the answer field only a server that applied it",
+        "      # sends (empty when ignored_args alone tells). A field of each entries item is",
+        "      # written entries[].<name>.",
+        "      APPLIED_FIELDS = {",
+        *[
+            f"        {json.dumps(name)} => {_pairs(fields)},"
+            for name, fields in applied_fields().items()
+        ],
+        "      }.freeze",
+        "",
+        # One row per op, never one %w[...] line: two changes that each add such an op
+        # then merge into the table the generator writes for both.
+        "      # The session-content ops: a client with a session protection store refuses to send",
+        "      # one on its own once the store reads anything but clean.",
+        "      SESSION_CONTENT_OPS = [",
+        *[f"        {json.dumps(name)}," for name in session_content_ops()],
+        "      ].freeze",
+        "",
+        '      # The reads whose agent defaults to every agent\'s rows: Client#call sends "*"',
+        "      # there, not the bound agent, unless the input names one.",
+        "      EVERY_AGENT_OPS = [",
+        *[f"        {json.dumps(name)}," for name in every_agent_ops()],
+        "      ].freeze",
+        "",
+    ]
     for group in sorted(groups):
         out += _group_class(group, groups[group])
     out += ["      # The class of each op group, by name.", "      GROUPS = {"]
@@ -198,11 +265,17 @@ def build_ops() -> str:
 
 
 def _group_class(group: str, ops: list[tuple[str, OpFacts, list[str], str]]) -> list[str]:
-    out = [f"      # The `{group}.*` operations.", f"      class {pascal(group)}Ops < OpGroup"]
+    prefix = group.removesuffix("_")  # a group that would shadow a method has a suffix
+    out = [f"      # The `{prefix}.*` operations.", f"      class {pascal(group)}Ops < OpGroup"]
     for i, (method, facts, required, summary) in enumerate(ops):
-        traits = [facts.role, "read-only" if facts.read_only else "writes"]
+        # Only what the registry declares: an op above the viewer floor has no read flag.
+        traits = [facts.role]
+        if facts.read_only:
+            traits.append("read-only")
         if facts.idempotent and not facts.read_only:
             traits.append("Idempotency-Key")
+        if not facts.replays and not facts.read_only:
+            traits.append("no replay")
         if facts.maturity != "stable":
             traits.append(facts.maturity)
         out += [""] if i else []
@@ -262,8 +335,7 @@ def build_errors() -> str:
             "",
         ]
     out += [
-        f"    # The Error subclass for each server code ({len(rows)} codes); a code not",
-        "    # listed raises Error itself.",
+        "    # The Error subclass for each server code; a code not listed raises Error itself.",
         "    ERROR_CLASSES = {",
         *[f"      {json.dumps(code)} => {name}," for code, name, _s, _d in rows],
         "    }.freeze",

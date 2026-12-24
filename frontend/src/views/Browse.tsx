@@ -1,4 +1,14 @@
-import { memo, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  memo,
+  useDeferredValue,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { Badge } from "@clickhouse/click-ui/Badge";
 import { Button } from "@clickhouse/click-ui/Button";
 import { Icon } from "@clickhouse/click-ui/Icon";
@@ -7,21 +17,27 @@ import { Select } from "@clickhouse/click-ui/Select";
 import { SearchField } from "@clickhouse/click-ui/SearchField";
 import {
   browseNamespaces,
-  joinNamespace,
-  cancelNamespaceRequest,
-  leaveNamespace,
   type BrowseEntry,
+  type CompletableEntry,
   type MyNamespaceEntry,
+  type OrgNamespace,
 } from "../api";
 import { invalidateShared, sharedMine } from "../lib/sharedReads";
-import { pendingKey } from "../lib/pendingKey";
+import { sharedOrgNamespaces } from "../lib/ownReach";
+import { hasOwnReach } from "../lib/role";
+import { joinMembership, leaveMembership, withdrawRequest } from "../lib/membership";
+import { joinsThroughCreator } from "../lib/joinActions";
 import { MembersDialog } from "../flows/MembersDialog";
 import { NamespaceSettingsDialog } from "../flows/NamespaceSettingsDialog";
+import { SqlAccessDialog } from "../flows/SqlAccessLine";
 import { GuideDialog } from "../flows/GuideDialog";
 import { COLLECTION_PREFIX, NAMESPACE_NAME, isCollectionName, isPersonalCollection } from "../lib/namespace";
-import { canEditGuide, roleOnNamespace } from "../lib/namespaceRole";
+import { RANK } from "../lib/canCall";
+import { roleOnNamespace } from "../lib/namespaceRole";
+import { AUTO_REGISTER_TAG, canEditGuide, claimStanding, ownerSetupLine, withdrawWords } from "../lib/namespaceUpdate";
 import { callReason } from "../lib/callReason";
 import { CreateNamespaceDialog } from "../flows/CreateNamespaceDialog";
+import { InvitationCard } from "./InvitationCard";
 import { useStore, useIdentity } from "../lib/state";
 import { RowSkeleton } from "../components/Skeleton";
 import { Alert, ListRow, LoadingSkeleton, PageHeader, Panel, SectionHeading, Tip } from "../components/ui";
@@ -65,7 +81,7 @@ const JOIN_ROLES: Array<{
   {
     value: "viewer",
     label: "Viewer",
-    blurb: "Read memories. Cannot write or manage. Auto-active for most namespaces.",
+    blurb: "Read memories. Cannot write or manage. Active at once on an open namespace.",
     pending: "if-required",
   },
   {
@@ -107,7 +123,9 @@ export function Browse() {
   } | null>(null);
   const [searchReads, setSearchReads] = useState(0);
   const [showAll, setShowAll] = useState(false);
+  const [managedAll, setManagedAll] = useState(false);
   const publicList = useRef<HTMLDivElement | null>(null);
+  const managedList = useRef<HTMLDivElement | null>(null);
   // The browse read failed: its error, in place of the public list; Retry reads again.
   const [error, setError] = useState<unknown>(null);
   const [reads, setReads] = useState(0);
@@ -116,27 +134,46 @@ export function Browse() {
   const [mine, setMine] = useState<Set<string>>(new Set());
   // Per-namespace current role so the row can offer "Request upgrade"
   // when the caller is already a member but at a role below admin.
-  const [myRole, setMyRole] = useState<Record<string, "viewer" | "writer" | "admin" | "jwt">>({});
+  // A Map, not an object: a namespace may be named like an Object.prototype key.
+  const [myRole, setMyRole] = useState<Map<string, "viewer" | "writer" | "admin" | "jwt">>(new Map());
+  // Where a client token reads through its creator's grant (`inherited`): it has none to leave.
+  const [inherited, setInherited] = useState<Set<string>>(new Set());
   const [mineRows, setMineRows] = useState<MyNamespaceEntry[] | null>(null);
+  // The namespaces the caller may set up as the owner a first write named (list_mine's).
+  const [completes, setCompletes] = useState<CompletableEntry[]>([]);
   const [pending, setPending] = useState<Set<string>>(new Set());
   // Namespaces I can invite to (admin, active), memory ones and code / tracker ones apart.
   const [adminNs, setAdminNs] = useState<MyNamespaceEntry[]>([]);
+  // An org admin's org namespaces (`namespace.list`), which it manages by its own reach; null
+  // for anyone else, and while unread. `truncated`: more follow the page read.
+  const [orgRows, setOrgRows] = useState<{ rows: OrgNamespace[]; truncated: boolean } | null>(null);
   const [query, setQuery] = useState("");
   const [joining, setJoining] = useState<string | null>(null);
-  const [requireMap, setRequireMap] = useState<Record<string, boolean>>({});
   const [joinDialog, setJoinDialog] = useState<{ ns: string; row: BrowseEntry } | null>(null);
   const [manageNs, setManageNs] = useState<string | null>(null);
   const [settingsNs, setSettingsNs] = useState<string | null>(null);
   const [guideNs, setGuideNs] = useState<string | null>(null);
+  const [sqlAccessNs, setSqlAccessNs] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   // Repository names (listed and the caller's own): the hint's count and the search's pointer.
-  const [repoNames, setRepoNames] = useState<string[]>([]);
+  const [browseRepos, setBrowseRepos] = useState<string[]>([]);
+  const repoNames = useMemo(
+    () => [...new Set([...browseRepos, ...(mineRows ?? []).filter((r) => isCodeKind(r.kind)).map((r) => r.namespace)])],
+    [browseRepos, mineRows],
+  );
   const repoCount = repoNames.length;
   const setView = useStore((s) => s.setView);
   const navigate = useStore((s) => s.navigate);
   const whoami = useStore((s) => s.whoami);
 
+  // The latest read wins: a join's, a withdraw's or a leave's read still in flight when the
+  // org changes, or when a newer read starts, answers nothing.
+  const loads = useRef(0);
   const load = (signal?: AbortSignal, live: () => boolean = () => true) => {
+    // A join, withdraw or leave that answered after the org changed reads nothing: the page
+    // now shows the other org, whose own read must stay the latest.
+    if (identity.org !== useStore.getState().identity?.org) return;
+    const read = ++loads.current;
     setRefreshing(true);
     let failed: unknown = null;
     Promise.all([
@@ -144,12 +181,14 @@ export function Browse() {
         failed = e;
         return [] as BrowseEntry[];
       }),
-      // The shared membership read, not a second list_mine; null when it fails, so the guide's
-      // Edit says the access could not be checked.
+      // The shared membership read, not a second list_mine; null when it fails, which keeps the
+      // membership the page last read, and with none read the guide's Edit says the access
+      // could not be checked.
       sharedMine(identity.org).catch(() => null),
-    ]).then(([browseRows, mineResult]) => {
-      const mineRead = mineResult ?? [];
-      if (!live()) return;
+      // The boot's read for an org admin, shared; null when it fails, which keeps the last.
+      hasOwnReach(useStore.getState().whoami) ? sharedOrgNamespaces(identity.org).catch(() => null) : null,
+    ]).then(([browseRows, mineResult, orgResult]) => {
+      if (!live() || read !== loads.current) return;
       setRefreshing(false);
       setError(failed);
       // Repositories are surfaced in the Repositories section, not as joinable memory. The server
@@ -159,20 +198,34 @@ export function Browse() {
       setFull(failed === null && browseRows.length >= BROWSE_LIMIT);
       // A search over the page reads again too: a join, a leave or a create may change it.
       setSearchReads((n) => n + 1);
-      setRepoNames([
-        ...new Set([...browseRows, ...mineRead].filter((r) => isCodeKind(r.kind)).map((r) => r.namespace)),
-      ]);
-      setMineRows(mineResult);
-      setMine(new Set(mineRead.map((r) => r.namespace)));
-      setMyRole(Object.fromEntries(mineRead.map((r) => [r.namespace, r.role])));
-      setPending(new Set(mineRead.filter((r) => r.pending_role || r.status === "pending").map((r) => r.namespace)));
-      // Excludes pending-admin requests — until approved I can't act.
-      setAdminNs(mineRead.filter((r) => r.role === "admin" && r.status === "active"));
-      const map: Record<string, boolean> = {};
-      for (const b of browseRows) map[b.namespace] = !!b.requires_approval;
-      setRequireMap((prev) => ({ ...prev, ...map }));
+      setBrowseRepos(browseRows.filter((r) => isCodeKind(r.kind)).map((r) => r.namespace));
+      // A failed membership read keeps the standing the page last read (none in a new org).
+      if (mineResult) {
+        setMineRows(mineResult);
+        setCompletes(mineResult.completes_registration ?? []);
+        setMine(new Set(mineResult.map((r) => r.namespace)));
+        // Roles held only: a request's own row holds none until it is approved.
+        setMyRole(new Map(mineResult.filter((r) => r.status !== "pending").map((r) => [r.namespace, r.role] as const)));
+        setInherited(new Set(mineResult.filter((r) => r.inherited).map((r) => r.namespace)));
+        setPending(new Set(mineResult.filter((r) => r.pending_role || r.status === "pending").map((r) => r.namespace)));
+        // Excludes pending-admin requests — until approved I can't act.
+        setAdminNs(mineResult.filter((r) => r.role === "admin" && r.status === "active"));
+      }
+      if (orgResult) setOrgRows(orgResult);
     });
   };
+
+  // Another org's standing is not this one's; a Retry keeps it, as a failed membership read does.
+  useEffect(() => {
+    setMineRows(null);
+    setCompletes([]);
+    setMine(new Set());
+    setMyRole(new Map());
+    setInherited(new Set());
+    setPending(new Set());
+    setAdminNs([]);
+    setOrgRows(null);
+  }, [identity.org]);
 
   // Another org's list is not this one's: start from the skeleton.
   useAbortableEffect(
@@ -180,9 +233,11 @@ export function Browse() {
       setRows(null);
       setError(null);
       setShowAll(false);
+      setManagedAll(false);
       // Nothing of the last org's page or search stays: its answer is not this org's.
       setFull(false);
       setSearched(null);
+      setBrowseRepos([]);
       load(signal, live);
     },
     [identity.org, reads],
@@ -191,34 +246,21 @@ export function Browse() {
   const onJoin = async (ns: string, role: JoinRole) => {
     setJoining(ns);
     try {
-      const r = await joinNamespace(identity.org, ns, { role });
+      const r = await joinMembership(identity.org, ns, { role });
       invalidateShared("mine:");
+      load();
       const isPending = r.status === "pending";
       if (isPending) {
         const admins = (r.pending_admins || []).slice(0, 3).join(", ") || "an admin";
-        toast(
-          `You're in as viewer; your ${r.requested_role || role} request on ${ns} is awaiting approval from ${admins}.`,
-          "ok",
-        );
-        setMine((prev) => new Set(prev).add(ns));
-        setPending((prev) => new Set(prev).add(ns));
-        // Persist to the approval-notification cache so even if the
-        // user never visits /memories before the admin approves,
-        // the next dashboard bootstrap diff still fires the "approved by …"
-        // toast. Same key the App.tsx bootstrap reads/writes.
-        try {
-          const whoami = useStore.getState().whoami;
-          const k = pendingKey(whoami?.subject, identity.org);
-          const cur: string[] = JSON.parse(localStorage.getItem(k) || "[]");
-          const entry = `${ns}::${r.requested_role || role}`;
-          if (!cur.includes(entry)) cur.push(entry);
-          localStorage.setItem(k, JSON.stringify(cur));
-        } catch {
-          /* localStorage may be blocked; not load-bearing */
-        }
+        const asked = r.requested_role || role;
+        // A member's request waits beside the role they hold; anyone else's row is the request
+        // itself, which holds no role until an admin approves it.
+        const line = `${asked} request on ${ns} is awaiting approval from ${admins}.`;
+        // Access no row caps (`claimStanding`) may give more than the role held.
+        const kept = claimStanding(whoami, ns).uncapped ? "current" : r.role;
+        toast(r.role !== asked ? `You keep your ${kept} access; your ${line}` : `Your ${line}`, "ok");
       } else if (r.joined) {
         toast(`Joined ${ns} as ${role}`, "ok");
-        setMine((prev) => new Set(prev).add(ns));
       } else {
         toast(`Already a member of ${ns}`, "info");
       }
@@ -233,9 +275,29 @@ export function Browse() {
   // A repository is kind=code and a tracker record kind=qa or tracker, as the server says; a
   // collection is known by its reserved name and managed in the Library.
   const managedCollections = adminNs.filter((r) => isCollectionName(r.namespace)).length;
-  const managedMemory = adminNs.filter(
+  const granted = adminNs.filter(
     (r) => !isCodeKind(r.kind) && !isTrackerKind(r.kind) && !isCollectionName(r.namespace),
   );
+  // An org admin manages every memory namespace of its org (`authz.org_reach`): the org's
+  // list adds those no admin grant names, in name order after them. The owner a first write
+  // named sets its namespace up with no admin grant, until someone else joins.
+  const orgManaged = useMemo(() => new Set((orgRows?.rows ?? []).map((r) => r.namespace)), [orgRows]);
+  const managedMemory: ManagedRow[] = [
+    ...granted,
+    ...completes
+      .filter(
+        (r) =>
+          !isCodeKind(r.kind) &&
+          !isTrackerKind(r.kind) &&
+          !orgManaged.has(r.namespace) &&
+          !granted.some((g) => g.namespace === r.namespace),
+      )
+      .map((r) => ({ ...r, setup: true })),
+    ...(orgRows?.rows ?? [])
+      .filter((r) => !granted.some((g) => g.namespace === r.namespace))
+      // A first write that named no person leaves the namespace with no owner.
+      .map((r) => ({ ...r, ownerless: !r.owner_email && r.tags.includes(AUTO_REGISTER_TAG) })),
+  ];
   const managedCode = adminNs.filter((r) => isCodeKind(r.kind));
   const managedTracker = adminNs.filter((r) => isTrackerKind(r.kind));
   const repoHint = repoCount > 0 && (
@@ -282,11 +344,6 @@ export function Browse() {
             full: found.length >= BROWSE_LIMIT,
             error: null,
           });
-          setRequireMap((prev) => {
-            const next = { ...prev };
-            for (const b of found) next[b.namespace] = !!b.requires_approval;
-            return next;
-          });
         })
         .catch((e: unknown) => {
           if (!ctl.signal.aborted) setSearched({ q: serverQuery, rows: null, repos: [], full: false, error: e });
@@ -315,7 +372,8 @@ export function Browse() {
     return matches.length === rows.length ? rows : matches;
   }, [rows, serverRows, typedName]);
   const shown = useMemo(() => (showAll ? filtered : filtered.slice(0, ROW_CAP)), [showAll, filtered]);
-  const managedShown = managedMemory.filter((r) => matchesSpace(r, typedName));
+  const managedMatches = managedMemory.filter((r) => matchesSpace(r, typedName));
+  const managedShown = managedAll ? managedMatches : managedMatches.slice(0, ROW_CAP);
   // A namespace name no listed row carries may be a private one to request, even beside
   // partial matches; a repository's or collection's name points to its page instead.
   // Active rows only (a pending request grants nothing); the "you read" lines use this,
@@ -348,13 +406,17 @@ export function Browse() {
     if (
       !(await confirmAction({
         title: `Withdraw your request on ${ns}?`,
-        message: "You'll keep any current access; the request just leaves the admin queue.",
+        // The role map holds roles held only, so a row whose request is all the caller has is absent.
+        message: withdrawWords({
+          held: myRole.has(ns),
+          claimed: claimStanding(whoami, ns).claimed,
+        }),
         confirmLabel: "Withdraw",
       }))
     )
       return;
     try {
-      await cancelNamespaceRequest(identity.org, ns);
+      await withdrawRequest(identity.org, ns);
       toast(`Withdrew request on ${ns}`, "ok");
       invalidateShared("mine:");
       load();
@@ -366,14 +428,17 @@ export function Browse() {
     if (
       !(await confirmAction({
         title: `Leave ${ns}?`,
-        message: "You stop reading its memories, and new tokens no longer include it. An admin can add you again.",
+        // An org admin's reach still reads and manages it once the grant is gone.
+        message: orgManaged.has(ns)
+          ? "Your grant ends and new tokens no longer include it. As an admin of the org you still read and manage it."
+          : "You stop reading its memories, and new tokens no longer include it. An admin can add you again.",
         confirmLabel: "Leave",
         danger: true,
       }))
     )
       return;
     try {
-      await leaveNamespace(identity.org, ns);
+      await leaveMembership(identity.org, ns);
       toast(`Left ${ns}`, "ok");
       invalidateShared("mine:");
       load();
@@ -390,6 +455,7 @@ export function Browse() {
       withdraw: (ns) => void handlers.current.withdraw(ns),
       settings: setSettingsNs,
       guide: setGuideNs,
+      sqlAccess: setSqlAccessNs,
       join: (row) => setJoinDialog({ ns: row.namespace, row }),
       invite: setManageNs,
       leave: (ns) => void handlers.current.leave(ns),
@@ -399,9 +465,9 @@ export function Browse() {
   // A keystroke whose deferred filter still matches the same page leaves the row tree untouched.
   const publicRows = useMemo(() => {
     const standingOf = (ns: string): SpaceStanding => {
-      if (!mine.has(ns)) return "none";
       if (pending.has(ns)) return "pending";
-      return myRole[ns] === "admin" ? "admin" : "member";
+      if (orgManaged.has(ns) || myRole.get(ns) === "admin") return "admin";
+      return mine.has(ns) ? "member" : "none";
     };
     return shown.map((r) => (
       <SpaceRow
@@ -413,13 +479,15 @@ export function Browse() {
         guideSummary={r.guide_summary}
         members={r.member_count}
         standing={standingOf(r.namespace)}
-        role={myRole[r.namespace]}
+        role={myRole.get(r.namespace)}
+        inherited={inherited.has(r.namespace)}
+        delegated={!!whoami?.delegated}
         entry={r}
         joining={joining === r.namespace}
         actions={rowActions}
       />
     ));
-  }, [shown, mine, pending, myRole, joining, rowActions]);
+  }, [shown, mine, pending, myRole, orgManaged, inherited, joining, rowActions, whoami?.delegated]);
 
   return (
     <PageContainer>
@@ -440,14 +508,16 @@ export function Browse() {
         A namespace is a project's or an agent's memory. Join public namespaces in your org, or invite people into the
         ones you manage.
       </p>
+      <InvitationCard />
       {/* The Repositories hint: under the description, or inside the folded code section when there is one. */}
       {managedCode.length === 0 && repoHint && <div className="mb-3">{repoHint}</div>}
 
+      {/* It counts the public list below; the managed list has its own count. */}
       <ListToolbar
         label="Namespaces"
         count={
           rows
-            ? `${filtered.length}${cut ? "+" : ""} ${filtered.length === 1 && !cut ? "namespace" : "namespaces"}`
+            ? `${filtered.length}${cut ? "+" : ""} public ${filtered.length === 1 && !cut ? "namespace" : "namespaces"}`
             : undefined
         }
       >
@@ -471,8 +541,14 @@ export function Browse() {
             Hidden when the caller doesn't admin anything. */}
         {managedShown.length > 0 && (
           <section className="mb-6">
-            <SectionHeading level={2} label="Namespaces you manage" count={managedShown.length} />
-            <div className="mt-2 space-y-2">
+            <SectionHeading
+              level={2}
+              label="Namespaces you manage"
+              count={managedMatches.length}
+              // An org or platform admin's reach is why the org's namespaces are here.
+              caption={orgManaged.size > 0 ? `you administer ${identity.org}` : undefined}
+            />
+            <div ref={managedList} className="mt-2 space-y-2">
               {managedShown.map((r) => (
                 <SpaceRow
                   key={r.namespace}
@@ -480,18 +556,29 @@ export function Browse() {
                   visibility={r.visibility}
                   description={r.description}
                   members={memberCount(r.namespace)}
-                  standing="admin"
+                  standing={r.setup ? "setup" : "admin"}
+                  ownerless={r.ownerless}
+                  role={myRole.get(r.namespace)}
+                  inherited={inherited.has(r.namespace)}
                   actions={rowActions}
                 />
               ))}
+              {managedShown.length < managedMatches.length && (
+                <ShowAll rows={managedMatches} list={managedList} onShow={() => setManagedAll(true)} />
+              )}
             </div>
           </section>
         )}
+        {orgRows?.truncated && (
+          <p className="-mt-4 mb-6 text-xs text-text-muted" data-testid="org-cut">
+            Your org has more namespaces than this list holds. Open one by its name or a link.
+          </p>
+        )}
         {managedCollections > 0 && (
           <p className="mb-6 text-xs text-text-muted">
-            {managedCollections === 1 ? "The collection you manage is" : "Collections you manage are"} in the{" "}
+            {managedCollections === 1 ? "The collection you manage is" : "Collections you manage are"} in{" "}
             <Link component="button" type="button" size="sm" onClick={() => setView("knowledge")}>
-              Library
+              Documents
             </Link>
             .
           </p>
@@ -502,7 +589,7 @@ export function Browse() {
           <SectionHeading
             level={2}
             id="spaces-public-heading"
-            label="Public namespaces to join"
+            label="Public namespaces"
             caption={`in ${identity.org}`}
             className="mb-2"
           />
@@ -526,7 +613,7 @@ export function Browse() {
               kind="empty"
               icon="globe"
               title="No public namespaces yet"
-              description="Nobody in your org has opened a public namespace yet. Use Create namespace and make it public, and it appears here for everyone in the org to join. Until then, your own private namespace is the only one you can use."
+              description="Nobody in your org has opened a public namespace yet. Use Create namespace and make it public, and it appears here for everyone in the org to join."
             />
           )}
 
@@ -574,27 +661,7 @@ export function Browse() {
             >
               {publicRows}
               {shown.length < filtered.length && (
-                <Button
-                  type="empty"
-                  htmlType="button"
-                  onClick={() => {
-                    const next = filtered[ROW_CAP];
-                    setShowAll(true);
-                    // The button goes away: the focus moves to the first row it drew.
-                    if (next)
-                      window.setTimeout(
-                        () =>
-                          publicList.current
-                            ?.querySelector<HTMLElement>(
-                              `[data-focus-key="${CSS.escape(`space:${next.namespace}`)}"] [data-row-open]`,
-                            )
-                            ?.focus(),
-                        0,
-                      );
-                  }}
-                >
-                  {`Show all ${filtered.length}`}
-                </Button>
+                <ShowAll rows={filtered} list={publicList} onShow={() => setShowAll(true)} />
               )}
             </div>
           )}
@@ -613,8 +680,8 @@ export function Browse() {
               ) : (
                 <>
                   {typedRole
-                    ? "is a collection you read: open it in the"
-                    : "is a collection: ask its admin for a grant; the collections you can read are in the"}{" "}
+                    ? "is a collection you read: open it in"
+                    : "is a collection: ask its admin for a grant; the collections you can read are in"}{" "}
                   {/* One you read opens selected in the Library, which reads `?collection=`. */}
                   <Link
                     component="button"
@@ -624,7 +691,7 @@ export function Browse() {
                       typedRole ? navigate("knowledge", { query: { collection: typedName } }) : setView("knowledge")
                     }
                   >
-                    Library
+                    Documents
                   </Link>
                 </>
               )}
@@ -654,8 +721,10 @@ export function Browse() {
       <JoinDialog
         target={joinDialog}
         busy={joining}
-        requiresApproval={joinDialog ? !!requireMap[joinDialog.ns] : false}
-        currentRole={joinDialog ? myRole[joinDialog.ns] : undefined}
+        // The resolved rule, not `requires_approval` alone: only an open namespace admits a
+        // viewer at once.
+        requiresApproval={joinDialog ? joinDialog.row.join_policy !== "open" : false}
+        currentRole={joinDialog ? myRole.get(joinDialog.ns) : undefined}
         onCancel={() => setJoinDialog(null)}
         onConfirm={(role) => joinDialog && onJoin(joinDialog.ns, role)}
       />
@@ -665,6 +734,8 @@ export function Browse() {
         onOpenChange={setCreateOpen}
         onCreated={() => {
           setCreateOpen(false);
+          // The org's list, read for an org admin, now holds the new namespace too.
+          if (orgRows) invalidateShared("org-namespaces:");
           load();
         }}
       />
@@ -680,7 +751,10 @@ export function Browse() {
           }}
           org={identity.org}
           namespace={manageNs}
-          kind={(rows?.find((r) => r.namespace === manageNs) ?? adminNs.find((r) => r.namespace === manageNs))?.kind}
+          kind={
+            (rows?.find((r) => r.namespace === manageNs) ?? adminNs.find((r) => r.namespace === manageNs))?.kind ??
+            (orgRows?.rows.some((r) => r.namespace === manageNs) ? "memory" : undefined)
+          }
           startAdding
         />
       )}
@@ -695,6 +769,15 @@ export function Browse() {
           }}
           org={identity.org}
           namespace={settingsNs}
+        />
+      )}
+      {sqlAccessNs && (
+        <SqlAccessDialog
+          org={identity.org}
+          namespace={sqlAccessNs}
+          onOpenChange={(v) => {
+            if (!v) setSqlAccessNs(null);
+          }}
         />
       )}
       {guideNs && (
@@ -729,17 +812,56 @@ const matchesSpace = (r: { namespace: string; description?: string }, q: string)
   !q || r.namespace.toLowerCase().includes(q) || (r.description || "").toLowerCase().includes(q);
 
 /** Where the caller stands in a namespace: its row's open action, inline button and menu follow. */
-type SpaceStanding = "none" | "pending" | "member" | "admin";
+// `setup`: the owner a first write named, who changes its settings with no admin grant.
+type SpaceStanding = "none" | "pending" | "member" | "setup" | "admin";
+type ManagedRow = { namespace: string; visibility: string; description?: string; setup?: boolean; ownerless?: boolean };
 
 interface SpaceActions {
   withdraw: (ns: string) => void;
   settings: (ns: string) => void;
   /** The namespace's guide: read it, or edit it as a writer. */
   guide: (ns: string) => void;
+  /** Who reads the namespace through the SQL views, read-only. */
+  sqlAccess: (ns: string) => void;
   /** The join dialog: Join, or Request upgrade for a member. */
   join: (row: BrowseEntry) => void;
   invite: (ns: string) => void;
   leave: (ns: string) => void;
+}
+
+/** "Show all N" under a list cut at ROW_CAP. The button goes away: the focus moves to the
+ *  first row it drew. */
+function ShowAll({
+  rows,
+  list,
+  onShow,
+}: {
+  rows: readonly { namespace: string }[];
+  list: RefObject<HTMLDivElement | null>;
+  onShow: () => void;
+}) {
+  return (
+    <Button
+      type="empty"
+      htmlType="button"
+      onClick={() => {
+        const next = rows[ROW_CAP];
+        onShow();
+        if (next)
+          window.setTimeout(
+            () =>
+              list.current
+                ?.querySelector<HTMLElement>(
+                  `[data-focus-key="${CSS.escape(`space:${next.namespace}`)}"] [data-row-open]`,
+                )
+                ?.focus(),
+            0,
+          );
+      }}
+    >
+      {`Show all ${rows.length}`}
+    </Button>
+  );
 }
 
 /**
@@ -759,7 +881,10 @@ const SpaceRow = memo(function SpaceRow({
   guideSummary,
   members,
   standing,
+  ownerless = false,
   role,
+  inherited = false,
+  delegated = false,
   entry,
   joining = false,
   actions,
@@ -772,19 +897,35 @@ const SpaceRow = memo(function SpaceRow({
   guideSummary?: string;
   members?: number;
   standing: SpaceStanding;
+  /** The org's row names no owner (an org admin's list says it). */
+  ownerless?: boolean;
   role?: string;
+  /** The role is the creator's grant a client token reads through, not one of its own. */
+  inherited?: boolean;
+  delegated?: boolean;
   /** The browse row the join dialog opens on; a managed row has none (it is never joined). */
   entry?: BrowseEntry;
   joining?: boolean;
   actions: SpaceActions;
 }) {
+  const hintId = useId();
   const join = () => {
     if (entry) actions.join(entry);
   };
   const withdraw = () => actions.withdraw(namespace);
   const settings = () => actions.settings(namespace);
-  const open = standing === "pending" ? withdraw : standing === "admin" ? settings : join;
-  const member = standing === "member" || standing === "admin";
+  // namespace.browse excludes restricted non-code rows; Browse removes its code rows.
+  const creatorJoins =
+    !!entry && joinsThroughCreator(delegated, "standard") && (standing === "none" || standing === "member");
+  const open = creatorJoins
+    ? undefined
+    : standing === "pending"
+      ? withdraw
+      : standing === "admin" || standing === "setup"
+        ? settings
+        : join;
+  // A first write grants nothing: its owner is a member only through a grant of its own.
+  const member = standing === "member" || standing === "admin" || (standing === "setup" && !!role);
   // Reading a guide takes a role on the namespace (a public row's visibility widens no
   // read); a viewer waiting on an upgrade still holds one.
   const canReadGuide = member || !!role;
@@ -796,6 +937,10 @@ const SpaceRow = memo(function SpaceRow({
     ...(canReadGuide && !guideSummary
       ? [{ label: "Guide", icon: "info-in-circle" as const, onSelect: () => actions.guide(namespace) }]
       : []),
+    // An admin reads it in Settings, with the SQL users' names; any other role, here.
+    ...(canReadGuide && standing !== "admin"
+      ? [{ label: "SQL read access", icon: "database" as const, onSelect: () => actions.sqlAccess(namespace) }]
+      : []),
     {
       label: "Copy name",
       icon: "copy",
@@ -805,7 +950,9 @@ const SpaceRow = memo(function SpaceRow({
           .then(() => toast(`Copied ${namespace}`, "ok"))
           .catch(() => toast("Couldn't copy the name", "error")),
     },
-    ...(member
+    // Only a grant held is left: an org admin's reach holds none, a token's claim names the
+    // namespace, and namespace.leave does not drop the creator's grant a client reads through.
+    ...(member && role && role !== "jwt" && !inherited
       ? [{ label: "Leave", icon: "cross" as const, danger: true, onSelect: () => actions.leave(namespace) }]
       : []),
   ];
@@ -814,6 +961,12 @@ const SpaceRow = memo(function SpaceRow({
       <Tip content="Your request is waiting for an admin">
         <Button type="secondary" htmlType="button" iconLeft="clock" onClick={withdraw}>
           Withdraw request
+        </Button>
+      </Tip>
+    ) : standing === "setup" ? (
+      <Tip content={ownerSetupLine(namespace)}>
+        <Button type="secondary" htmlType="button" iconLeft="gear" onClick={settings}>
+          Settings
         </Button>
       </Tip>
     ) : standing === "admin" ? (
@@ -828,10 +981,20 @@ const SpaceRow = memo(function SpaceRow({
           Invite
         </Button>
       </Tip>
+    ) : creatorJoins ? (
+      <span id={hintId} className="text-xs text-text-muted">
+        Not joinable with this token — the account that created it joins
+      </span>
     ) : standing === "member" ? (
-      <Tip content={`You're a ${role} — request writer or admin`}>
+      <Tip
+        content={
+          role === "jwt"
+            ? "Your token gives you access here — join or request a role"
+            : `You're a ${role} — request ${role === "writer" ? "admin" : "writer or admin"}`
+        }
+      >
         <Button type="secondary" htmlType="button" onClick={join}>
-          Request upgrade
+          {role === "jwt" ? "Join" : "Request upgrade"}
         </Button>
       </Tip>
     ) : (
@@ -849,6 +1012,8 @@ const SpaceRow = memo(function SpaceRow({
               type="button"
               data-row-open=""
               onClick={open}
+              aria-disabled={creatorJoins || undefined}
+              aria-describedby={creatorJoins ? hintId : undefined}
               className="list-row-open min-w-0 break-all font-mono text-sm text-text"
             >
               <code>{namespace}</code>
@@ -856,6 +1021,15 @@ const SpaceRow = memo(function SpaceRow({
             {/* Visibility is not a status: neutral either way. */}
             <Badge text={sentenceCase(visibility)} state="neutral" size="sm" />
             {kind && <Badge text={sentenceCase(kind)} state="neutral" size="sm" />}
+            {ownerless && <Badge text="No owner" state="warning" size="sm" />}
+            {/* A public row says where you already stand; a managed row's section says it. */}
+            {entry && member && (
+              <Badge
+                text={standing === "admin" ? "You: admin" : role === "jwt" ? "You: token access" : `You: ${role}`}
+                state="info"
+                size="sm"
+              />
+            )}
           </div>
           {description && <p className="mt-0.5 truncate text-xs text-text-muted">{description}</p>}
           {guideSummary &&
@@ -989,38 +1163,38 @@ function JoinDialog({
   target: { ns: string; row: BrowseEntry } | null;
   busy: string | null;
   requiresApproval: boolean;
-  /** Caller's current role on `target.ns`. When set, the dialog
-   *  switches to "Request elevation" mode: default-selects the
-   *  next tier up and re-titles. Undefined for first-time joins. */
+  /** Caller's current role on `target.ns`. A viewer or writer's join is an elevation: the
+   *  dialog says so, offers the roles above it and picks the next. A token's claim (`jwt`)
+   *  is no grant, so its join is a newcomer's. Undefined for first-time joins. */
   currentRole?: "viewer" | "writer" | "admin" | "jwt";
   onCancel: () => void;
   onConfirm: (role: JoinRole) => void;
 }) {
-  const isUpgrade = currentRole === "viewer" || currentRole === "writer" || currentRole === "jwt";
-  const defaultRole: JoinRole =
-    currentRole === "viewer" || currentRole === "jwt" ? "writer" : currentRole === "writer" ? "admin" : "writer";
+  const holdsGrant = currentRole === "viewer" || currentRole === "writer";
+  const whoami = useStore((s) => s.whoami);
+  // A newcomer starts at viewer, as a join that names no role does; a member at the next role.
+  const defaultRole: JoinRole = currentRole === "writer" ? "admin" : currentRole === "viewer" ? "writer" : "viewer";
   const [role, setRole] = useState<JoinRole>(defaultRole);
   // Reset to the right default whenever a new namespace dialog opens.
   useEffect(() => {
     if (target) setRole(defaultRole);
   }, [target?.ns, defaultRole]);
-  // Role ranking — mirrors the server's _ROLE_RANK. It is used to (a) hide options at or
-  // below the caller's current role in upgrade mode (no point showing "request viewer" to
-  // someone already viewer), and (b) decide whether a given option is an actual elevation
-  // for the willPend logic below.
-  const roleRank: Record<string, number> = { jwt: 0, viewer: 1, writer: 2, admin: 3 };
-  const visibleRoles = isUpgrade
-    ? JOIN_ROLES.filter((opt) => roleRank[opt.value] > roleRank[currentRole ?? "viewer"])
-    : JOIN_ROLES;
+  // Only the roles above the one held: asking for one held changes nothing.
+  const visibleRoles = holdsGrant ? JOIN_ROLES.filter((opt) => RANK[opt.value] > RANK[currentRole]) : JOIN_ROLES;
   if (!target) return null;
+  // Access no row caps (`claimStanding`) may give more than nothing, which this page cannot
+  // tell: the alert says nothing of its holder's access.
+  const { claimed, uncapped } = claimStanding(whoami, target.ns);
+  const capped = currentRole === "jwt" && claimed;
+  // What a waiting request leaves held; a capped claim's holder reads it in the notice below.
+  const meanwhile = holdsGrant
+    ? " You keep your current access meanwhile."
+    : capped || uncapped
+      ? ""
+      : " The request itself gives no access until an admin approves it.";
   const willPend = (r: JoinRole) => {
-    // Elevation requests need admin approval — but only when the
-    // requested role is actually higher than the caller's current
-    // role. Requesting a role you already have is a no-op (server
-    // returns joined:true immediately). Earlier this branch said
-    // "if (isUpgrade) return true" which over-flagged the dialog
-    // with "needs approval" badges on roles the user already had.
-    if (isUpgrade && currentRole && roleRank[r] > roleRank[currentRole]) return true;
+    // An elevation above the role held needs an admin's approval.
+    if (holdsGrant && RANK[r] > RANK[currentRole]) return true;
     const pending = JOIN_ROLES.find((x) => x.value === r)?.pending;
     return pending === "always" || (pending === "if-required" && requiresApproval);
   };
@@ -1030,11 +1204,13 @@ function JoinDialog({
       onOpenChange={(v) => {
         if (!v) onCancel();
       }}
-      title={`${isUpgrade ? "Request elevation on" : "Join"} ${target.ns}`}
+      title={`${holdsGrant ? "Request elevation on" : "Join"} ${target.ns}`}
       description={
-        isUpgrade && currentRole
-          ? `You are currently ${currentRole}. Pick the role you want.`
-          : "Pick the role you want."
+        currentRole === "jwt"
+          ? "Your token gives you access here. Pick the role you want."
+          : holdsGrant
+            ? `You are currently ${currentRole}. Pick the role you want.`
+            : "Pick the role you want."
       }
       className="max-w-[520px] w-full"
     >
@@ -1055,8 +1231,8 @@ function JoinDialog({
           size="small"
           text={
             <>
-              You'll get <strong>viewer</strong> access immediately so you can read. Your <strong>{role}</strong>{" "}
-              request waits in the admin queue — you'll get a notification once it's approved.
+              Your <strong>{role}</strong> request waits in the admin queue — you'll get a notification once it's
+              approved.{meanwhile}
             </>
           }
         />
@@ -1066,9 +1242,10 @@ function JoinDialog({
           className="mt-3"
           state="warning"
           size="small"
-          text="This namespace requires admin approval for every join, including read-only. Your request will sit in the admin queue until reviewed."
+          text={`This namespace requires admin approval for every join, including read-only. Your request will sit in the admin queue until reviewed.${meanwhile}`}
         />
       )}
+      {capped && <ClaimCapNotice />}
       <ModalFooter>
         <Button type="secondary" htmlType="button" onClick={onCancel}>
           Cancel
@@ -1078,6 +1255,20 @@ function JoinDialog({
         </Button>
       </ModalFooter>
     </Modal>
+  );
+}
+
+/** For a caller whose access is their token's claim on the namespace: any grant row there,
+ *  a join's or a request's, caps that claim. Not for a platform admin or a service account
+ *  (an `sa:` subject), whose access no row of theirs may cap (`claimStanding`). */
+function ClaimCapNotice() {
+  return (
+    <Alert
+      className="mt-3"
+      state="warning"
+      size="small"
+      text="Your access here comes from your token, and a grant here caps it: joining caps it at the role you join, and a request leaves you no access until an admin approves it, or at all if it is rejected or withdrawn."
+    />
   );
 }
 
@@ -1095,6 +1286,7 @@ function RequestAccessCard({
   existingRole: "viewer" | "writer" | "admin" | "jwt" | undefined;
   onSuccess: () => void;
 }) {
+  const whoami = useStore((s) => s.whoami);
   const [role, setRole] = useState<JoinRole>("viewer");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1104,15 +1296,16 @@ function RequestAccessCard({
     setError(null);
   }, [typedName]);
 
-  const roleRank: Record<string, number> = { jwt: 0, viewer: 1, writer: 2, admin: 3 };
-  const alreadyHasIt = existingRole !== undefined && roleRank[existingRole] >= roleRank[role];
+  const standing = claimStanding(whoami, typedName);
+  // A token's claim (jwt) is no grant: its holder asks as a newcomer.
+  const alreadyHasIt = existingRole !== undefined && existingRole !== "jwt" && RANK[existingRole] >= RANK[role];
 
   const submit = async () => {
     if (!typedName || alreadyHasIt || busy) return;
     setBusy(true);
     setError(null);
     try {
-      const r = await joinNamespace(org, typedName, { role });
+      const r = await joinMembership(org, typedName, { role });
       invalidateShared("mine:");
       if (r.status === "pending") {
         const admins =
@@ -1184,6 +1377,15 @@ function RequestAccessCard({
                 </>
               }
             />
+          )}
+          {existingRole === "jwt" && standing.claimed && <ClaimCapNotice />}
+          {/* With no row there, a claim capped at an ended grant or request included (list_mine
+              lists none for it), a request that waits leaves nothing meanwhile. The card cannot
+              see the namespace's rule, so it does not say the request waits. */}
+          {existingRole === undefined && !standing.uncapped && (
+            <div className="text-xs text-text-muted mt-3">
+              A request that waits for an admin gives no access until one approves it.
+            </div>
           )}
           {error && <div className="text-xs text-danger mt-3">{error}</div>}
         </div>

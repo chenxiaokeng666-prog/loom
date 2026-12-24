@@ -144,7 +144,8 @@ def test_evidence_for_reads_live_rows_by_key_and_keeps_only_the_asked_pairs() ->
     assert ev.hashes == {("ns", "m1"): H1}
     sql, params = ch.queries[0]
     assert "FROM loom.memory FINAL" in sql and "tombstoned_at IS NULL" in sql
-    assert params == {"org": "o", "nss": ["ns"], "keys": ["m1", "m2"]}
+    assert "(namespace = {ls_t0:String})" in sql
+    assert params == {"org": "o", "ls_t0": "ns", "keys": ["m1", "m2"]}
     assert asyncio.run(repo.evidence_for("o", [], ch=ch)) == Evidence({})
 
 
@@ -342,6 +343,29 @@ async def test_flag_off_and_per_request_false_are_strict_noops(
     # per-request True opts in over the off flag
     await _ask(precedents=True)
     assert len(prec_env.inserts) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_window_row_whose_upstream_changed_is_named_and_keeps_no_precedent(
+    prec_env,
+) -> None:
+    """A row a memory it rests on changed under (`upstream_changed`) is marked in the
+    synthesis window and named in `upstream_changed_keys`. The answer written over it
+    neither reuses the precedent the same window stored before the change, nor is stored:
+    settling the note changes no row of the window."""
+    first = await _ask()
+    assert first.upstream_changed_keys == [] and len(prec_env.inserts) == 1
+    prec_env.hits[0].upstream_changed = True
+    out = await _ask()
+    assert out.source == "synthesized" and len(prec_env.llm.calls) == 2
+    assert len(prec_env.inserts) == 1
+    assert out.upstream_changed_keys == ["m1"]
+    window = prec_env.llm.calls[-1][1]
+    line = next(ln for ln in window.splitlines() if "[m1]" in ln)
+    assert "rests on a memory that changed after this one was written" in line
+    assert "rests on a memory that changed" not in next(
+        ln for ln in window.splitlines() if "[m2]" in ln
+    )
 
 
 @pytest.mark.asyncio
@@ -781,8 +805,12 @@ async def test_user_erasure_bumps_the_org_wide_mark_before_its_first_step(
     async def stop_here(**kw: Any):
         raise RuntimeError("stop")
 
+    async def no_pin(*a: Any, **kw: Any) -> None:
+        return None
+
     monkeypatch.setattr(marks_repo, "bump", fake_bump)
     monkeypatch.setattr(h, "_do_step", stop_here)
+    monkeypatch.setattr(h, "pin_person_hashes", no_pin)  # no directory to read
     with pytest.raises(RuntimeError):
         await h._saga_user_id("o", "u1", completed=set(), row={})
     assert bumps == [("o", "*", "erasure")]
@@ -844,7 +872,7 @@ def test_an_operational_setting_leaves_the_shape_as_it_was() -> None:
     for name, value in (
         ("memory_search_rerank_timeout_s", 30.0),
         ("memory_search_hyde_timeout_s", 30.0),
-        ("memory_search_page_ttl_s", 60),
+        ("search_page_ttl_s", 60),
         ("memory_search_embed_bound_s", 9.0),
         ("memory_search_embed_bound_retries", 3),
         ("memory_search_fallback_max_wall_ms", 9000),

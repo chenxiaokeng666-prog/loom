@@ -157,6 +157,7 @@ describe("MemoryInspector rename with redirect", () => {
 
   it("previews with dry_run first, then moves for real, toasts and re-reads the row", async () => {
     seed("writer");
+    vi.mocked(getMemory).mockResolvedValue({ ...LIVE, user_id: "ada", session_id: "s-7" });
     const onChanged = vi.fn();
     await open(onChanged);
 
@@ -176,6 +177,14 @@ describe("MemoryInspector rename with redirect", () => {
     await userEvent.click(within(form).getByRole("button", { name: "Preview" }));
 
     await waitFor(() => expect(moveMemory).toHaveBeenCalledTimes(1));
+    // The row's own identity, not the inspector's (loom-ui here; `*` when opened from a list).
+    expect(vi.mocked(moveMemory).mock.calls[0][0]).toEqual({
+      org: "dev",
+      namespace: "team-alerts",
+      agent: "claude-desktop",
+      user_id: "ada",
+      session_id: "s-7",
+    });
     expect(vi.mocked(moveMemory).mock.calls[0].slice(1)).toEqual([
       "coffee_pref",
       "prefs/coffee",
@@ -247,6 +256,47 @@ describe("MemoryInspector rename with redirect", () => {
     await waitFor(() => expect(screen.queryByLabelText("Memory value")).toBeNull());
     expect(await screen.findByText("black")).toBeInTheDocument();
     expect(setMemory).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses to save unparseable text over an object value", async () => {
+    seed("writer");
+    const stored = { term: "ARR", body: "Annual recurring revenue." };
+    vi.mocked(getMemory).mockResolvedValue({ ...LIVE, memory_type: "definition", value: stored });
+    render(<MemoryInspector identity={identity} memoryKey="coffee_pref" onClose={() => {}} onChanged={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    const value = screen.getByLabelText("Memory value");
+    // The closing brace is lost: saved as it is, the text would replace the object with a string.
+    await userEvent.clear(value);
+    await userEvent.click(value);
+    await userEvent.paste('{"term": "ARR", "body": "Yearly recurring revenue."');
+    await userEvent.click(screen.getByRole("button", { name: "Save new version" }));
+    expect(value).toHaveAccessibleDescription(
+      "This memory holds an object and the text is not valid JSON, so it was not saved. Correct it, or cancel to keep the stored value.",
+    );
+    expect(value).toHaveAttribute("aria-invalid", "true");
+    expect(setMemory).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Memory value")).toBe(value);
+    // The error leaves with the next keystroke, and the corrected text is saved as an object.
+    await userEvent.type(value, "}");
+    expect(value).not.toHaveAttribute("aria-invalid");
+    vi.mocked(setMemory).mockResolvedValueOnce({ version: 4, pinned: false });
+    await userEvent.click(screen.getByRole("button", { name: "Save new version" }));
+    await waitFor(() => expect(setMemory).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(setMemory).mock.calls[0][2]).toEqual({ term: "ARR", body: "Yearly recurring revenue." });
+  });
+
+  it("saves text that is no JSON over a stored text, as it is", async () => {
+    seed("writer");
+    await open();
+    await userEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const value = screen.getByLabelText("Memory value");
+    await userEvent.clear(value);
+    await userEvent.click(value);
+    await userEvent.paste('{"milk": "oat"');
+    vi.mocked(setMemory).mockResolvedValueOnce({ version: 4, pinned: false });
+    await userEvent.click(screen.getByRole("button", { name: "Save new version" }));
+    await waitFor(() => expect(setMemory).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(setMemory).mock.calls[0][2]).toBe('{"milk": "oat"');
   });
 
   it("holds the redirect on a no_delete row, which a rename without one would delete", async () => {
@@ -380,7 +430,7 @@ describe("MemoryInspector rename with redirect", () => {
     await open();
     expect(screen.queryByTestId("redirect-badge")).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "More actions" }));
-    await screen.findByRole("menuitem", { name: "Copy" });
+    await screen.findByRole("menuitem", { name: "Copy as text" });
     const rename = screen.getByRole("menuitem", { name: "Rename" });
     expect(rename).toHaveAccessibleDescription("Needs writer on team-alerts. An admin of it can grant that.");
     await userEvent.click(rename);

@@ -63,6 +63,9 @@ const panelViolations = async () =>
     (v) => !v.startsWith("region "),
   );
 
+/** The scope of an answer that made no search. */
+const NO_SCOPE = { searched: [], coverage: [], wrappedUp: false, notChecked: [] };
+
 /** The chat request answered: `text`, a supported label for one found source, the end. */
 async function answer(text: string) {
   await waitFor(() => expect(chats).toHaveLength(1));
@@ -76,7 +79,21 @@ async function answer(text: string) {
       [{ kind: "memory", text: "[memory:billing/invoices@v1]", verified: true, reason: "", ref: "billing/invoices" }],
       "supported",
       [],
-      { steps: [{ op: "memory.search", text: "Searched memories", ok: true }], cut: false, listed: true },
+      {
+        steps: [
+          {
+            op: "memory.search",
+            ok: true,
+            origin: "host_context",
+            durationMs: 3,
+            phase: "searching",
+            label: "Searching memories",
+          },
+        ],
+        cut: false,
+        listed: true,
+      },
+      NO_SCOPE,
     );
     c.end();
   });
@@ -606,6 +623,29 @@ describe("the search's answer card", () => {
     expect(await screen.findByTestId("search-answer")).toHaveTextContent("Ask AI can't answer: configuration failed.");
   });
 
+  it("is offered while the token state is out of date, and names that state in a refusal", async () => {
+    useDock.setState({ reason: { kind: "token_state" }, reasonShort: "token state out of date" });
+    const user = userEvent.setup();
+    render(<HeaderSearch />);
+    await user.type(field(), "what does billing remember");
+    await screen.findByRole("option", { name: 'Ask AI about "what does billing remember"' });
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(chats).toHaveLength(1));
+    await act(async () => {
+      chats[0].fail(
+        new ApiError({
+          status: 503,
+          code: "ASSISTANT_UNAVAILABLE",
+          message: "the native assistant cannot answer",
+          detail: { reason: "revocation_list_unready" },
+        }),
+      );
+    });
+    expect(await screen.findByTestId("search-answer")).toHaveTextContent(
+      "Ask AI can't answer: token state out of date.",
+    );
+  });
+
   it("keeps results first for a question with a search filter, its Ask AI option last", async () => {
     const user = userEvent.setup();
     render(<HeaderSearch />);
@@ -686,7 +726,7 @@ describe("the search's answer card", () => {
     unmount();
     window.__LOOM_ASSISTANT = false;
     render(<HeaderSearch />);
-    expect(field()).toHaveAttribute("placeholder", "Search profile, memories, library…");
+    expect(field()).toHaveAttribute("placeholder", "Search profile, memories, documents…");
   });
 
   it("draws numbers inside emphasis, code and list items, with no raw Markdown and no duplicate keys", async () => {
@@ -736,6 +776,7 @@ describe("the search's answer card", () => {
         "supported",
         [],
         { steps: [], cut: false, listed: true },
+        NO_SCOPE,
       );
       c.end();
     });
@@ -762,6 +803,7 @@ describe("the search's answer card", () => {
         "supported",
         [],
         { steps: [], cut: false, listed: true },
+        NO_SCOPE,
       );
       c.end();
     });
@@ -788,6 +830,7 @@ describe("the search's answer card", () => {
         "supported",
         [],
         { steps: [], cut: false, listed: true },
+        NO_SCOPE,
       );
     });
     // The check holds the answer's slot until its stream ends: no rows, so no link yet.
@@ -816,6 +859,7 @@ describe("the search's answer card", () => {
         "supported",
         [],
         { steps: [], cut: false, listed: true },
+        NO_SCOPE,
       );
     });
     const text = screen.getByTestId("search-answer-text");

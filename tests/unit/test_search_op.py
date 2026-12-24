@@ -17,8 +17,11 @@ from fastapi.testclient import TestClient
 
 import server.transport.mcp_call as mcp_call
 from server.auth.fanout import Fanout
+from server.core.read_envelope import Coverage
+from server.memory.app.loom_search.sections import SearchPlan
 from server.operations.registry import OPERATIONS_BY_NAME
 from server.settings import settings
+from tests.unit._search_plan import answered
 
 PAYLOAD = {
     "memory": {"results": [{"memory_key": "k", "content_excerpt": "espresso"}]},
@@ -35,9 +38,9 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
 
     seen: list[dict[str, Any]] = []
 
-    async def _sections(**kw: Any) -> dict[str, Any]:
-        seen.append(kw)
-        return {k: dict(v) for k, v in PAYLOAD.items()}
+    async def _sections(plan: SearchPlan, deadline: Any) -> tuple[dict[str, Any], Coverage]:
+        seen.append({**plan.input.model_dump(), "namespace_scope": plan.namespace_scope})
+        return answered({k: dict(v) for k, v in PAYLOAD.items()})
 
     async def _fanout(org: str, *_: object) -> Fanout:
         return Fanout(org=org, namespaces=("n", "team"), cap=32)
@@ -48,6 +51,7 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     monkeypatch.setattr(handler_mod, "search_sections", _sections)
     monkeypatch.setattr("server.auth.fanout.resolve_fanout", _fanout)
     monkeypatch.setattr(mcp_call, "_caller_defaults", _defaults)
+    monkeypatch.setattr("server.transport.mcp_identity.caller_org", lambda auth: "o")
     for mod in (mcp_call, mcp_outcome):
         monkeypatch.setattr(mod, "_emit_mcp_event", lambda *a, **k: None)
     monkeypatch.setattr(settings, "auth_required", False)
@@ -111,9 +115,9 @@ def _consent(monkeypatch: pytest.MonkeyPatch, levels: dict[str, str]) -> list[st
 
     seen: list[str] = []
 
-    async def _sections(**kw: Any) -> dict[str, Any]:
+    async def _sections(plan: SearchPlan, deadline: Any) -> tuple[dict[str, Any], Coverage]:
         seen.append(genai.current_capture_level())
-        return {k: dict(v) for k, v in PAYLOAD.items()}
+        return answered({k: dict(v) for k, v in PAYLOAD.items()})
 
     monkeypatch.setattr("server.observability.capture_consent.resolve", _resolve)
     monkeypatch.setattr(handler_mod, "search_sections", _sections)

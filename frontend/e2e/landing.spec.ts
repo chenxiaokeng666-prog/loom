@@ -116,7 +116,7 @@ test("/memories with a code-only token stays on Memories with its empty state an
   await expect(page).toHaveURL(/\/memories$/);
   await expect(page.getByRole("heading", { name: "Memories", exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "No memory namespace to read" })).toBeVisible();
-  await expect(page.getByText("No namespace selected")).toBeVisible();
+  await expect(page.getByText("No namespace selected", { exact: true })).toBeVisible();
   await shot(page, "17-memories-code-only-empty-state");
   expect(calls.memory).toEqual([]);
   expect(calls.search).toEqual([]);
@@ -149,7 +149,7 @@ test("the memory-only fixture lands on Memories on bare /", async ({ page }) => 
 test("an account that reads only collections lands on the Library", async ({ page }) => {
   await installApi(page, { viewer: true, claims: [], mine: [], savedNamespace: null });
   await page.goto("/");
-  await expect(page).toHaveURL(/\/library/);
+  await expect(page).toHaveURL(/\/documents/);
   await expect(page.getByText(/can reach no namespace yet/)).toHaveCount(0);
 });
 

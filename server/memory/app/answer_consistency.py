@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from server.knowledge.app.source_corpus import LostCorpus
+from server.memory.domain.excerpt import readable_excerpt
 from server.observability import degradations
 from server.settings.budgets import llm_max_tokens
 
@@ -144,11 +145,18 @@ def parse_verdict(text: str) -> Verdict:
     )
 
 
+def _judged_excerpt(m: Any, key: str) -> str:
+    """A memory's excerpt as the judge reads it (`readable_excerpt`), capped."""
+    excerpt = str(getattr(m, "content_excerpt", "") or "")
+    memory_type = str(getattr(m, "memory_type", "") or "")
+    return readable_excerpt(excerpt, memory_type=memory_type, memory_key=key)[:_JUDGE_EXCERPT_CHARS]
+
+
 def build_user_prompt(question: str, answer: str, cited: list[Any]) -> str:
     parts = [f"Question: {question}", f"Answer under audit:\n{answer}", "Cited memories:"]
     for m in cited[:_JUDGE_MAX_MEMORIES]:
         key = str(getattr(m, "memory_key", "") or "")
-        excerpt = str(getattr(m, "content_excerpt", "") or "")[:_JUDGE_EXCERPT_CHARS]
+        excerpt = _judged_excerpt(m, key)
         date = str(getattr(m, "valid_at", "") or "")[:10]
         stamp = f" [{date}]" if date else ""
         parts.append(f"[{key}]{stamp} {excerpt}")
@@ -274,7 +282,7 @@ def build_premise_prompt(question: str, trusted: list[Any], rows: list[TrustedRo
     parts = [f"Question: {question}", "Trusted memories:"]
     for m in trusted[:_JUDGE_MAX_MEMORIES]:
         key = str(getattr(m, "memory_key", "") or "")
-        excerpt = str(getattr(m, "content_excerpt", "") or "")[:_JUDGE_EXCERPT_CHARS]
+        excerpt = _judged_excerpt(m, key)
         parts.append(f"[{key}] ({label.get(key, 'trusted')}) {excerpt}")
     return "\n\n".join(parts)
 

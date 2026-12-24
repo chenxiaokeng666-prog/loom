@@ -8,11 +8,50 @@ import (
 	"github.com/ClickHouse/loom/sdk/go/wire"
 )
 
+// AccessListIn is a model used by Loom operations.
+type AccessListIn = wire.AccessListIn
+
+// ActiveRun is a model used by Loom operations.
+type ActiveRun = wire.ActiveRun
+
+// AddressDecisionView is a model used by Loom operations.
+type AddressDecisionView = wire.AddressDecisionView
+
+// AddressSpec is a model used by Loom operations.
+type AddressSpec = wire.AddressSpec
+
+// AdminConsent is a model used by Loom operations.
+type AdminConsent = wire.AdminConsent
+
+// AdminConsentListInput is a model used by Loom operations.
+type AdminConsentListInput = wire.AdminConsentListInput
+
+// AdminConsentListOutput is a model used by Loom operations.
+type AdminConsentListOutput = wire.AdminConsentListOutput
+
+// AdminConsentRevokeInput is a model used by Loom operations.
+type AdminConsentRevokeInput = wire.AdminConsentRevokeInput
+
+// AdminConsentRevokeOutput is a model used by Loom operations.
+type AdminConsentRevokeOutput = wire.AdminConsentRevokeOutput
+
+// AdminConsentSetInput is a model used by Loom operations.
+type AdminConsentSetInput = wire.AdminConsentSetInput
+
+// AdminConsentSetOutput is a model used by Loom operations.
+type AdminConsentSetOutput = wire.AdminConsentSetOutput
+
 // AdminUsersInput is the request to admin.users.
 type AdminUsersInput = wire.AdminUsersInput
 
 // AdminUsersOutput is the response from admin.users.
 type AdminUsersOutput = wire.AdminUsersOutput
+
+// AgentUseNote is a model used by Loom operations.
+type AgentUseNote = wire.AgentUseNote
+
+// AgentUseRow is a model used by Loom operations.
+type AgentUseRow = wire.AgentUseRow
 
 // AgentsConnectedInput is the request to agents.connected.
 type AgentsConnectedInput = wire.AgentsConnectedInput
@@ -23,14 +62,62 @@ type AgentsConnectedOutput = wire.AgentsConnectedOutput
 // AggregateRow is a model used by Loom operations.
 type AggregateRow = wire.AggregateRow
 
+// AliasAddInput is a model used by Loom operations.
+type AliasAddInput = wire.AliasAddInput
+
+// AliasAddOutput is a model used by Loom operations.
+type AliasAddOutput = wire.AliasAddOutput
+
+// AliasConfirmInput is a model used by Loom operations.
+type AliasConfirmInput = wire.AliasConfirmInput
+
+// AliasConfirmOutput is a model used by Loom operations.
+type AliasConfirmOutput = wire.AliasConfirmOutput
+
+// AliasRemoveInput is a model used by Loom operations.
+type AliasRemoveInput = wire.AliasRemoveInput
+
+// AliasRemoveOutput is a model used by Loom operations.
+type AliasRemoveOutput = wire.AliasRemoveOutput
+
 // AllowlistRow is a model used by Loom operations.
 type AllowlistRow = wire.AllowlistRow
+
+// Alternate is a model used by Loom operations.
+type Alternate = wire.Alternate
 
 // AnalysisColumn is a model used by Loom operations.
 type AnalysisColumn = wire.AnalysisColumn
 
+// AnchorOut is a model used by Loom operations.
+type AnchorOut = wire.AnchorOut
+
+// AnchorStateCount is a model used by Loom operations.
+type AnchorStateCount = wire.AnchorStateCount
+
+// AnchorTotals is a model used by Loom operations.
+type AnchorTotals = wire.AnchorTotals
+
+// AnchorWarningOut is a model used by Loom operations.
+type AnchorWarningOut = wire.AnchorWarningOut
+
+// AnchoredMoreOut is a model used by Loom operations.
+type AnchoredMoreOut = wire.AnchoredMoreOut
+
+// AnchoredSection is a model used by Loom operations.
+type AnchoredSection = wire.AnchoredSection
+
+// AnchoredSymbol is a model used by Loom operations.
+type AnchoredSymbol = wire.AnchoredSymbol
+
 // AppendBatchEntry is a model used by Loom operations.
 type AppendBatchEntry = wire.AppendBatchEntry
+
+// Applied is a model used by Loom operations.
+type Applied = wire.Applied
+
+// AppliesTo is a model used by Loom operations.
+type AppliesTo = wire.AppliesTo
 
 // ApplyDemote is a model used by Loom operations.
 type ApplyDemote = wire.ApplyDemote
@@ -47,14 +134,26 @@ type ApplyLabel = wire.ApplyLabel
 // ApplyLock is a model used by Loom operations.
 type ApplyLock = wire.ApplyLock
 
+// ApplyProtected is a model used by Loom operations.
+type ApplyProtected = wire.ApplyProtected
+
 // ApplyRow is a model used by Loom operations.
 type ApplyRow = wire.ApplyRow
+
+// ApplyRowRef is a model used by Loom operations.
+type ApplyRowRef = wire.ApplyRowRef
 
 // ApplySearch is a model used by Loom operations.
 type ApplySearch = wire.ApplySearch
 
 // ApplyTarget is a model used by Loom operations.
 type ApplyTarget = wire.ApplyTarget
+
+// ArchiveChannelCountOut is a model used by Loom operations.
+type ArchiveChannelCountOut = wire.ArchiveChannelCountOut
+
+// ArchiveCountsOut is a model used by Loom operations.
+type ArchiveCountsOut = wire.ArchiveCountsOut
 
 // AssistantAskInput is the request to assistant.ask.
 type AssistantAskInput = wire.AssistantAskInput
@@ -65,8 +164,29 @@ type AssistantAskOutput = wire.AssistantAskOutput
 // AssistantCitation is a model used by Loom operations.
 type AssistantCitation = wire.AssistantCitation
 
+// AssistantCompletion is a model used by Loom operations.
+type AssistantCompletion = wire.AssistantCompletion
+
+// AssistantHistoryUsed is a model used by Loom operations.
+type AssistantHistoryUsed = wire.AssistantHistoryUsed
+
 // AssistantMessage is a model used by Loom operations.
 type AssistantMessage = wire.AssistantMessage
+
+// AssistantNotChecked is a model used by Loom operations.
+type AssistantNotChecked = wire.AssistantNotChecked
+
+// WireAssistantUsage is a model used by Loom operations.
+type WireAssistantUsage = wire.AssistantUsage
+
+// AttributionPreview is a model used by Loom operations.
+type AttributionPreview = wire.AttributionPreview
+
+// Audience is a model used by Loom operations.
+type Audience = wire.Audience
+
+// AudienceCheck is a model used by Loom operations.
+type AudienceCheck = wire.AudienceCheck
 
 // AuditListInput is the request to audit.list.
 type AuditListInput = wire.AuditListInput
@@ -76,6 +196,18 @@ type AuditListOutput = wire.AuditListOutput
 
 // AuditListRow is a model used by Loom operations.
 type AuditListRow = wire.AuditListRow
+
+// AuditReadsInput is the request to audit.reads.
+type AuditReadsInput = wire.AuditReadsInput
+
+// AuditReadsOutput is the response from audit.reads.
+type AuditReadsOutput = wire.AuditReadsOutput
+
+// AutomaticJoin is a model used by Loom operations.
+type AutomaticJoin = wire.AutomaticJoin
+
+// AutomaticOut is a model used by Loom operations.
+type AutomaticOut = wire.AutomaticOut
 
 // BacklinkDigest is a model used by Loom operations.
 type BacklinkDigest = wire.BacklinkDigest
@@ -88,6 +220,12 @@ type BacklinkRelated = wire.BacklinkRelated
 
 // BacklinkVersion is a model used by Loom operations.
 type BacklinkVersion = wire.BacklinkVersion
+
+// BackportRule is a model used by Loom operations.
+type BackportRule = wire.BackportRule
+
+// BindingIn is a model used by Loom operations.
+type BindingIn = wire.BindingIn
 
 // BlacklistAddInput is the request to blacklist.add.
 type BlacklistAddInput = wire.BlacklistAddInput
@@ -115,6 +253,33 @@ type BlacklistSweepInput = wire.BlacklistSweepInput
 
 // BlacklistSweepOutput is the response from blacklist.sweep.
 type BlacklistSweepOutput = wire.BlacklistSweepOutput
+
+// BlockFacet is a model used by Loom operations.
+type BlockFacet = wire.BlockFacet
+
+// BlockFieldDef is a model used by Loom operations.
+type BlockFieldDef = wire.BlockFieldDef
+
+// BlockLink is a model used by Loom operations.
+type BlockLink = wire.BlockLink
+
+// BlockRule is a model used by Loom operations.
+type BlockRule = wire.BlockRule
+
+// BoilerplateRule is a model used by Loom operations.
+type BoilerplateRule = wire.BoilerplateRule
+
+// BranchDiffDefinition is a model used by Loom operations.
+type BranchDiffDefinition = wire.BranchDiffDefinition
+
+// BranchDiffDivergence is a model used by Loom operations.
+type BranchDiffDivergence = wire.BranchDiffDivergence
+
+// BranchDiffOverlap is a model used by Loom operations.
+type BranchDiffOverlap = wire.BranchDiffOverlap
+
+// BranchDiffSide is a model used by Loom operations.
+type BranchDiffSide = wire.BranchDiffSide
 
 // BriefCheckout is a model used by Loom operations.
 type BriefCheckout = wire.BriefCheckout
@@ -155,17 +320,80 @@ type BulkSetEntry = wire.BulkSetEntry
 // BulkSetResult is a model used by Loom operations.
 type BulkSetResult = wire.BulkSetResult
 
+// BundleBlock is a model used by Loom operations.
+type BundleBlock = wire.BundleBlock
+
+// BundleFile is a model used by Loom operations.
+type BundleFile = wire.BundleFile
+
+// BundleGetPartInput is a model used by Loom operations.
+type BundleGetPartInput = wire.BundleGetPartInput
+
+// BundleLeftOut is a model used by Loom operations.
+type BundleLeftOut = wire.BundleLeftOut
+
+// BundlePart is a model used by Loom operations.
+type BundlePart = wire.BundlePart
+
+// BundlePutPartInput is a model used by Loom operations.
+type BundlePutPartInput = wire.BundlePutPartInput
+
 // CalibrationGetInput is the request to calibration.get.
 type CalibrationGetInput = wire.CalibrationGetInput
 
 // CalibrationGetOutput is the response from calibration.get.
 type CalibrationGetOutput = wire.CalibrationGetOutput
 
+// CaptureRule is a model used by Loom operations.
+type CaptureRule = wire.CaptureRule
+
+// CardExample is a model used by Loom operations.
+type CardExample = wire.CardExample
+
+// CardLifecycle is a model used by Loom operations.
+type CardLifecycle = wire.CardLifecycle
+
+// CardLintFinding is a model used by Loom operations.
+type CardLintFinding = wire.CardLintFinding
+
+// CarriedEdge is a model used by Loom operations.
+type CarriedEdge = wire.CarriedEdge
+
+// CascadeCounts is a model used by Loom operations.
+type CascadeCounts = wire.CascadeCounts
+
+// CatalogCard is a model used by Loom operations.
+type CatalogCard = wire.CatalogCard
+
 // CatalogColumn is a model used by Loom operations.
 type CatalogColumn = wire.CatalogColumn
 
+// CatalogItem is a model used by Loom operations.
+type CatalogItem = wire.CatalogItem
+
+// CatalogSearchHit is a model used by Loom operations.
+type CatalogSearchHit = wire.CatalogSearchHit
+
+// CatalogSearchSection is a model used by Loom operations.
+type CatalogSearchSection = wire.CatalogSearchSection
+
 // CatalogTable is a model used by Loom operations.
 type CatalogTable = wire.CatalogTable
+
+// CatchUpCaller is a model used by Loom operations.
+type CatchUpCaller = wire.CatchUpCaller
+
+// CatchUpChecks is a model used by Loom operations.
+type CatchUpChecks = wire.CatchUpChecks
+
+// CatchUpCoverage is a model used by Loom operations.
+type CatchUpCoverage = wire.CatchUpCoverage
+
+// CatchUpGroup is a model used by Loom operations.
+type CatchUpGroup = wire.CatchUpGroup
+
+// CatchUpPr is a model used by Loom operations.
+type CatchUpPr = wire.CatchUpPr
 
 // CategoryEntry is a model used by Loom operations.
 type CategoryEntry = wire.CategoryEntry
@@ -173,11 +401,80 @@ type CategoryEntry = wire.CategoryEntry
 // CategoryHit is a model used by Loom operations.
 type CategoryHit = wire.CategoryHit
 
-// ChainNodeRow is a model used by Loom operations.
-type ChainNodeRow = wire.ChainNodeRow
+// ChainEdge is a model used by Loom operations.
+type ChainEdge = wire.ChainEdge
+
+// ChainNode is a model used by Loom operations.
+type ChainNode = wire.ChainNode
+
+// ChainRow is a model used by Loom operations.
+type ChainRow = wire.ChainRow
+
+// ChainSuggestion is a model used by Loom operations.
+type ChainSuggestion = wire.ChainSuggestion
+
+// ChangeRequestCard is a model used by Loom operations.
+type ChangeRequestCard = wire.ChangeRequestCard
+
+// ChangeRequestDecideInput is a model used by Loom operations.
+type ChangeRequestDecideInput = wire.ChangeRequestDecideInput
+
+// ChangeRequestDecideOutput is a model used by Loom operations.
+type ChangeRequestDecideOutput = wire.ChangeRequestDecideOutput
+
+// ChangeRequestsInput is a model used by Loom operations.
+type ChangeRequestsInput = wire.ChangeRequestsInput
+
+// ChangeRequestsOutput is a model used by Loom operations.
+type ChangeRequestsOutput = wire.ChangeRequestsOutput
+
+// ChangeSuggestion is a model used by Loom operations.
+type ChangeSuggestion = wire.ChangeSuggestion
 
 // ChangedFile is a model used by Loom operations.
 type ChangedFile = wire.ChangedFile
+
+// CharRange is a model used by Loom operations.
+type CharRange = wire.CharRange
+
+// CheckFlagOut is a model used by Loom operations.
+type CheckFlagOut = wire.CheckFlagOut
+
+// CheckIn is a model used by Loom operations.
+type CheckIn = wire.CheckIn
+
+// CheckRowView is a model used by Loom operations.
+type CheckRowView = wire.CheckRowView
+
+// CheckStateOut is a model used by Loom operations.
+type CheckStateOut = wire.CheckStateOut
+
+// CheckSummaryView is a model used by Loom operations.
+type CheckSummaryView = wire.CheckSummaryView
+
+// CheckTextAnchor is a model used by Loom operations.
+type CheckTextAnchor = wire.CheckTextAnchor
+
+// CheckTextIn is a model used by Loom operations.
+type CheckTextIn = wire.CheckTextIn
+
+// CheckTextLink is a model used by Loom operations.
+type CheckTextLink = wire.CheckTextLink
+
+// CheckTextResult is a model used by Loom operations.
+type CheckTextResult = wire.CheckTextResult
+
+// CheckTextWarning is a model used by Loom operations.
+type CheckTextWarning = wire.CheckTextWarning
+
+// CheckoutLinesOut is a model used by Loom operations.
+type CheckoutLinesOut = wire.CheckoutLinesOut
+
+// ChecksHeld is a model used by Loom operations.
+type ChecksHeld = wire.ChecksHeld
+
+// Checksum is a model used by Loom operations.
+type Checksum = wire.Checksum
 
 // ChunkModelCount is a model used by Loom operations.
 type ChunkModelCount = wire.ChunkModelCount
@@ -200,11 +497,53 @@ type Citation = wire.Citation
 // CitationAnswer is a model used by Loom operations.
 type CitationAnswer = wire.CitationAnswer
 
+// CitationDocSet is a model used by Loom operations.
+type CitationDocSet = wire.CitationDocSet
+
 // CitationRef is a model used by Loom operations.
 type CitationRef = wire.CitationRef
 
 // CitedChunk is a model used by Loom operations.
 type CitedChunk = wire.CitedChunk
+
+// CitedDocument is a model used by Loom operations.
+type CitedDocument = wire.CitedDocument
+
+// ClassStatus is a model used by Loom operations.
+type ClassStatus = wire.ClassStatus
+
+// CleanUpGroup is a model used by Loom operations.
+type CleanUpGroup = wire.CleanUpGroup
+
+// CleanUpRow is a model used by Loom operations.
+type CleanUpRow = wire.CleanUpRow
+
+// ClockView is a model used by Loom operations.
+type ClockView = wire.ClockView
+
+// ClocksView is a model used by Loom operations.
+type ClocksView = wire.ClocksView
+
+// CloseOut is a model used by Loom operations.
+type CloseOut = wire.CloseOut
+
+// ClusterMember is a model used by Loom operations.
+type ClusterMember = wire.ClusterMember
+
+// ClusterView is a model used by Loom operations.
+type ClusterView = wire.ClusterView
+
+// CodeAgentSessionsInput is the request to code.agent_sessions.
+type CodeAgentSessionsInput = wire.CodeAgentSessionsInput
+
+// CodeAgentSessionsOutput is the response from code.agent_sessions.
+type CodeAgentSessionsOutput = wire.CodeAgentSessionsOutput
+
+// CodeAgentUseInput is the request to code.agent_use.
+type CodeAgentUseInput = wire.CodeAgentUseInput
+
+// CodeAgentUseOutput is the response from code.agent_use.
+type CodeAgentUseOutput = wire.CodeAgentUseOutput
 
 // CodeAskInput is the request to code.ask.
 type CodeAskInput = wire.CodeAskInput
@@ -236,6 +575,12 @@ type CodeBlameRangeInput = wire.CodeBlameRangeInput
 // CodeBlameRangeOutput is the response from code.blame_range.
 type CodeBlameRangeOutput = wire.CodeBlameRangeOutput
 
+// CodeBranchDiffInput is the request to code.branch.diff.
+type CodeBranchDiffInput = wire.CodeBranchDiffInput
+
+// CodeBranchDiffOutput is the response from code.branch.diff.
+type CodeBranchDiffOutput = wire.CodeBranchDiffOutput
+
 // CodeCalibrateInput is the request to code.calibrate.
 type CodeCalibrateInput = wire.CodeCalibrateInput
 
@@ -262,6 +607,18 @@ type CodeCandidateSiteWire = wire.CodeCandidateSiteWire
 
 // CodeCandidateSitesWire is a model used by Loom operations.
 type CodeCandidateSitesWire = wire.CodeCandidateSitesWire
+
+// CodeCatchUpInput is the request to code.catch_up.
+type CodeCatchUpInput = wire.CodeCatchUpInput
+
+// CodeCatchUpOutput is the response from code.catch_up.
+type CodeCatchUpOutput = wire.CodeCatchUpOutput
+
+// CodeChangedPathsInput is the request to code.changed_paths.
+type CodeChangedPathsInput = wire.CodeChangedPathsInput
+
+// CodeChangedPathsOutput is the response from code.changed_paths.
+type CodeChangedPathsOutput = wire.CodeChangedPathsOutput
 
 // CodeCommitCoverage is a model used by Loom operations.
 type CodeCommitCoverage = wire.CodeCommitCoverage
@@ -320,6 +677,27 @@ type CodeCoverageWatchInput = wire.CodeCoverageWatchInput
 // CodeCoverageWatchOutput is the response from code.coverage.watch.
 type CodeCoverageWatchOutput = wire.CodeCoverageWatchOutput
 
+// CodeDecisionRef is a model used by Loom operations.
+type CodeDecisionRef = wire.CodeDecisionRef
+
+// CodeDiagramInput is the request to code.diagram.
+type CodeDiagramInput = wire.CodeDiagramInput
+
+// CodeDiagramOutput is the response from code.diagram.
+type CodeDiagramOutput = wire.CodeDiagramOutput
+
+// CodeDraftDocInput is the request to code.draft_doc.
+type CodeDraftDocInput = wire.CodeDraftDocInput
+
+// CodeDraftDocOutput is the response from code.draft_doc.
+type CodeDraftDocOutput = wire.CodeDraftDocOutput
+
+// CodeDraftTargetsInput is the request to code.draft_targets.
+type CodeDraftTargetsInput = wire.CodeDraftTargetsInput
+
+// CodeDraftTargetsOutput is the response from code.draft_targets.
+type CodeDraftTargetsOutput = wire.CodeDraftTargetsOutput
+
 // CodeEdgeWire is a model used by Loom operations.
 type CodeEdgeWire = wire.CodeEdgeWire
 
@@ -374,6 +752,12 @@ type CodeHistoryInput = wire.CodeHistoryInput
 // CodeHistoryOutput is the response from code.history.
 type CodeHistoryOutput = wire.CodeHistoryOutput
 
+// CodeHookEventsInput is the request to code.hook_events.
+type CodeHookEventsInput = wire.CodeHookEventsInput
+
+// CodeHookEventsOutput is the response from code.hook_events.
+type CodeHookEventsOutput = wire.CodeHookEventsOutput
+
 // CodeImpactInput is the request to code.impact.
 type CodeImpactInput = wire.CodeImpactInput
 
@@ -397,6 +781,9 @@ type CodeIndexStatusOutput = wire.CodeIndexStatusOutput
 
 // CodeLanguageCoverage is a model used by Loom operations.
 type CodeLanguageCoverage = wire.CodeLanguageCoverage
+
+// CodeLesson is a model used by Loom operations.
+type CodeLesson = wire.CodeLesson
 
 // CodeLink is a model used by Loom operations.
 type CodeLink = wire.CodeLink
@@ -424,6 +811,18 @@ type CodePathGuardsInput = wire.CodePathGuardsInput
 
 // CodePathGuardsOutput is the response from code.path_guards.
 type CodePathGuardsOutput = wire.CodePathGuardsOutput
+
+// CodePathsIngestInput is the request to code.paths_ingest.
+type CodePathsIngestInput = wire.CodePathsIngestInput
+
+// CodePathsIngestOutput is the response from code.paths_ingest.
+type CodePathsIngestOutput = wire.CodePathsIngestOutput
+
+// CodePathsStatusInput is the request to code.paths_status.
+type CodePathsStatusInput = wire.CodePathsStatusInput
+
+// CodePathsStatusOutput is the response from code.paths_status.
+type CodePathsStatusOutput = wire.CodePathsStatusOutput
 
 // CodePrCheckInput is the request to code.pr_check.
 type CodePrCheckInput = wire.CodePrCheckInput
@@ -467,6 +866,12 @@ type CodeReindexInput = wire.CodeReindexInput
 // CodeReindexOutput is the response from code.reindex.
 type CodeReindexOutput = wire.CodeReindexOutput
 
+// CodeRenamePlanInput is the request to code.rename_plan.
+type CodeRenamePlanInput = wire.CodeRenamePlanInput
+
+// CodeRenamePlanOutput is the response from code.rename_plan.
+type CodeRenamePlanOutput = wire.CodeRenamePlanOutput
+
 // CodeRepoAddBranchInput is the request to code.repo.add_branch.
 type CodeRepoAddBranchInput = wire.CodeRepoAddBranchInput
 
@@ -479,11 +884,44 @@ type CodeRepoAddInput = wire.CodeRepoAddInput
 // CodeRepoAddOutput is the response from code.repo.add.
 type CodeRepoAddOutput = wire.CodeRepoAddOutput
 
+// CodeRepoDocuments is a model used by Loom operations.
+type CodeRepoDocuments = wire.CodeRepoDocuments
+
+// CodeRepoGroupDeleteInput is the request to code.repo_group.delete.
+type CodeRepoGroupDeleteInput = wire.CodeRepoGroupDeleteInput
+
+// CodeRepoGroupDeleteOutput is the response from code.repo_group.delete.
+type CodeRepoGroupDeleteOutput = wire.CodeRepoGroupDeleteOutput
+
+// CodeRepoGroupListInput is the request to code.repo_group.list.
+type CodeRepoGroupListInput = wire.CodeRepoGroupListInput
+
+// CodeRepoGroupListOutput is the response from code.repo_group.list.
+type CodeRepoGroupListOutput = wire.CodeRepoGroupListOutput
+
+// CodeRepoGroupSetInput is the request to code.repo_group.set.
+type CodeRepoGroupSetInput = wire.CodeRepoGroupSetInput
+
+// CodeRepoGroupSetOutput is the response from code.repo_group.set.
+type CodeRepoGroupSetOutput = wire.CodeRepoGroupSetOutput
+
+// CodeRepoPrDecisions is a model used by Loom operations.
+type CodeRepoPrDecisions = wire.CodeRepoPrDecisions
+
+// CodeRepoPrDecisionsEffects is a model used by Loom operations.
+type CodeRepoPrDecisionsEffects = wire.CodeRepoPrDecisionsEffects
+
 // CodeRepoRemoteBranchesInput is the request to code.repo.remote_branches.
 type CodeRepoRemoteBranchesInput = wire.CodeRepoRemoteBranchesInput
 
 // CodeRepoRemoteBranchesOutput is the response from code.repo.remote_branches.
 type CodeRepoRemoteBranchesOutput = wire.CodeRepoRemoteBranchesOutput
+
+// CodeRepoRemoveAllInput is the request to code.repo.remove_all.
+type CodeRepoRemoveAllInput = wire.CodeRepoRemoveAllInput
+
+// CodeRepoRemoveAllOutput is the response from code.repo.remove_all.
+type CodeRepoRemoveAllOutput = wire.CodeRepoRemoveAllOutput
 
 // CodeRepoRemoveInput is the request to code.repo.remove.
 type CodeRepoRemoveInput = wire.CodeRepoRemoveInput
@@ -491,11 +929,26 @@ type CodeRepoRemoveInput = wire.CodeRepoRemoveInput
 // CodeRepoRemoveOutput is the response from code.repo.remove.
 type CodeRepoRemoveOutput = wire.CodeRepoRemoveOutput
 
+// CodeRepoRemoveRefused is a model used by Loom operations.
+type CodeRepoRemoveRefused = wire.CodeRepoRemoveRefused
+
 // CodeRepoSetAccessInput is the request to code.repo.set_access.
 type CodeRepoSetAccessInput = wire.CodeRepoSetAccessInput
 
 // CodeRepoSetAccessOutput is the response from code.repo.set_access.
 type CodeRepoSetAccessOutput = wire.CodeRepoSetAccessOutput
+
+// CodeRepoSetDocumentsInput is the request to code.repo.set_documents.
+type CodeRepoSetDocumentsInput = wire.CodeRepoSetDocumentsInput
+
+// CodeRepoSetDocumentsOutput is the response from code.repo.set_documents.
+type CodeRepoSetDocumentsOutput = wire.CodeRepoSetDocumentsOutput
+
+// CodeRepoSetPrDecisionsInput is the request to code.repo.set_pr_decisions.
+type CodeRepoSetPrDecisionsInput = wire.CodeRepoSetPrDecisionsInput
+
+// CodeRepoSetPrDecisionsOutput is the response from code.repo.set_pr_decisions.
+type CodeRepoSetPrDecisionsOutput = wire.CodeRepoSetPrDecisionsOutput
 
 // CodeRepoSetSourceInput is the request to code.repo.set_source.
 type CodeRepoSetSourceInput = wire.CodeRepoSetSourceInput
@@ -536,6 +989,12 @@ type CodeSearchInput = wire.CodeSearchInput
 // CodeSearchOutput is the response from code.search.
 type CodeSearchOutput = wire.CodeSearchOutput
 
+// CodeSessionTimelineInput is the request to code.session_timeline.
+type CodeSessionTimelineInput = wire.CodeSessionTimelineInput
+
+// CodeSessionTimelineOutput is the response from code.session_timeline.
+type CodeSessionTimelineOutput = wire.CodeSessionTimelineOutput
+
 // CodeSettingFactsInput is the request to code.setting_facts.
 type CodeSettingFactsInput = wire.CodeSettingFactsInput
 
@@ -572,6 +1031,9 @@ type CodeTestsForInput = wire.CodeTestsForInput
 // CodeTestsForOutput is the response from code.tests_for.
 type CodeTestsForOutput = wire.CodeTestsForOutput
 
+// CodeTextLanguage is a model used by Loom operations.
+type CodeTextLanguage = wire.CodeTextLanguage
+
 // CodeTierCoverage is a model used by Loom operations.
 type CodeTierCoverage = wire.CodeTierCoverage
 
@@ -599,6 +1061,12 @@ type CodeVerifyInput = wire.CodeVerifyInput
 // CodeVerifyOutput is the response from code.verify.
 type CodeVerifyOutput = wire.CodeVerifyOutput
 
+// CodeWhyInput is the request to code.why.
+type CodeWhyInput = wire.CodeWhyInput
+
+// CodeWhyOutput is the response from code.why.
+type CodeWhyOutput = wire.CodeWhyOutput
+
 // CodeWorkerStatus is a model used by Loom operations.
 type CodeWorkerStatus = wire.CodeWorkerStatus
 
@@ -620,6 +1088,12 @@ type CollectionDeleteInput = wire.CollectionDeleteInput
 // CollectionDeleteOutput is the response from collection.delete.
 type CollectionDeleteOutput = wire.CollectionDeleteOutput
 
+// CollectionDocumentRulesSetInput is the request to collection.document_rules_set.
+type CollectionDocumentRulesSetInput = wire.CollectionDocumentRulesSetInput
+
+// CollectionDocumentRulesSetOutput is the response from collection.document_rules_set.
+type CollectionDocumentRulesSetOutput = wire.CollectionDocumentRulesSetOutput
+
 // CollectionEntry is a model used by Loom operations.
 type CollectionEntry = wire.CollectionEntry
 
@@ -635,6 +1109,78 @@ type CollectionMoveInput = wire.CollectionMoveInput
 // CollectionMoveOutput is the response from collection.move.
 type CollectionMoveOutput = wire.CollectionMoveOutput
 
+// CollectionSettingsSetInput is the request to collection.settings_set.
+type CollectionSettingsSetInput = wire.CollectionSettingsSetInput
+
+// CollectionSettingsSetOutput is the response from collection.settings_set.
+type CollectionSettingsSetOutput = wire.CollectionSettingsSetOutput
+
+// CommitIn is a model used by Loom operations.
+type CommitIn = wire.CommitIn
+
+// CompareBlock is a model used by Loom operations.
+type CompareBlock = wire.CompareBlock
+
+// CompletableEntry is a model used by Loom operations.
+type CompletableEntry = wire.CompletableEntry
+
+// ComplianceExportInput is the request to compliance.export.
+type ComplianceExportInput = wire.ComplianceExportInput
+
+// ComplianceExportOutput is the response from compliance.export.
+type ComplianceExportOutput = wire.ComplianceExportOutput
+
+// CompositeApproveInput is a model used by Loom operations.
+type CompositeApproveInput = wire.CompositeApproveInput
+
+// CompositeApproveOutput is a model used by Loom operations.
+type CompositeApproveOutput = wire.CompositeApproveOutput
+
+// CompositeCardView is a model used by Loom operations.
+type CompositeCardView = wire.CompositeCardView
+
+// CompositeEntry is a model used by Loom operations.
+type CompositeEntry = wire.CompositeEntry
+
+// CompositeListInput is a model used by Loom operations.
+type CompositeListInput = wire.CompositeListInput
+
+// CompositeListOutput is a model used by Loom operations.
+type CompositeListOutput = wire.CompositeListOutput
+
+// CompositeRemoveInput is a model used by Loom operations.
+type CompositeRemoveInput = wire.CompositeRemoveInput
+
+// CompositeRemoveOutput is a model used by Loom operations.
+type CompositeRemoveOutput = wire.CompositeRemoveOutput
+
+// CompositeSetInput is a model used by Loom operations.
+type CompositeSetInput = wire.CompositeSetInput
+
+// CompositeSetOutput is a model used by Loom operations.
+type CompositeSetOutput = wire.CompositeSetOutput
+
+// ConfirmIn is a model used by Loom operations.
+type ConfirmIn = wire.ConfirmIn
+
+// ConfirmResultOut is a model used by Loom operations.
+type ConfirmResultOut = wire.ConfirmResultOut
+
+// ConfirmShares is a model used by Loom operations.
+type ConfirmShares = wire.ConfirmShares
+
+// Confirmation is a model used by Loom operations.
+type Confirmation = wire.Confirmation
+
+// ConfirmedBy is a model used by Loom operations.
+type ConfirmedBy = wire.ConfirmedBy
+
+// ConflictBacklog is a model used by Loom operations.
+type ConflictBacklog = wire.ConflictBacklog
+
+// ConflictBulkResult is a model used by Loom operations.
+type ConflictBulkResult = wire.ConflictBulkResult
+
 // ConflictCandidateMemory is a model used by Loom operations.
 type ConflictCandidateMemory = wire.ConflictCandidateMemory
 
@@ -643,6 +1189,9 @@ type ConflictRevisionSuggestion = wire.ConflictRevisionSuggestion
 
 // ConflictRow is a model used by Loom operations.
 type ConflictRow = wire.ConflictRow
+
+// ConflictSourceCounts is a model used by Loom operations.
+type ConflictSourceCounts = wire.ConflictSourceCounts
 
 // ConflictsAllowlistListInput is the request to conflicts.allowlist_list.
 type ConflictsAllowlistListInput = wire.ConflictsAllowlistListInput
@@ -655,6 +1204,12 @@ type ConflictsAllowlistRemoveInput = wire.ConflictsAllowlistRemoveInput
 
 // ConflictsAllowlistRemoveOutput is the response from conflicts.allowlist_remove.
 type ConflictsAllowlistRemoveOutput = wire.ConflictsAllowlistRemoveOutput
+
+// ConflictsBulkAcceptInput is the request to conflicts.bulk_accept.
+type ConflictsBulkAcceptInput = wire.ConflictsBulkAcceptInput
+
+// ConflictsBulkAcceptOutput is the response from conflicts.bulk_accept.
+type ConflictsBulkAcceptOutput = wire.ConflictsBulkAcceptOutput
 
 // ConflictsListInput is the request to conflicts.list.
 type ConflictsListInput = wire.ConflictsListInput
@@ -674,6 +1229,9 @@ type ConflictsResolveInput = wire.ConflictsResolveInput
 // ConflictsResolveOutput is the response from conflicts.resolve.
 type ConflictsResolveOutput = wire.ConflictsResolveOutput
 
+// ConflictsResolverAcceptItem is a model used by Loom operations.
+type ConflictsResolverAcceptItem = wire.ConflictsResolverAcceptItem
+
 // ConnectedAgent is a model used by Loom operations.
 type ConnectedAgent = wire.ConnectedAgent
 
@@ -692,6 +1250,18 @@ type ConnectionListInput = wire.ConnectionListInput
 // ConnectionListOutput is the response from connection.list.
 type ConnectionListOutput = wire.ConnectionListOutput
 
+// ConsolidateApplyCluster is a model used by Loom operations.
+type ConsolidateApplyCluster = wire.ConsolidateApplyCluster
+
+// ConsolidateApplyMember is a model used by Loom operations.
+type ConsolidateApplyMember = wire.ConsolidateApplyMember
+
+// ConsolidateApplyResult is a model used by Loom operations.
+type ConsolidateApplyResult = wire.ConsolidateApplyResult
+
+// ConsolidateMember is a model used by Loom operations.
+type ConsolidateMember = wire.ConsolidateMember
+
 // ConsolidationRunRow is a model used by Loom operations.
 type ConsolidationRunRow = wire.ConsolidationRunRow
 
@@ -701,8 +1271,14 @@ type ConsolidationsListInput = wire.ConsolidationsListInput
 // ConsolidationsListOutput is the response from consolidations.list.
 type ConsolidationsListOutput = wire.ConsolidationsListOutput
 
+// ContainerRule is a model used by Loom operations.
+type ContainerRule = wire.ContainerRule
+
 // ContextBlock is a model used by Loom operations.
 type ContextBlock = wire.ContextBlock
+
+// ContextDiscussion is a model used by Loom operations.
+type ContextDiscussion = wire.ContextDiscussion
 
 // ContextFetchInput is the request to context.fetch.
 type ContextFetchInput = wire.ContextFetchInput
@@ -721,6 +1297,12 @@ type ContextPackInput = wire.ContextPackInput
 
 // ContextPackOutput is the response from context.pack.
 type ContextPackOutput = wire.ContextPackOutput
+
+// ContextUseGuidance is a model used by Loom operations.
+type ContextUseGuidance = wire.ContextUseGuidance
+
+// ContractView is a model used by Loom operations.
+type ContractView = wire.ContractView
 
 // ConversationAppendInput is the request to conversation.append.
 type ConversationAppendInput = wire.ConversationAppendInput
@@ -757,6 +1339,12 @@ type ConversationGetOutput = wire.ConversationGetOutput
 
 // ConversationHit is a model used by Loom operations.
 type ConversationHit = wire.ConversationHit
+
+// ConversationImportInput is the request to conversation.import.
+type ConversationImportInput = wire.ConversationImportInput
+
+// ConversationImportOutput is the response from conversation.import.
+type ConversationImportOutput = wire.ConversationImportOutput
 
 // ConversationListInput is the request to conversation.list.
 type ConversationListInput = wire.ConversationListInput
@@ -809,6 +1397,12 @@ type ConversationThreadsInput = wire.ConversationThreadsInput
 // ConversationThreadsOutput is the response from conversation.threads.
 type ConversationThreadsOutput = wire.ConversationThreadsOutput
 
+// ConversationUndoImportInput is the request to conversation.undo_import.
+type ConversationUndoImportInput = wire.ConversationUndoImportInput
+
+// ConversationUndoImportOutput is the response from conversation.undo_import.
+type ConversationUndoImportOutput = wire.ConversationUndoImportOutput
+
 // ConversationUnsaveMessageInput is the request to conversation.unsave_message.
 type ConversationUnsaveMessageInput = wire.ConversationUnsaveMessageInput
 
@@ -821,14 +1415,86 @@ type ConversationUpdateInput = wire.ConversationUpdateInput
 // ConversationUpdateOutput is the response from conversation.update.
 type ConversationUpdateOutput = wire.ConversationUpdateOutput
 
+// CopyReachedOut is a model used by Loom operations.
+type CopyReachedOut = wire.CopyReachedOut
+
 // CopyRule is a model used by Loom operations.
 type CopyRule = wire.CopyRule
 
 // CopyRuleConditions is a model used by Loom operations.
 type CopyRuleConditions = wire.CopyRuleConditions
 
+// CopyRuleLastRun is a model used by Loom operations.
+type CopyRuleLastRun = wire.CopyRuleLastRun
+
 // CopyRuleRow is a model used by Loom operations.
 type CopyRuleRow = wire.CopyRuleRow
+
+// CopyRuleSchedule is a model used by Loom operations.
+type CopyRuleSchedule = wire.CopyRuleSchedule
+
+// CorrectFields is a model used by Loom operations.
+type CorrectFields = wire.CorrectFields
+
+// Correction is a model used by Loom operations.
+type Correction = wire.Correction
+
+// CorrectionExternal is a model used by Loom operations.
+type CorrectionExternal = wire.CorrectionExternal
+
+// CorrectionExternalSource is a model used by Loom operations.
+type CorrectionExternalSource = wire.CorrectionExternalSource
+
+// CorrectionInput is a model used by Loom operations.
+type CorrectionInput = wire.CorrectionInput
+
+// CorrectionInspected is a model used by Loom operations.
+type CorrectionInspected = wire.CorrectionInspected
+
+// CorrectionLimits is a model used by Loom operations.
+type CorrectionLimits = wire.CorrectionLimits
+
+// CorrectionListItem is a model used by Loom operations.
+type CorrectionListItem = wire.CorrectionListItem
+
+// CorrectionOutcome is a model used by Loom operations.
+type CorrectionOutcome = wire.CorrectionOutcome
+
+// CorrectionPlanAffected is a model used by Loom operations.
+type CorrectionPlanAffected = wire.CorrectionPlanAffected
+
+// CorrectionPlanCitation is a model used by Loom operations.
+type CorrectionPlanCitation = wire.CorrectionPlanCitation
+
+// CorrectionPlanExisting is a model used by Loom operations.
+type CorrectionPlanExisting = wire.CorrectionPlanExisting
+
+// CorrectionPlanItem is a model used by Loom operations.
+type CorrectionPlanItem = wire.CorrectionPlanItem
+
+// CorrectionPlanItemServed is a model used by Loom operations.
+type CorrectionPlanItemServed = wire.CorrectionPlanItemServed
+
+// CorrectionPlanReference is a model used by Loom operations.
+type CorrectionPlanReference = wire.CorrectionPlanReference
+
+// CorrectionPlanTarget is a model used by Loom operations.
+type CorrectionPlanTarget = wire.CorrectionPlanTarget
+
+// CorrectionPlanTargetServed is a model used by Loom operations.
+type CorrectionPlanTargetServed = wire.CorrectionPlanTargetServed
+
+// CorrectionReportLine is a model used by Loom operations.
+type CorrectionReportLine = wire.CorrectionReportLine
+
+// CorrectionStage is a model used by Loom operations.
+type CorrectionStage = wire.CorrectionStage
+
+// CorrectionStageCost is a model used by Loom operations.
+type CorrectionStageCost = wire.CorrectionStageCost
+
+// CorrectionStoredCost is a model used by Loom operations.
+type CorrectionStoredCost = wire.CorrectionStoredCost
 
 // CostAgentSummaryInput is the request to cost.agent_summary.
 type CostAgentSummaryInput = wire.CostAgentSummaryInput
@@ -845,6 +1511,9 @@ type CostBudgetStatusInput = wire.CostBudgetStatusInput
 // CostBudgetStatusOutput is the response from cost.budget_status.
 type CostBudgetStatusOutput = wire.CostBudgetStatusOutput
 
+// CostLine is a model used by Loom operations.
+type CostLine = wire.CostLine
+
 // CostRecordTurnsInput is the request to cost.record_turns.
 type CostRecordTurnsInput = wire.CostRecordTurnsInput
 
@@ -860,11 +1529,71 @@ type CostSummaryOutput = wire.CostSummaryOutput
 // CostSummaryRow is a model used by Loom operations.
 type CostSummaryRow = wire.CostSummaryRow
 
+// CostView is a model used by Loom operations.
+type CostView = wire.CostView
+
+// CountBlock is a model used by Loom operations.
+type CountBlock = wire.CountBlock
+
+// CountChild is a model used by Loom operations.
+type CountChild = wire.CountChild
+
+// Coverage is a model used by Loom operations.
+type Coverage = wire.Coverage
+
+// CoveringAnchor is a model used by Loom operations.
+type CoveringAnchor = wire.CoveringAnchor
+
+// CoveringRow is a model used by Loom operations.
+type CoveringRow = wire.CoveringRow
+
+// CredentialEntry is a model used by Loom operations.
+type CredentialEntry = wire.CredentialEntry
+
+// CredentialHolder is a model used by Loom operations.
+type CredentialHolder = wire.CredentialHolder
+
+// CredentialUse is a model used by Loom operations.
+type CredentialUse = wire.CredentialUse
+
+// CredentialsListInput is the request to credentials.list.
+type CredentialsListInput = wire.CredentialsListInput
+
+// CredentialsListOutput is the response from credentials.list.
+type CredentialsListOutput = wire.CredentialsListOutput
+
+// CrossRepoBlock is a model used by Loom operations.
+type CrossRepoBlock = wire.CrossRepoBlock
+
+// CrossRepoRow is a model used by Loom operations.
+type CrossRepoRow = wire.CrossRepoRow
+
+// CuratorAsked is a model used by Loom operations.
+type CuratorAsked = wire.CuratorAsked
+
 // CuratorBudget is a model used by Loom operations.
 type CuratorBudget = wire.CuratorBudget
 
 // CuratorCode is a model used by Loom operations.
 type CuratorCode = wire.CuratorCode
+
+// CuratorCorrectionCount is a model used by Loom operations.
+type CuratorCorrectionCount = wire.CuratorCorrectionCount
+
+// CuratorCorrectionLink is a model used by Loom operations.
+type CuratorCorrectionLink = wire.CuratorCorrectionLink
+
+// CuratorDraft is a model used by Loom operations.
+type CuratorDraft = wire.CuratorDraft
+
+// CuratorDraftEvidence is a model used by Loom operations.
+type CuratorDraftEvidence = wire.CuratorDraftEvidence
+
+// CuratorDrafts is a model used by Loom operations.
+type CuratorDrafts = wire.CuratorDrafts
+
+// CuratorEstimate is a model used by Loom operations.
+type CuratorEstimate = wire.CuratorEstimate
 
 // CuratorFinding is a model used by Loom operations.
 type CuratorFinding = wire.CuratorFinding
@@ -872,8 +1601,14 @@ type CuratorFinding = wire.CuratorFinding
 // CuratorFindings is a model used by Loom operations.
 type CuratorFindings = wire.CuratorFindings
 
+// CuratorFlagged is a model used by Loom operations.
+type CuratorFlagged = wire.CuratorFlagged
+
 // CuratorLastPass is a model used by Loom operations.
 type CuratorLastPass = wire.CuratorLastPass
+
+// CuratorLastReminder is a model used by Loom operations.
+type CuratorLastReminder = wire.CuratorLastReminder
 
 // CuratorOpinion is a model used by Loom operations.
 type CuratorOpinion = wire.CuratorOpinion
@@ -881,11 +1616,32 @@ type CuratorOpinion = wire.CuratorOpinion
 // CuratorOpinions is a model used by Loom operations.
 type CuratorOpinions = wire.CuratorOpinions
 
+// CuratorOpinionsRequestInput is the request to curator.opinions_request.
+type CuratorOpinionsRequestInput = wire.CuratorOpinionsRequestInput
+
+// CuratorOpinionsRequestOutput is the response from curator.opinions_request.
+type CuratorOpinionsRequestOutput = wire.CuratorOpinionsRequestOutput
+
+// CuratorPassedOver is a model used by Loom operations.
+type CuratorPassedOver = wire.CuratorPassedOver
+
 // CuratorPrimer is a model used by Loom operations.
 type CuratorPrimer = wire.CuratorPrimer
 
 // CuratorProposals is a model used by Loom operations.
 type CuratorProposals = wire.CuratorProposals
+
+// CuratorQuestionCount is a model used by Loom operations.
+type CuratorQuestionCount = wire.CuratorQuestionCount
+
+// CuratorReportedDocument is a model used by Loom operations.
+type CuratorReportedDocument = wire.CuratorReportedDocument
+
+// CuratorReports is a model used by Loom operations.
+type CuratorReports = wire.CuratorReports
+
+// CuratorRequest is a model used by Loom operations.
+type CuratorRequest = wire.CuratorRequest
 
 // CuratorSetup is a model used by Loom operations.
 type CuratorSetup = wire.CuratorSetup
@@ -895,6 +1651,27 @@ type CuratorStatusInput = wire.CuratorStatusInput
 
 // CuratorStatusOutput is the response from curator.status.
 type CuratorStatusOutput = wire.CuratorStatusOutput
+
+// CuratorStewardship is a model used by Loom operations.
+type CuratorStewardship = wire.CuratorStewardship
+
+// CuratorWithheldOpinion is a model used by Loom operations.
+type CuratorWithheldOpinion = wire.CuratorWithheldOpinion
+
+// CurrentMemory is a model used by Loom operations.
+type CurrentMemory = wire.CurrentMemory
+
+// CurrentRuleView is a model used by Loom operations.
+type CurrentRuleView = wire.CurrentRuleView
+
+// Cut is a model used by Loom operations.
+type Cut = wire.Cut
+
+// DanglingEdges is a model used by Loom operations.
+type DanglingEdges = wire.DanglingEdges
+
+// DataSetView is a model used by Loom operations.
+type DataSetView = wire.DataSetView
 
 // DatasetClarificationOut is a model used by Loom operations.
 type DatasetClarificationOut = wire.DatasetClarificationOut
@@ -908,11 +1685,8 @@ type DatasetOut = wire.DatasetOut
 // DatasetRejectedOut is a model used by Loom operations.
 type DatasetRejectedOut = wire.DatasetRejectedOut
 
-// DecisionChainInput is the request to decision.chain.
-type DecisionChainInput = wire.DecisionChainInput
-
-// DecisionChainOutput is the response from decision.chain.
-type DecisionChainOutput = wire.DecisionChainOutput
+// DecisionChangeOut is a model used by Loom operations.
+type DecisionChangeOut = wire.DecisionChangeOut
 
 // DecisionOutcomeInput is the request to decision.outcome.
 type DecisionOutcomeInput = wire.DecisionOutcomeInput
@@ -920,17 +1694,41 @@ type DecisionOutcomeInput = wire.DecisionOutcomeInput
 // DecisionOutcomeOutput is the response from decision.outcome.
 type DecisionOutcomeOutput = wire.DecisionOutcomeOutput
 
+// DecisionPartOut is a model used by Loom operations.
+type DecisionPartOut = wire.DecisionPartOut
+
+// DecisionPrBlockInput is the request to decision.pr_block.
+type DecisionPrBlockInput = wire.DecisionPrBlockInput
+
+// DecisionPrBlockOutput is the response from decision.pr_block.
+type DecisionPrBlockOutput = wire.DecisionPrBlockOutput
+
 // DecisionPrecedentsInput is the request to decision.precedents.
 type DecisionPrecedentsInput = wire.DecisionPrecedentsInput
 
 // DecisionPrecedentsOutput is the response from decision.precedents.
 type DecisionPrecedentsOutput = wire.DecisionPrecedentsOutput
 
+// DecisionQuoteHit is a model used by Loom operations.
+type DecisionQuoteHit = wire.DecisionQuoteHit
+
 // DecisionRecordInput is the request to decision.record.
 type DecisionRecordInput = wire.DecisionRecordInput
 
 // DecisionRecordOutput is the response from decision.record.
 type DecisionRecordOutput = wire.DecisionRecordOutput
+
+// DecisionReviewInput is the request to decision.review.
+type DecisionReviewInput = wire.DecisionReviewInput
+
+// DecisionReviewOutput is the response from decision.review.
+type DecisionReviewOutput = wire.DecisionReviewOutput
+
+// DecisionReviewQueueInput is the request to decision.review_queue.
+type DecisionReviewQueueInput = wire.DecisionReviewQueueInput
+
+// DecisionReviewQueueOutput is the response from decision.review_queue.
+type DecisionReviewQueueOutput = wire.DecisionReviewQueueOutput
 
 // DecisionRow is a model used by Loom operations.
 type DecisionRow = wire.DecisionRow
@@ -941,6 +1739,21 @@ type DecisionStage = wire.DecisionStage
 // DecisionTotals is a model used by Loom operations.
 type DecisionTotals = wire.DecisionTotals
 
+// DecisionView is a model used by Loom operations.
+type DecisionView = wire.DecisionView
+
+// DecisionWarningOut is a model used by Loom operations.
+type DecisionWarningOut = wire.DecisionWarningOut
+
+// DecisionsNotRestored is a model used by Loom operations.
+type DecisionsNotRestored = wire.DecisionsNotRestored
+
+// DeclaredContract is a model used by Loom operations.
+type DeclaredContract = wire.DeclaredContract
+
+// DeclaredDataSet is a model used by Loom operations.
+type DeclaredDataSet = wire.DeclaredDataSet
+
 // DedupCluster is a model used by Loom operations.
 type DedupCluster = wire.DedupCluster
 
@@ -950,20 +1763,140 @@ type DedupCollapsePair = wire.DedupCollapsePair
 // DedupDuplicate is a model used by Loom operations.
 type DedupDuplicate = wire.DedupDuplicate
 
+// DefaultExtractor is a model used by Loom operations.
+type DefaultExtractor = wire.DefaultExtractor
+
 // DefinitionClaim is a model used by Loom operations.
 type DefinitionClaim = wire.DefinitionClaim
+
+// DefinitionClaimReport is a model used by Loom operations.
+type DefinitionClaimReport = wire.DefinitionClaimReport
+
+// DefinitionConfirmation is a model used by Loom operations.
+type DefinitionConfirmation = wire.DefinitionConfirmation
 
 // DefinitionDispute is a model used by Loom operations.
 type DefinitionDispute = wire.DefinitionDispute
 
+// DefinitionDisputeDetail is a model used by Loom operations.
+type DefinitionDisputeDetail = wire.DefinitionDisputeDetail
+
 // DefinitionEntry is a model used by Loom operations.
 type DefinitionEntry = wire.DefinitionEntry
+
+// DefinitionException is a model used by Loom operations.
+type DefinitionException = wire.DefinitionException
+
+// DelegationAdminConsentListInput is the request to delegation.admin_consent.list.
+type DelegationAdminConsentListInput = wire.DelegationAdminConsentListInput
+
+// DelegationAdminConsentListOutput is the response from delegation.admin_consent.list.
+type DelegationAdminConsentListOutput = wire.DelegationAdminConsentListOutput
+
+// DelegationAdminConsentRevokeInput is the request to delegation.admin_consent.revoke.
+type DelegationAdminConsentRevokeInput = wire.DelegationAdminConsentRevokeInput
+
+// DelegationAdminConsentRevokeOutput is the response from delegation.admin_consent.revoke.
+type DelegationAdminConsentRevokeOutput = wire.DelegationAdminConsentRevokeOutput
+
+// DelegationAdminConsentSetInput is the request to delegation.admin_consent.set.
+type DelegationAdminConsentSetInput = wire.DelegationAdminConsentSetInput
+
+// DelegationAdminConsentSetOutput is the response from delegation.admin_consent.set.
+type DelegationAdminConsentSetOutput = wire.DelegationAdminConsentSetOutput
+
+// DelegationConsentLinkInput is the request to delegation.consent_link.
+type DelegationConsentLinkInput = wire.DelegationConsentLinkInput
+
+// DelegationConsentLinkOutput is the response from delegation.consent_link.
+type DelegationConsentLinkOutput = wire.DelegationConsentLinkOutput
+
+// DelegationGrantInput is the request to delegation.grant.
+type DelegationGrantInput = wire.DelegationGrantInput
+
+// DelegationGrantOutput is the response from delegation.grant.
+type DelegationGrantOutput = wire.DelegationGrantOutput
+
+// DelegationListInput is the request to delegation.list.
+type DelegationListInput = wire.DelegationListInput
+
+// DelegationListOutput is the response from delegation.list.
+type DelegationListOutput = wire.DelegationListOutput
+
+// DelegationRevokeInput is the request to delegation.revoke.
+type DelegationRevokeInput = wire.DelegationRevokeInput
+
+// DelegationRevokeOutput is the response from delegation.revoke.
+type DelegationRevokeOutput = wire.DelegationRevokeOutput
+
+// DelegationRow is a model used by Loom operations.
+type DelegationRow = wire.DelegationRow
 
 // DemonstrationRow is a model used by Loom operations.
 type DemonstrationRow = wire.DemonstrationRow
 
+// DependencyChange is a model used by Loom operations.
+type DependencyChange = wire.DependencyChange
+
+// DependencyHoldOut is a model used by Loom operations.
+type DependencyHoldOut = wire.DependencyHoldOut
+
+// DerivedFromIn is a model used by Loom operations.
+type DerivedFromIn = wire.DerivedFromIn
+
+// DerivedFromOut is a model used by Loom operations.
+type DerivedFromOut = wire.DerivedFromOut
+
+// DerivedIn is a model used by Loom operations.
+type DerivedIn = wire.DerivedIn
+
+// DerivedIntoOut is a model used by Loom operations.
+type DerivedIntoOut = wire.DerivedIntoOut
+
+// DerivedRule is a model used by Loom operations.
+type DerivedRule = wire.DerivedRule
+
+// DerivedStepIn is a model used by Loom operations.
+type DerivedStepIn = wire.DerivedStepIn
+
+// DerivedWarning is a model used by Loom operations.
+type DerivedWarning = wire.DerivedWarning
+
+// DiagramNode is a model used by Loom operations.
+type DiagramNode = wire.DiagramNode
+
+// DictionaryFacet is a model used by Loom operations.
+type DictionaryFacet = wire.DictionaryFacet
+
 // DigestRow is a model used by Loom operations.
 type DigestRow = wire.DigestRow
+
+// DirectoryPrefix is a model used by Loom operations.
+type DirectoryPrefix = wire.DirectoryPrefix
+
+// DiscussionDocument is a model used by Loom operations.
+type DiscussionDocument = wire.DiscussionDocument
+
+// DiscussionHit is a model used by Loom operations.
+type DiscussionHit = wire.DiscussionHit
+
+// DiscussionParticipant is a model used by Loom operations.
+type DiscussionParticipant = wire.DiscussionParticipant
+
+// DocSetCut is a model used by Loom operations.
+type DocSetCut = wire.DocSetCut
+
+// DocSetReport is a model used by Loom operations.
+type DocSetReport = wire.DocSetReport
+
+// DocSetSpec is a model used by Loom operations.
+type DocSetSpec = wire.DocSetSpec
+
+// DocSetWindow is a model used by Loom operations.
+type DocSetWindow = wire.DocSetWindow
+
+// DocumentChecksHeld is a model used by Loom operations.
+type DocumentChecksHeld = wire.DocumentChecksHeld
 
 // DocumentChunks is a model used by Loom operations.
 type DocumentChunks = wire.DocumentChunks
@@ -971,14 +1904,77 @@ type DocumentChunks = wire.DocumentChunks
 // DocumentCount is a model used by Loom operations.
 type DocumentCount = wire.DocumentCount
 
+// DocumentCurrent is a model used by Loom operations.
+type DocumentCurrent = wire.DocumentCurrent
+
 // DocumentDecisions is a model used by Loom operations.
 type DocumentDecisions = wire.DocumentDecisions
 
 // DocumentFinding is a model used by Loom operations.
 type DocumentFinding = wire.DocumentFinding
 
+// DocumentPassage is a model used by Loom operations.
+type DocumentPassage = wire.DocumentPassage
+
+// DocumentRevision is a model used by Loom operations.
+type DocumentRevision = wire.DocumentRevision
+
+// DocumentRulesOut is a model used by Loom operations.
+type DocumentRulesOut = wire.DocumentRulesOut
+
 // DocumentTotals is a model used by Loom operations.
 type DocumentTotals = wire.DocumentTotals
+
+// DraftDocRejection is a model used by Loom operations.
+type DraftDocRejection = wire.DraftDocRejection
+
+// DraftDocRow is a model used by Loom operations.
+type DraftDocRow = wire.DraftDocRow
+
+// DraftOut is a model used by Loom operations.
+type DraftOut = wire.DraftOut
+
+// DraftReviewOut is a model used by Loom operations.
+type DraftReviewOut = wire.DraftReviewOut
+
+// DraftTarget is a model used by Loom operations.
+type DraftTarget = wire.DraftTarget
+
+// DryRun is a model used by Loom operations.
+type DryRun = wire.DryRun
+
+// DryRunWarning is a model used by Loom operations.
+type DryRunWarning = wire.DryRunWarning
+
+// EffectiveRetention is a model used by Loom operations.
+type EffectiveRetention = wire.EffectiveRetention
+
+// EntityDecideInput is the request to entity.decide.
+type EntityDecideInput = wire.EntityDecideInput
+
+// EntityDecideOutput is the response from entity.decide.
+type EntityDecideOutput = wire.EntityDecideOutput
+
+// EntityHistoryInput is the request to entity.history.
+type EntityHistoryInput = wire.EntityHistoryInput
+
+// EntityHistoryOutput is the response from entity.history.
+type EntityHistoryOutput = wire.EntityHistoryOutput
+
+// EntityResolution is a model used by Loom operations.
+type EntityResolution = wire.EntityResolution
+
+// EntitySpec is a model used by Loom operations.
+type EntitySpec = wire.EntitySpec
+
+// EntitySuggestionsInput is the request to entity.suggestions.
+type EntitySuggestionsInput = wire.EntitySuggestionsInput
+
+// EntitySuggestionsOutput is the response from entity.suggestions.
+type EntitySuggestionsOutput = wire.EntitySuggestionsOutput
+
+// EntityView is a model used by Loom operations.
+type EntityView = wire.EntityView
 
 // ErasureExportInput is the request to erasure.export.
 type ErasureExportInput = wire.ErasureExportInput
@@ -1004,6 +2000,12 @@ type ErasureRequestInput = wire.ErasureRequestInput
 // ErasureRequestOutput is the response from erasure.request.
 type ErasureRequestOutput = wire.ErasureRequestOutput
 
+// ErasureSpeakerPreviewInput is the request to erasure.speaker_preview.
+type ErasureSpeakerPreviewInput = wire.ErasureSpeakerPreviewInput
+
+// ErasureSpeakerPreviewOutput is the response from erasure.speaker_preview.
+type ErasureSpeakerPreviewOutput = wire.ErasureSpeakerPreviewOutput
+
 // ErasureStatusInput is the request to erasure.status.
 type ErasureStatusInput = wire.ErasureStatusInput
 
@@ -1013,6 +2015,30 @@ type ErasureStatusOutput = wire.ErasureStatusOutput
 // ErasureStepResult is a model used by Loom operations.
 type ErasureStepResult = wire.ErasureStepResult
 
+// ErasureSuppressionsListInput is the request to erasure.suppressions_list.
+type ErasureSuppressionsListInput = wire.ErasureSuppressionsListInput
+
+// ErasureSuppressionsListOutput is the response from erasure.suppressions_list.
+type ErasureSuppressionsListOutput = wire.ErasureSuppressionsListOutput
+
+// ErasureSuppressionsRemoveInput is the request to erasure.suppressions_remove.
+type ErasureSuppressionsRemoveInput = wire.ErasureSuppressionsRemoveInput
+
+// ErasureSuppressionsRemoveOutput is the response from erasure.suppressions_remove.
+type ErasureSuppressionsRemoveOutput = wire.ErasureSuppressionsRemoveOutput
+
+// EventCoverage is a model used by Loom operations.
+type EventCoverage = wire.EventCoverage
+
+// EventFlag is a model used by Loom operations.
+type EventFlag = wire.EventFlag
+
+// EventRef is a model used by Loom operations.
+type EventRef = wire.EventRef
+
+// EventStaleSample is a model used by Loom operations.
+type EventStaleSample = wire.EventStaleSample
+
 // EvidenceChunk is a model used by Loom operations.
 type EvidenceChunk = wire.EvidenceChunk
 
@@ -1021,6 +2047,30 @@ type EvidenceDigest = wire.EvidenceDigest
 
 // EvidenceEdge is a model used by Loom operations.
 type EvidenceEdge = wire.EvidenceEdge
+
+// ExampleResult is a model used by Loom operations.
+type ExampleResult = wire.ExampleResult
+
+// Exclusions is a model used by Loom operations.
+type Exclusions = wire.Exclusions
+
+// ExpandLinks is a model used by Loom operations.
+type ExpandLinks = wire.ExpandLinks
+
+// ExpandRequest is a model used by Loom operations.
+type ExpandRequest = wire.ExpandRequest
+
+// ExpectedCall is a model used by Loom operations.
+type ExpectedCall = wire.ExpectedCall
+
+// ExpectedProperty is a model used by Loom operations.
+type ExpectedProperty = wire.ExpectedProperty
+
+// ExperimentRecordInput is the request to experiment.record.
+type ExperimentRecordInput = wire.ExperimentRecordInput
+
+// ExperimentRecordOutput is the response from experiment.record.
+type ExperimentRecordOutput = wire.ExperimentRecordOutput
 
 // ExposureSummaryInput is a model used by Loom operations.
 type ExposureSummaryInput = wire.ExposureSummaryInput
@@ -1061,6 +2111,30 @@ type ExtractionQueueRow = wire.ExtractionQueueRow
 // ExtractionTotals is a model used by Loom operations.
 type ExtractionTotals = wire.ExtractionTotals
 
+// ExtractorDefault is a model used by Loom operations.
+type ExtractorDefault = wire.ExtractorDefault
+
+// ExtractorRoute is a model used by Loom operations.
+type ExtractorRoute = wire.ExtractorRoute
+
+// FacetFieldCounts is a model used by Loom operations.
+type FacetFieldCounts = wire.FacetFieldCounts
+
+// FacetFieldDeclared is a model used by Loom operations.
+type FacetFieldDeclared = wire.FacetFieldDeclared
+
+// FacetRange is a model used by Loom operations.
+type FacetRange = wire.FacetRange
+
+// FacetRule is a model used by Loom operations.
+type FacetRule = wire.FacetRule
+
+// FacetValueCount is a model used by Loom operations.
+type FacetValueCount = wire.FacetValueCount
+
+// FactCounts is a model used by Loom operations.
+type FactCounts = wire.FactCounts
+
 // FactRow is a model used by Loom operations.
 type FactRow = wire.FactRow
 
@@ -1094,11 +2168,53 @@ type FactsTraverseInput = wire.FactsTraverseInput
 // FactsTraverseOutput is the response from facts.traverse.
 type FactsTraverseOutput = wire.FactsTraverseOutput
 
+// FailedCountsOut is a model used by Loom operations.
+type FailedCountsOut = wire.FailedCountsOut
+
+// FeedReference is a model used by Loom operations.
+type FeedReference = wire.FeedReference
+
+// FetchItem is a model used by Loom operations.
+type FetchItem = wire.FetchItem
+
+// FetchItemOut is a model used by Loom operations.
+type FetchItemOut = wire.FetchItemOut
+
+// FieldError is a model used by Loom operations.
+type FieldError = wire.FieldError
+
+// FieldRule is a model used by Loom operations.
+type FieldRule = wire.FieldRule
+
 // FindingEvidence is a model used by Loom operations.
 type FindingEvidence = wire.FindingEvidence
 
+// FindingLink is a model used by Loom operations.
+type FindingLink = wire.FindingLink
+
+// FindingSection is a model used by Loom operations.
+type FindingSection = wire.FindingSection
+
+// Fresh is a model used by Loom operations.
+type Fresh = wire.Fresh
+
+// Gap is a model used by Loom operations.
+type Gap = wire.Gap
+
+// GlossaryDefinition is a model used by Loom operations.
+type GlossaryDefinition = wire.GlossaryDefinition
+
+// GlossaryResult is a model used by Loom operations.
+type GlossaryResult = wire.GlossaryResult
+
 // GrantEntry is a model used by Loom operations.
 type GrantEntry = wire.GrantEntry
+
+// GrantsAcceptInviteInput is the request to grants.accept_invite.
+type GrantsAcceptInviteInput = wire.GrantsAcceptInviteInput
+
+// GrantsAcceptInviteOutput is the response from grants.accept_invite.
+type GrantsAcceptInviteOutput = wire.GrantsAcceptInviteOutput
 
 // GrantsApproveInput is the request to grants.approve.
 type GrantsApproveInput = wire.GrantsApproveInput
@@ -1106,14 +2222,32 @@ type GrantsApproveInput = wire.GrantsApproveInput
 // GrantsApproveOutput is the response from grants.approve.
 type GrantsApproveOutput = wire.GrantsApproveOutput
 
+// GrantsCancelInviteInput is the request to grants.cancel_invite.
+type GrantsCancelInviteInput = wire.GrantsCancelInviteInput
+
+// GrantsCancelInviteOutput is the response from grants.cancel_invite.
+type GrantsCancelInviteOutput = wire.GrantsCancelInviteOutput
+
 // GrantsCreateInput is the request to grants.create.
 type GrantsCreateInput = wire.GrantsCreateInput
 
 // GrantsCreateOutput is the response from grants.create.
 type GrantsCreateOutput = wire.GrantsCreateOutput
 
+// GrantsInviteInput is the request to grants.invite.
+type GrantsInviteInput = wire.GrantsInviteInput
+
+// GrantsInviteOutput is the response from grants.invite.
+type GrantsInviteOutput = wire.GrantsInviteOutput
+
 // GrantsListInput is the request to grants.list.
 type GrantsListInput = wire.GrantsListInput
+
+// GrantsListInvitesInput is the request to grants.list_invites.
+type GrantsListInvitesInput = wire.GrantsListInvitesInput
+
+// GrantsListInvitesOutput is the response from grants.list_invites.
+type GrantsListInvitesOutput = wire.GrantsListInvitesOutput
 
 // GrantsListOutput is the response from grants.list.
 type GrantsListOutput = wire.GrantsListOutput
@@ -1123,6 +2257,12 @@ type GrantsPendingForMeInput = wire.GrantsPendingForMeInput
 
 // GrantsPendingForMeOutput is the response from grants.pending_for_me.
 type GrantsPendingForMeOutput = wire.GrantsPendingForMeOutput
+
+// GrantsResolveInput is the request to grants.resolve.
+type GrantsResolveInput = wire.GrantsResolveInput
+
+// GrantsResolveOutput is the response from grants.resolve.
+type GrantsResolveOutput = wire.GrantsResolveOutput
 
 // GrantsRevokeInput is the request to grants.revoke.
 type GrantsRevokeInput = wire.GrantsRevokeInput
@@ -1142,11 +2282,44 @@ type GrantsUnshareAgentInput = wire.GrantsUnshareAgentInput
 // GrantsUnshareAgentOutput is the response from grants.unshare_agent.
 type GrantsUnshareAgentOutput = wire.GrantsUnshareAgentOutput
 
+// Graph is a model used by Loom operations.
+type Graph = wire.Graph
+
+// GraphCut is a model used by Loom operations.
+type GraphCut = wire.GraphCut
+
+// GraphEdge is a model used by Loom operations.
+type GraphEdge = wire.GraphEdge
+
+// GraphNode is a model used by Loom operations.
+type GraphNode = wire.GraphNode
+
 // GrepDependency is a model used by Loom operations.
 type GrepDependency = wire.GrepDependency
 
+// GrepLine is a model used by Loom operations.
+type GrepLine = wire.GrepLine
+
+// GuidanceFreshness is a model used by Loom operations.
+type GuidanceFreshness = wire.GuidanceFreshness
+
+// GuidanceLifecycle is a model used by Loom operations.
+type GuidanceLifecycle = wire.GuidanceLifecycle
+
 // GuideRevision is a model used by Loom operations.
 type GuideRevision = wire.GuideRevision
+
+// HeldBack is a model used by Loom operations.
+type HeldBack = wire.HeldBack
+
+// HeldDocument is a model used by Loom operations.
+type HeldDocument = wire.HeldDocument
+
+// HeldFor is a model used by Loom operations.
+type HeldFor = wire.HeldFor
+
+// HeldItemOut is a model used by Loom operations.
+type HeldItemOut = wire.HeldItemOut
 
 // HelpGetInput is the request to help.get.
 type HelpGetInput = wire.HelpGetInput
@@ -1165,6 +2338,54 @@ type HelpSearchInput = wire.HelpSearchInput
 
 // HelpSearchOutput is the response from help.search.
 type HelpSearchOutput = wire.HelpSearchOutput
+
+// HiddenPassageOut is a model used by Loom operations.
+type HiddenPassageOut = wire.HiddenPassageOut
+
+// HiddenReasonCount is a model used by Loom operations.
+type HiddenReasonCount = wire.HiddenReasonCount
+
+// HiddenRef is a model used by Loom operations.
+type HiddenRef = wire.HiddenRef
+
+// HiddenTextTotals is a model used by Loom operations.
+type HiddenTextTotals = wire.HiddenTextTotals
+
+// Hold is a model used by Loom operations.
+type Hold = wire.Hold
+
+// HoldConflicts is a model used by Loom operations.
+type HoldConflicts = wire.HoldConflicts
+
+// HoldTargetInput is a model used by Loom operations.
+type HoldTargetInput = wire.HoldTargetInput
+
+// HoldTargetOut is a model used by Loom operations.
+type HoldTargetOut = wire.HoldTargetOut
+
+// HookDocumentRow is a model used by Loom operations.
+type HookDocumentRow = wire.HookDocumentRow
+
+// HookMarkRow is a model used by Loom operations.
+type HookMarkRow = wire.HookMarkRow
+
+// HypothesisRecordInput is the request to hypothesis.record.
+type HypothesisRecordInput = wire.HypothesisRecordInput
+
+// HypothesisRecordOutput is the response from hypothesis.record.
+type HypothesisRecordOutput = wire.HypothesisRecordOutput
+
+// IdentityDecisionRef is a model used by Loom operations.
+type IdentityDecisionRef = wire.IdentityDecisionRef
+
+// IdentityEntry is a model used by Loom operations.
+type IdentityEntry = wire.IdentityEntry
+
+// IdentityMembersInInput is the request to identity.members_in.
+type IdentityMembersInInput = wire.IdentityMembersInInput
+
+// IdentityMembersInOutput is the response from identity.members_in.
+type IdentityMembersInOutput = wire.IdentityMembersInOutput
 
 // InboxCount is a model used by Loom operations.
 type InboxCount = wire.InboxCount
@@ -1211,6 +2432,9 @@ type IngestJob = wire.IngestJob
 // IngestionTotals is a model used by Loom operations.
 type IngestionTotals = wire.IngestionTotals
 
+// InheritancePreview is a model used by Loom operations.
+type InheritancePreview = wire.InheritancePreview
+
 // InsightsCatalogInput is the request to insights.catalog.
 type InsightsCatalogInput = wire.InsightsCatalogInput
 
@@ -1222,6 +2446,12 @@ type InsightsQueryInput = wire.InsightsQueryInput
 
 // InsightsQueryOutput is the response from insights.query.
 type InsightsQueryOutput = wire.InsightsQueryOutput
+
+// InsightsSQLAccessInput is the request to insights.sql_access.
+type InsightsSQLAccessInput = wire.InsightsSQLAccessInput
+
+// InsightsSQLAccessOutput is the response from insights.sql_access.
+type InsightsSQLAccessOutput = wire.InsightsSQLAccessOutput
 
 // InspectActivity is a model used by Loom operations.
 type InspectActivity = wire.InspectActivity
@@ -1244,6 +2474,87 @@ type InspectSettings = wire.InspectSettings
 // InspectView is a model used by Loom operations.
 type InspectView = wire.InspectView
 
+// InstanceBundleGetPartInput is the request to instance.bundle.get_part.
+type InstanceBundleGetPartInput = wire.InstanceBundleGetPartInput
+
+// InstanceBundleGetPartOutput is the response from instance.bundle.get_part.
+type InstanceBundleGetPartOutput = wire.InstanceBundleGetPartOutput
+
+// InstanceBundlePutPartInput is the request to instance.bundle.put_part.
+type InstanceBundlePutPartInput = wire.InstanceBundlePutPartInput
+
+// InstanceBundlePutPartOutput is the response from instance.bundle.put_part.
+type InstanceBundlePutPartOutput = wire.InstanceBundlePutPartOutput
+
+// InstanceExportInput is the request to instance.export.
+type InstanceExportInput = wire.InstanceExportInput
+
+// InstanceExportOutput is the response from instance.export.
+type InstanceExportOutput = wire.InstanceExportOutput
+
+// InstanceImportInput is the request to instance.import.
+type InstanceImportInput = wire.InstanceImportInput
+
+// InstanceImportOutput is the response from instance.import.
+type InstanceImportOutput = wire.InstanceImportOutput
+
+// InstanceTransferDeleteInput is the request to instance.transfer.delete.
+type InstanceTransferDeleteInput = wire.InstanceTransferDeleteInput
+
+// InstanceTransferDeleteOutput is the response from instance.transfer.delete.
+type InstanceTransferDeleteOutput = wire.InstanceTransferDeleteOutput
+
+// InstanceTransferGetInput is the request to instance.transfer.get.
+type InstanceTransferGetInput = wire.InstanceTransferGetInput
+
+// InstanceTransferGetOutput is the response from instance.transfer.get.
+type InstanceTransferGetOutput = wire.InstanceTransferGetOutput
+
+// InstanceTransferListInput is the request to instance.transfer.list.
+type InstanceTransferListInput = wire.InstanceTransferListInput
+
+// InstanceTransferListOutput is the response from instance.transfer.list.
+type InstanceTransferListOutput = wire.InstanceTransferListOutput
+
+// InstructionEdit is a model used by Loom operations.
+type InstructionEdit = wire.InstructionEdit
+
+// InstructionFile is a model used by Loom operations.
+type InstructionFile = wire.InstructionFile
+
+// InstructionLine is a model used by Loom operations.
+type InstructionLine = wire.InstructionLine
+
+// InstructionMarker is a model used by Loom operations.
+type InstructionMarker = wire.InstructionMarker
+
+// InstructionRef is a model used by Loom operations.
+type InstructionRef = wire.InstructionRef
+
+// InstructionRefusal is a model used by Loom operations.
+type InstructionRefusal = wire.InstructionRefusal
+
+// InstructionsPlanInput is a model used by Loom operations.
+type InstructionsPlanInput = wire.InstructionsPlanInput
+
+// InstructionsPlanOutput is a model used by Loom operations.
+type InstructionsPlanOutput = wire.InstructionsPlanOutput
+
+// InstructionsScanned is a model used by Loom operations.
+type InstructionsScanned = wire.InstructionsScanned
+
+// InstructionsSyncInput is a model used by Loom operations.
+type InstructionsSyncInput = wire.InstructionsSyncInput
+
+// InstructionsSyncOutput is a model used by Loom operations.
+type InstructionsSyncOutput = wire.InstructionsSyncOutput
+
+// IntentSummary is a model used by Loom operations.
+type IntentSummary = wire.IntentSummary
+
+// IntentView is a model used by Loom operations.
+type IntentView = wire.IntentView
+
 // InventoryCapability is a model used by Loom operations.
 type InventoryCapability = wire.InventoryCapability
 
@@ -1258,6 +2569,39 @@ type InventoryScope = wire.InventoryScope
 
 // InventorySection is a model used by Loom operations.
 type InventorySection = wire.InventorySection
+
+// InviteEntry is a model used by Loom operations.
+type InviteEntry = wire.InviteEntry
+
+// ItemFilter is a model used by Loom operations.
+type ItemFilter = wire.ItemFilter
+
+// KeepCall is a model used by Loom operations.
+type KeepCall = wire.KeepCall
+
+// KeepCallArguments is a model used by Loom operations.
+type KeepCallArguments = wire.KeepCallArguments
+
+// KeptOldEdge is a model used by Loom operations.
+type KeptOldEdge = wire.KeptOldEdge
+
+// KeyOutput is a model used by Loom operations.
+type KeyOutput = wire.KeyOutput
+
+// KindAssessment is a model used by Loom operations.
+type KindAssessment = wire.KindAssessment
+
+// KindCoverage is a model used by Loom operations.
+type KindCoverage = wire.KindCoverage
+
+// KindState is a model used by Loom operations.
+type KindState = wire.KindState
+
+// KnowledgeAccessExplainInput is the request to knowledge.access.explain.
+type KnowledgeAccessExplainInput = wire.KnowledgeAccessExplainInput
+
+// KnowledgeAccessExplainOutput is the response from knowledge.access.explain.
+type KnowledgeAccessExplainOutput = wire.KnowledgeAccessExplainOutput
 
 // KnowledgeAddInput is the request to knowledge.add.
 type KnowledgeAddInput = wire.KnowledgeAddInput
@@ -1283,8 +2627,17 @@ type KnowledgeBulkDeleteResult = wire.KnowledgeBulkDeleteResult
 // KnowledgeBulkEntry is a model used by Loom operations.
 type KnowledgeBulkEntry = wire.KnowledgeBulkEntry
 
+// KnowledgeBulkEntryOutcome is a model used by Loom operations.
+type KnowledgeBulkEntryOutcome = wire.KnowledgeBulkEntryOutcome
+
 // KnowledgeBulkEntryResult is a model used by Loom operations.
 type KnowledgeBulkEntryResult = wire.KnowledgeBulkEntryResult
+
+// KnowledgeCatalogInput is the request to knowledge.catalog.
+type KnowledgeCatalogInput = wire.KnowledgeCatalogInput
+
+// KnowledgeCatalogOutput is the response from knowledge.catalog.
+type KnowledgeCatalogOutput = wire.KnowledgeCatalogOutput
 
 // KnowledgeChunkCluster is a model used by Loom operations.
 type KnowledgeChunkCluster = wire.KnowledgeChunkCluster
@@ -1294,6 +2647,78 @@ type KnowledgeCitationsCheckInput = wire.KnowledgeCitationsCheckInput
 
 // KnowledgeCitationsCheckOutput is the response from knowledge.citations.check.
 type KnowledgeCitationsCheckOutput = wire.KnowledgeCitationsCheckOutput
+
+// KnowledgeCompositeApproveInput is the request to knowledge.composite.approve.
+type KnowledgeCompositeApproveInput = wire.KnowledgeCompositeApproveInput
+
+// KnowledgeCompositeApproveOutput is the response from knowledge.composite.approve.
+type KnowledgeCompositeApproveOutput = wire.KnowledgeCompositeApproveOutput
+
+// KnowledgeCompositeListInput is the request to knowledge.composite.list.
+type KnowledgeCompositeListInput = wire.KnowledgeCompositeListInput
+
+// KnowledgeCompositeListOutput is the response from knowledge.composite.list.
+type KnowledgeCompositeListOutput = wire.KnowledgeCompositeListOutput
+
+// KnowledgeCompositeRemoveInput is the request to knowledge.composite.remove.
+type KnowledgeCompositeRemoveInput = wire.KnowledgeCompositeRemoveInput
+
+// KnowledgeCompositeRemoveOutput is the response from knowledge.composite.remove.
+type KnowledgeCompositeRemoveOutput = wire.KnowledgeCompositeRemoveOutput
+
+// KnowledgeCompositeSetInput is the request to knowledge.composite.set.
+type KnowledgeCompositeSetInput = wire.KnowledgeCompositeSetInput
+
+// KnowledgeCompositeSetOutput is the response from knowledge.composite.set.
+type KnowledgeCompositeSetOutput = wire.KnowledgeCompositeSetOutput
+
+// KnowledgeCorrectionsApplyInput is the request to knowledge.corrections.apply.
+type KnowledgeCorrectionsApplyInput = wire.KnowledgeCorrectionsApplyInput
+
+// KnowledgeCorrectionsApplyOutput is the response from knowledge.corrections.apply.
+type KnowledgeCorrectionsApplyOutput = wire.KnowledgeCorrectionsApplyOutput
+
+// KnowledgeCorrectionsCancelInput is the request to knowledge.corrections.cancel.
+type KnowledgeCorrectionsCancelInput = wire.KnowledgeCorrectionsCancelInput
+
+// KnowledgeCorrectionsCancelOutput is the response from knowledge.corrections.cancel.
+type KnowledgeCorrectionsCancelOutput = wire.KnowledgeCorrectionsCancelOutput
+
+// KnowledgeCorrectionsCheckpointInput is the request to knowledge.corrections.checkpoint.
+type KnowledgeCorrectionsCheckpointInput = wire.KnowledgeCorrectionsCheckpointInput
+
+// KnowledgeCorrectionsCheckpointOutput is the response from knowledge.corrections.checkpoint.
+type KnowledgeCorrectionsCheckpointOutput = wire.KnowledgeCorrectionsCheckpointOutput
+
+// KnowledgeCorrectionsCloseInput is the request to knowledge.corrections.close.
+type KnowledgeCorrectionsCloseInput = wire.KnowledgeCorrectionsCloseInput
+
+// KnowledgeCorrectionsCloseOutput is the response from knowledge.corrections.close.
+type KnowledgeCorrectionsCloseOutput = wire.KnowledgeCorrectionsCloseOutput
+
+// KnowledgeCorrectionsGetInput is the request to knowledge.corrections.get.
+type KnowledgeCorrectionsGetInput = wire.KnowledgeCorrectionsGetInput
+
+// KnowledgeCorrectionsGetOutput is the response from knowledge.corrections.get.
+type KnowledgeCorrectionsGetOutput = wire.KnowledgeCorrectionsGetOutput
+
+// KnowledgeCorrectionsListInput is the request to knowledge.corrections.list.
+type KnowledgeCorrectionsListInput = wire.KnowledgeCorrectionsListInput
+
+// KnowledgeCorrectionsListOutput is the response from knowledge.corrections.list.
+type KnowledgeCorrectionsListOutput = wire.KnowledgeCorrectionsListOutput
+
+// KnowledgeCorrectionsOpenInput is the request to knowledge.corrections.open.
+type KnowledgeCorrectionsOpenInput = wire.KnowledgeCorrectionsOpenInput
+
+// KnowledgeCorrectionsOpenOutput is the response from knowledge.corrections.open.
+type KnowledgeCorrectionsOpenOutput = wire.KnowledgeCorrectionsOpenOutput
+
+// KnowledgeCoveringInput is the request to knowledge.covering.
+type KnowledgeCoveringInput = wire.KnowledgeCoveringInput
+
+// KnowledgeCoveringOutput is the response from knowledge.covering.
+type KnowledgeCoveringOutput = wire.KnowledgeCoveringOutput
 
 // KnowledgeDatasetApproveInput is the request to knowledge.dataset_approve.
 type KnowledgeDatasetApproveInput = wire.KnowledgeDatasetApproveInput
@@ -1328,6 +2753,18 @@ type KnowledgeDeleteOutput = wire.KnowledgeDeleteOutput
 // KnowledgeDocCluster is a model used by Loom operations.
 type KnowledgeDocCluster = wire.KnowledgeDocCluster
 
+// KnowledgeDraftDecideInput is the request to knowledge.draft_decide.
+type KnowledgeDraftDecideInput = wire.KnowledgeDraftDecideInput
+
+// KnowledgeDraftDecideOutput is the response from knowledge.draft_decide.
+type KnowledgeDraftDecideOutput = wire.KnowledgeDraftDecideOutput
+
+// KnowledgeEntryRefusal is a model used by Loom operations.
+type KnowledgeEntryRefusal = wire.KnowledgeEntryRefusal
+
+// KnowledgeFacetExplain is a model used by Loom operations.
+type KnowledgeFacetExplain = wire.KnowledgeFacetExplain
+
 // KnowledgeFormat is a model used by Loom operations.
 type KnowledgeFormat = wire.KnowledgeFormat
 
@@ -1358,6 +2795,12 @@ type KnowledgeGetInput = wire.KnowledgeGetInput
 // KnowledgeGetOutput is the response from knowledge.get.
 type KnowledgeGetOutput = wire.KnowledgeGetOutput
 
+// KnowledgeGrepInput is the request to knowledge.grep.
+type KnowledgeGrepInput = wire.KnowledgeGrepInput
+
+// KnowledgeGrepOutput is the response from knowledge.grep.
+type KnowledgeGrepOutput = wire.KnowledgeGrepOutput
+
 // KnowledgeIngestCancelInput is the request to knowledge.ingest_cancel.
 type KnowledgeIngestCancelInput = wire.KnowledgeIngestCancelInput
 
@@ -1367,11 +2810,20 @@ type KnowledgeIngestCancelOutput = wire.KnowledgeIngestCancelOutput
 // KnowledgeIngestInput is the request to knowledge.ingest.
 type KnowledgeIngestInput = wire.KnowledgeIngestInput
 
+// KnowledgeIngestMediaStatus is a model used by Loom operations.
+type KnowledgeIngestMediaStatus = wire.KnowledgeIngestMediaStatus
+
 // KnowledgeIngestOptions is a model used by Loom operations.
 type KnowledgeIngestOptions = wire.KnowledgeIngestOptions
 
 // KnowledgeIngestOutput is the response from knowledge.ingest.
 type KnowledgeIngestOutput = wire.KnowledgeIngestOutput
+
+// KnowledgeIngestRetryInput is the request to knowledge.ingest_retry.
+type KnowledgeIngestRetryInput = wire.KnowledgeIngestRetryInput
+
+// KnowledgeIngestRetryOutput is the response from knowledge.ingest_retry.
+type KnowledgeIngestRetryOutput = wire.KnowledgeIngestRetryOutput
 
 // KnowledgeIngestStatusInput is the request to knowledge.ingest_status.
 type KnowledgeIngestStatusInput = wire.KnowledgeIngestStatusInput
@@ -1379,11 +2831,56 @@ type KnowledgeIngestStatusInput = wire.KnowledgeIngestStatusInput
 // KnowledgeIngestStatusOutput is the response from knowledge.ingest_status.
 type KnowledgeIngestStatusOutput = wire.KnowledgeIngestStatusOutput
 
+// KnowledgeIngestTranscription is a model used by Loom operations.
+type KnowledgeIngestTranscription = wire.KnowledgeIngestTranscription
+
 // KnowledgeInspectInput is the request to knowledge.inspect.
 type KnowledgeInspectInput = wire.KnowledgeInspectInput
 
 // KnowledgeInspectOutput is the response from knowledge.inspect.
 type KnowledgeInspectOutput = wire.KnowledgeInspectOutput
+
+// KnowledgeLegalHoldGetInput is the request to knowledge.legal_hold.get.
+type KnowledgeLegalHoldGetInput = wire.KnowledgeLegalHoldGetInput
+
+// KnowledgeLegalHoldGetOutput is the response from knowledge.legal_hold.get.
+type KnowledgeLegalHoldGetOutput = wire.KnowledgeLegalHoldGetOutput
+
+// KnowledgeLegalHoldListInput is the request to knowledge.legal_hold.list.
+type KnowledgeLegalHoldListInput = wire.KnowledgeLegalHoldListInput
+
+// KnowledgeLegalHoldListOutput is the response from knowledge.legal_hold.list.
+type KnowledgeLegalHoldListOutput = wire.KnowledgeLegalHoldListOutput
+
+// KnowledgeLegalHoldPlaceInput is the request to knowledge.legal_hold.place.
+type KnowledgeLegalHoldPlaceInput = wire.KnowledgeLegalHoldPlaceInput
+
+// KnowledgeLegalHoldPlaceOutput is the response from knowledge.legal_hold.place.
+type KnowledgeLegalHoldPlaceOutput = wire.KnowledgeLegalHoldPlaceOutput
+
+// KnowledgeLegalHoldReleaseInput is the request to knowledge.legal_hold.release.
+type KnowledgeLegalHoldReleaseInput = wire.KnowledgeLegalHoldReleaseInput
+
+// KnowledgeLegalHoldReleaseOutput is the response from knowledge.legal_hold.release.
+type KnowledgeLegalHoldReleaseOutput = wire.KnowledgeLegalHoldReleaseOutput
+
+// KnowledgeLegalHoldUpdateInput is the request to knowledge.legal_hold.update.
+type KnowledgeLegalHoldUpdateInput = wire.KnowledgeLegalHoldUpdateInput
+
+// KnowledgeLegalHoldUpdateOutput is the response from knowledge.legal_hold.update.
+type KnowledgeLegalHoldUpdateOutput = wire.KnowledgeLegalHoldUpdateOutput
+
+// KnowledgeLinksAuditInput is the request to knowledge.links.audit.
+type KnowledgeLinksAuditInput = wire.KnowledgeLinksAuditInput
+
+// KnowledgeLinksAuditOutput is the response from knowledge.links.audit.
+type KnowledgeLinksAuditOutput = wire.KnowledgeLinksAuditOutput
+
+// KnowledgeLinksConfirmInput is the request to knowledge.links.confirm.
+type KnowledgeLinksConfirmInput = wire.KnowledgeLinksConfirmInput
+
+// KnowledgeLinksConfirmOutput is the response from knowledge.links.confirm.
+type KnowledgeLinksConfirmOutput = wire.KnowledgeLinksConfirmOutput
 
 // KnowledgeListEntry is a model used by Loom operations.
 type KnowledgeListEntry = wire.KnowledgeListEntry
@@ -1393,6 +2890,15 @@ type KnowledgeListInput = wire.KnowledgeListInput
 
 // KnowledgeListOutput is the response from knowledge.list.
 type KnowledgeListOutput = wire.KnowledgeListOutput
+
+// KnowledgeLiveHit is a model used by Loom operations.
+type KnowledgeLiveHit = wire.KnowledgeLiveHit
+
+// KnowledgeLiveResults is a model used by Loom operations.
+type KnowledgeLiveResults = wire.KnowledgeLiveResults
+
+// KnowledgeMediaParticipant is a model used by Loom operations.
+type KnowledgeMediaParticipant = wire.KnowledgeMediaParticipant
 
 // KnowledgeMoveInput is the request to knowledge.move.
 type KnowledgeMoveInput = wire.KnowledgeMoveInput
@@ -1445,6 +2951,21 @@ type KnowledgeReport = wire.KnowledgeReport
 // KnowledgeReportDetail is a model used by Loom operations.
 type KnowledgeReportDetail = wire.KnowledgeReportDetail
 
+// KnowledgeReportSearch is a model used by Loom operations.
+type KnowledgeReportSearch = wire.KnowledgeReportSearch
+
+// KnowledgeReportSearchHit is a model used by Loom operations.
+type KnowledgeReportSearchHit = wire.KnowledgeReportSearchHit
+
+// KnowledgeReportSearchHitServed is a model used by Loom operations.
+type KnowledgeReportSearchHitServed = wire.KnowledgeReportSearchHitServed
+
+// KnowledgeReportSearchServed is a model used by Loom operations.
+type KnowledgeReportSearchServed = wire.KnowledgeReportSearchServed
+
+// KnowledgeReportTarget is a model used by Loom operations.
+type KnowledgeReportTarget = wire.KnowledgeReportTarget
+
 // KnowledgeReportsEvidenceInput is the request to knowledge.reports.evidence.
 type KnowledgeReportsEvidenceInput = wire.KnowledgeReportsEvidenceInput
 
@@ -1462,6 +2983,12 @@ type KnowledgeReportsListInput = wire.KnowledgeReportsListInput
 
 // KnowledgeReportsListOutput is the response from knowledge.reports.list.
 type KnowledgeReportsListOutput = wire.KnowledgeReportsListOutput
+
+// KnowledgeReportsRequestRemovalInput is the request to knowledge.reports.request_removal.
+type KnowledgeReportsRequestRemovalInput = wire.KnowledgeReportsRequestRemovalInput
+
+// KnowledgeReportsRequestRemovalOutput is the response from knowledge.reports.request_removal.
+type KnowledgeReportsRequestRemovalOutput = wire.KnowledgeReportsRequestRemovalOutput
 
 // KnowledgeReportsSubmitInput is the request to knowledge.reports.submit.
 type KnowledgeReportsSubmitInput = wire.KnowledgeReportsSubmitInput
@@ -1481,6 +3008,30 @@ type KnowledgeRestoreInput = wire.KnowledgeRestoreInput
 // KnowledgeRestoreOutput is the response from knowledge.restore.
 type KnowledgeRestoreOutput = wire.KnowledgeRestoreOutput
 
+// KnowledgeSchemaChecksGetInput is the request to knowledge.schema_checks.get.
+type KnowledgeSchemaChecksGetInput = wire.KnowledgeSchemaChecksGetInput
+
+// KnowledgeSchemaChecksGetOutput is the response from knowledge.schema_checks.get.
+type KnowledgeSchemaChecksGetOutput = wire.KnowledgeSchemaChecksGetOutput
+
+// KnowledgeSchemaChecksListInput is the request to knowledge.schema_checks.list.
+type KnowledgeSchemaChecksListInput = wire.KnowledgeSchemaChecksListInput
+
+// KnowledgeSchemaChecksListOutput is the response from knowledge.schema_checks.list.
+type KnowledgeSchemaChecksListOutput = wire.KnowledgeSchemaChecksListOutput
+
+// KnowledgeSchemaChecksRunInput is the request to knowledge.schema_checks.run.
+type KnowledgeSchemaChecksRunInput = wire.KnowledgeSchemaChecksRunInput
+
+// KnowledgeSchemaChecksRunOutput is the response from knowledge.schema_checks.run.
+type KnowledgeSchemaChecksRunOutput = wire.KnowledgeSchemaChecksRunOutput
+
+// KnowledgeSchemaChecksSetInput is the request to knowledge.schema_checks.set.
+type KnowledgeSchemaChecksSetInput = wire.KnowledgeSchemaChecksSetInput
+
+// KnowledgeSchemaChecksSetOutput is the response from knowledge.schema_checks.set.
+type KnowledgeSchemaChecksSetOutput = wire.KnowledgeSchemaChecksSetOutput
+
 // KnowledgeSearchInput is the request to knowledge.search.
 type KnowledgeSearchInput = wire.KnowledgeSearchInput
 
@@ -1496,14 +3047,32 @@ type KnowledgeSourceAddInput = wire.KnowledgeSourceAddInput
 // KnowledgeSourceAddOutput is the response from knowledge.source.add.
 type KnowledgeSourceAddOutput = wire.KnowledgeSourceAddOutput
 
+// KnowledgeSourceArchiveImport is a model used by Loom operations.
+type KnowledgeSourceArchiveImport = wire.KnowledgeSourceArchiveImport
+
 // KnowledgeSourceAssignedItem is a model used by Loom operations.
 type KnowledgeSourceAssignedItem = wire.KnowledgeSourceAssignedItem
+
+// KnowledgeSourceAssignment is a model used by Loom operations.
+type KnowledgeSourceAssignment = wire.KnowledgeSourceAssignment
+
+// KnowledgeSourceBlockIssue is a model used by Loom operations.
+type KnowledgeSourceBlockIssue = wire.KnowledgeSourceBlockIssue
+
+// KnowledgeSourceChannel is a model used by Loom operations.
+type KnowledgeSourceChannel = wire.KnowledgeSourceChannel
+
+// KnowledgeSourceCheck is a model used by Loom operations.
+type KnowledgeSourceCheck = wire.KnowledgeSourceCheck
 
 // KnowledgeSourceCheckInput is the request to knowledge.source.check.
 type KnowledgeSourceCheckInput = wire.KnowledgeSourceCheckInput
 
 // KnowledgeSourceCheckOutput is the response from knowledge.source.check.
 type KnowledgeSourceCheckOutput = wire.KnowledgeSourceCheckOutput
+
+// KnowledgeSourceCopyCounts is a model used by Loom operations.
+type KnowledgeSourceCopyCounts = wire.KnowledgeSourceCopyCounts
 
 // KnowledgeSourceCrawlOptions is a model used by Loom operations.
 type KnowledgeSourceCrawlOptions = wire.KnowledgeSourceCrawlOptions
@@ -1514,11 +3083,41 @@ type KnowledgeSourceCrawlProof = wire.KnowledgeSourceCrawlProof
 // KnowledgeSourceCrawlSubject is a model used by Loom operations.
 type KnowledgeSourceCrawlSubject = wire.KnowledgeSourceCrawlSubject
 
+// KnowledgeSourceDerivation is a model used by Loom operations.
+type KnowledgeSourceDerivation = wire.KnowledgeSourceDerivation
+
+// KnowledgeSourceDisabled is a model used by Loom operations.
+type KnowledgeSourceDisabled = wire.KnowledgeSourceDisabled
+
 // KnowledgeSourceDocument is a model used by Loom operations.
 type KnowledgeSourceDocument = wire.KnowledgeSourceDocument
 
 // KnowledgeSourceEntry is a model used by Loom operations.
 type KnowledgeSourceEntry = wire.KnowledgeSourceEntry
+
+// KnowledgeSourceExcludeInput is the request to knowledge.source.exclude.
+type KnowledgeSourceExcludeInput = wire.KnowledgeSourceExcludeInput
+
+// KnowledgeSourceExcludeOutput is the response from knowledge.source.exclude.
+type KnowledgeSourceExcludeOutput = wire.KnowledgeSourceExcludeOutput
+
+// KnowledgeSourceExclusion is a model used by Loom operations.
+type KnowledgeSourceExclusion = wire.KnowledgeSourceExclusion
+
+// KnowledgeSourceFollow is a model used by Loom operations.
+type KnowledgeSourceFollow = wire.KnowledgeSourceFollow
+
+// KnowledgeSourceHeldInput is the request to knowledge.source.held.
+type KnowledgeSourceHeldInput = wire.KnowledgeSourceHeldInput
+
+// KnowledgeSourceHeldOutput is the response from knowledge.source.held.
+type KnowledgeSourceHeldOutput = wire.KnowledgeSourceHeldOutput
+
+// KnowledgeSourceImportArchiveInput is the request to knowledge.source.import_archive.
+type KnowledgeSourceImportArchiveInput = wire.KnowledgeSourceImportArchiveInput
+
+// KnowledgeSourceImportArchiveOutput is the response from knowledge.source.import_archive.
+type KnowledgeSourceImportArchiveOutput = wire.KnowledgeSourceImportArchiveOutput
 
 // KnowledgeSourceInspectInput is the request to knowledge.source.inspect.
 type KnowledgeSourceInspectInput = wire.KnowledgeSourceInspectInput
@@ -1526,8 +3125,17 @@ type KnowledgeSourceInspectInput = wire.KnowledgeSourceInspectInput
 // KnowledgeSourceInspectOutput is the response from knowledge.source.inspect.
 type KnowledgeSourceInspectOutput = wire.KnowledgeSourceInspectOutput
 
+// KnowledgeSourceKindOptions is a model used by Loom operations.
+type KnowledgeSourceKindOptions = wire.KnowledgeSourceKindOptions
+
 // KnowledgeSourceListInput is the request to knowledge.source.list.
 type KnowledgeSourceListInput = wire.KnowledgeSourceListInput
+
+// KnowledgeSourceListOrgInput is the request to knowledge.source.list_org.
+type KnowledgeSourceListOrgInput = wire.KnowledgeSourceListOrgInput
+
+// KnowledgeSourceListOrgOutput is the response from knowledge.source.list_org.
+type KnowledgeSourceListOrgOutput = wire.KnowledgeSourceListOrgOutput
 
 // KnowledgeSourceListOutput is the response from knowledge.source.list.
 type KnowledgeSourceListOutput = wire.KnowledgeSourceListOutput
@@ -1550,8 +3158,14 @@ type KnowledgeSourceParseLinksOutput = wire.KnowledgeSourceParseLinksOutput
 // KnowledgeSourceParsedLink is a model used by Loom operations.
 type KnowledgeSourceParsedLink = wire.KnowledgeSourceParsedLink
 
+// KnowledgeSourcePrivateAccess is a model used by Loom operations.
+type KnowledgeSourcePrivateAccess = wire.KnowledgeSourcePrivateAccess
+
 // KnowledgeSourceProbe is a model used by Loom operations.
 type KnowledgeSourceProbe = wire.KnowledgeSourceProbe
+
+// KnowledgeSourcePropose is a model used by Loom operations.
+type KnowledgeSourcePropose = wire.KnowledgeSourcePropose
 
 // KnowledgeSourcePushConfigureInput is the request to knowledge.source.push_configure.
 type KnowledgeSourcePushConfigureInput = wire.KnowledgeSourcePushConfigureInput
@@ -1571,11 +3185,29 @@ type KnowledgeSourcePushStatusInput = wire.KnowledgeSourcePushStatusInput
 // KnowledgeSourcePushStatusOutput is the response from knowledge.source.push_status.
 type KnowledgeSourcePushStatusOutput = wire.KnowledgeSourcePushStatusOutput
 
+// KnowledgeSourceRate is a model used by Loom operations.
+type KnowledgeSourceRate = wire.KnowledgeSourceRate
+
+// KnowledgeSourceRateBudget is a model used by Loom operations.
+type KnowledgeSourceRateBudget = wire.KnowledgeSourceRateBudget
+
 // KnowledgeSourceRemoveInput is the request to knowledge.source.remove.
 type KnowledgeSourceRemoveInput = wire.KnowledgeSourceRemoveInput
 
 // KnowledgeSourceRemoveOutput is the response from knowledge.source.remove.
 type KnowledgeSourceRemoveOutput = wire.KnowledgeSourceRemoveOutput
+
+// KnowledgeSourceRepository is a model used by Loom operations.
+type KnowledgeSourceRepository = wire.KnowledgeSourceRepository
+
+// KnowledgeSourceRepositoryState is a model used by Loom operations.
+type KnowledgeSourceRepositoryState = wire.KnowledgeSourceRepositoryState
+
+// KnowledgeSourceRevocation is a model used by Loom operations.
+type KnowledgeSourceRevocation = wire.KnowledgeSourceRevocation
+
+// KnowledgeSourceRevoked is a model used by Loom operations.
+type KnowledgeSourceRevoked = wire.KnowledgeSourceRevoked
 
 // KnowledgeSourceRotateInput is the request to knowledge.source.rotate.
 type KnowledgeSourceRotateInput = wire.KnowledgeSourceRotateInput
@@ -1583,14 +3215,41 @@ type KnowledgeSourceRotateInput = wire.KnowledgeSourceRotateInput
 // KnowledgeSourceRotateOutput is the response from knowledge.source.rotate.
 type KnowledgeSourceRotateOutput = wire.KnowledgeSourceRotateOutput
 
+// KnowledgeSourceSetRetentionInput is the request to knowledge.source.set_retention.
+type KnowledgeSourceSetRetentionInput = wire.KnowledgeSourceSetRetentionInput
+
+// KnowledgeSourceSetRetentionOutput is the response from knowledge.source.set_retention.
+type KnowledgeSourceSetRetentionOutput = wire.KnowledgeSourceSetRetentionOutput
+
+// KnowledgeSourceSetRulesInput is the request to knowledge.source.set_rules.
+type KnowledgeSourceSetRulesInput = wire.KnowledgeSourceSetRulesInput
+
+// KnowledgeSourceSetRulesOutput is the response from knowledge.source.set_rules.
+type KnowledgeSourceSetRulesOutput = wire.KnowledgeSourceSetRulesOutput
+
 // KnowledgeSourceSync is a model used by Loom operations.
 type KnowledgeSourceSync = wire.KnowledgeSourceSync
+
+// KnowledgeSourceSyncFields is a model used by Loom operations.
+type KnowledgeSourceSyncFields = wire.KnowledgeSourceSyncFields
 
 // KnowledgeSourceSyncNowInput is the request to knowledge.source.sync_now.
 type KnowledgeSourceSyncNowInput = wire.KnowledgeSourceSyncNowInput
 
 // KnowledgeSourceSyncNowOutput is the response from knowledge.source.sync_now.
 type KnowledgeSourceSyncNowOutput = wire.KnowledgeSourceSyncNowOutput
+
+// KnowledgeSourceTeam is a model used by Loom operations.
+type KnowledgeSourceTeam = wire.KnowledgeSourceTeam
+
+// KnowledgeSourceTraversal is a model used by Loom operations.
+type KnowledgeSourceTraversal = wire.KnowledgeSourceTraversal
+
+// KnowledgeSourceUnresolved is a model used by Loom operations.
+type KnowledgeSourceUnresolved = wire.KnowledgeSourceUnresolved
+
+// KnowledgeSourceUnshare is a model used by Loom operations.
+type KnowledgeSourceUnshare = wire.KnowledgeSourceUnshare
 
 // KnowledgeSourceUpdateInput is the request to knowledge.source.update.
 type KnowledgeSourceUpdateInput = wire.KnowledgeSourceUpdateInput
@@ -1619,8 +3278,29 @@ type KnowledgeSourceWorkerAssignInput = wire.KnowledgeSourceWorkerAssignInput
 // KnowledgeSourceWorkerAssignOutput is the response from knowledge.source.worker_assign.
 type KnowledgeSourceWorkerAssignOutput = wire.KnowledgeSourceWorkerAssignOutput
 
+// KnowledgeSourceWorkerAssignPreviewInput is the request to knowledge.source.worker_assign_preview.
+type KnowledgeSourceWorkerAssignPreviewInput = wire.KnowledgeSourceWorkerAssignPreviewInput
+
+// KnowledgeSourceWorkerAssignPreviewOutput is the response from knowledge.source.worker_assign_preview.
+type KnowledgeSourceWorkerAssignPreviewOutput = wire.KnowledgeSourceWorkerAssignPreviewOutput
+
 // KnowledgeSourceWorkerAttention is a model used by Loom operations.
 type KnowledgeSourceWorkerAttention = wire.KnowledgeSourceWorkerAttention
+
+// KnowledgeSourceWorkerBudget is a model used by Loom operations.
+type KnowledgeSourceWorkerBudget = wire.KnowledgeSourceWorkerBudget
+
+// KnowledgeSourceWorkerCanary is a model used by Loom operations.
+type KnowledgeSourceWorkerCanary = wire.KnowledgeSourceWorkerCanary
+
+// KnowledgeSourceWorkerCapabilitiesInput is the request to knowledge.source.worker_capabilities.
+type KnowledgeSourceWorkerCapabilitiesInput = wire.KnowledgeSourceWorkerCapabilitiesInput
+
+// KnowledgeSourceWorkerCapabilitiesOutput is the response from knowledge.source.worker_capabilities.
+type KnowledgeSourceWorkerCapabilitiesOutput = wire.KnowledgeSourceWorkerCapabilitiesOutput
+
+// KnowledgeSourceWorkerCheck is a model used by Loom operations.
+type KnowledgeSourceWorkerCheck = wire.KnowledgeSourceWorkerCheck
 
 // KnowledgeSourceWorkerClaimInput is the request to knowledge.source.worker.claim.
 type KnowledgeSourceWorkerClaimInput = wire.KnowledgeSourceWorkerClaimInput
@@ -1637,6 +3317,12 @@ type KnowledgeSourceWorkerCommitOutput = wire.KnowledgeSourceWorkerCommitOutput
 // KnowledgeSourceWorkerCounts is a model used by Loom operations.
 type KnowledgeSourceWorkerCounts = wire.KnowledgeSourceWorkerCounts
 
+// KnowledgeSourceWorkerDisconnectInput is the request to knowledge.source.worker_disconnect.
+type KnowledgeSourceWorkerDisconnectInput = wire.KnowledgeSourceWorkerDisconnectInput
+
+// KnowledgeSourceWorkerDisconnectOutput is the response from knowledge.source.worker_disconnect.
+type KnowledgeSourceWorkerDisconnectOutput = wire.KnowledgeSourceWorkerDisconnectOutput
+
 // KnowledgeSourceWorkerEnrollInput is the request to knowledge.source.worker_enroll.
 type KnowledgeSourceWorkerEnrollInput = wire.KnowledgeSourceWorkerEnrollInput
 
@@ -1651,6 +3337,9 @@ type KnowledgeSourceWorkerLinkInput = wire.KnowledgeSourceWorkerLinkInput
 
 // KnowledgeSourceWorkerLinkOutput is the response from knowledge.source.worker_link.
 type KnowledgeSourceWorkerLinkOutput = wire.KnowledgeSourceWorkerLinkOutput
+
+// KnowledgeSourceWorkerLinkPatternCheck is a model used by Loom operations.
+type KnowledgeSourceWorkerLinkPatternCheck = wire.KnowledgeSourceWorkerLinkPatternCheck
 
 // KnowledgeSourceWorkerObservation is a model used by Loom operations.
 type KnowledgeSourceWorkerObservation = wire.KnowledgeSourceWorkerObservation
@@ -1673,11 +3362,32 @@ type KnowledgeSourceWorkerPutInput = wire.KnowledgeSourceWorkerPutInput
 // KnowledgeSourceWorkerPutOutput is the response from knowledge.source.worker.put.
 type KnowledgeSourceWorkerPutOutput = wire.KnowledgeSourceWorkerPutOutput
 
+// KnowledgeSourceWorkerQualification is a model used by Loom operations.
+type KnowledgeSourceWorkerQualification = wire.KnowledgeSourceWorkerQualification
+
+// KnowledgeSourceWorkerQualify is a model used by Loom operations.
+type KnowledgeSourceWorkerQualify = wire.KnowledgeSourceWorkerQualify
+
+// KnowledgeSourceWorkerRateLimitAnswer is a model used by Loom operations.
+type KnowledgeSourceWorkerRateLimitAnswer = wire.KnowledgeSourceWorkerRateLimitAnswer
+
 // KnowledgeSourceWorkerRegisterInput is the request to knowledge.source.worker_register.
 type KnowledgeSourceWorkerRegisterInput = wire.KnowledgeSourceWorkerRegisterInput
 
 // KnowledgeSourceWorkerRegisterOutput is the response from knowledge.source.worker_register.
 type KnowledgeSourceWorkerRegisterOutput = wire.KnowledgeSourceWorkerRegisterOutput
+
+// KnowledgeSourceWorkerRenewInput is the request to knowledge.source.worker.renew.
+type KnowledgeSourceWorkerRenewInput = wire.KnowledgeSourceWorkerRenewInput
+
+// KnowledgeSourceWorkerRenewOutput is the response from knowledge.source.worker.renew.
+type KnowledgeSourceWorkerRenewOutput = wire.KnowledgeSourceWorkerRenewOutput
+
+// KnowledgeSourceWorkerResourcesInput is the request to knowledge.source.worker_resources.
+type KnowledgeSourceWorkerResourcesInput = wire.KnowledgeSourceWorkerResourcesInput
+
+// KnowledgeSourceWorkerResourcesOutput is the response from knowledge.source.worker_resources.
+type KnowledgeSourceWorkerResourcesOutput = wire.KnowledgeSourceWorkerResourcesOutput
 
 // KnowledgeSourceWorkerStoredInput is the request to knowledge.source.worker.stored.
 type KnowledgeSourceWorkerStoredInput = wire.KnowledgeSourceWorkerStoredInput
@@ -1696,6 +3406,9 @@ type KnowledgeSourceWorkerUnlinkInput = wire.KnowledgeSourceWorkerUnlinkInput
 
 // KnowledgeSourceWorkerUnlinkOutput is the response from knowledge.source.worker_unlink.
 type KnowledgeSourceWorkerUnlinkOutput = wire.KnowledgeSourceWorkerUnlinkOutput
+
+// KnowledgeSourceWorkerWordResult is a model used by Loom operations.
+type KnowledgeSourceWorkerWordResult = wire.KnowledgeSourceWorkerWordResult
 
 // KnowledgeSuitesAddDraftInput is the request to knowledge.suites.add_draft.
 type KnowledgeSuitesAddDraftInput = wire.KnowledgeSuitesAddDraftInput
@@ -1757,6 +3470,33 @@ type KnowledgeUpsertInput = wire.KnowledgeUpsertInput
 // KnowledgeUpsertOutput is the response from knowledge.upsert.
 type KnowledgeUpsertOutput = wire.KnowledgeUpsertOutput
 
+// KnowledgeVectorSearchSetInput is the request to knowledge.vector_search_set.
+type KnowledgeVectorSearchSetInput = wire.KnowledgeVectorSearchSetInput
+
+// KnowledgeVectorSearchSetOutput is the response from knowledge.vector_search_set.
+type KnowledgeVectorSearchSetOutput = wire.KnowledgeVectorSearchSetOutput
+
+// KnowledgeVectorSearchStatusInput is the request to knowledge.vector_search_status.
+type KnowledgeVectorSearchStatusInput = wire.KnowledgeVectorSearchStatusInput
+
+// KnowledgeVectorSearchStatusOutput is the response from knowledge.vector_search_status.
+type KnowledgeVectorSearchStatusOutput = wire.KnowledgeVectorSearchStatusOutput
+
+// KnownSet is a model used by Loom operations.
+type KnownSet = wire.KnownSet
+
+// LabelMapRule is a model used by Loom operations.
+type LabelMapRule = wire.LabelMapRule
+
+// LagBoundsInput is a model used by Loom operations.
+type LagBoundsInput = wire.LagBoundsInput
+
+// LagBoundsView is a model used by Loom operations.
+type LagBoundsView = wire.LagBoundsView
+
+// LastDecisionOut is a model used by Loom operations.
+type LastDecisionOut = wire.LastDecisionOut
+
 // LearningEntry is a model used by Loom operations.
 type LearningEntry = wire.LearningEntry
 
@@ -1781,6 +3521,12 @@ type LearningsReviewInput = wire.LearningsReviewInput
 // LearningsReviewOutput is the response from learnings.review.
 type LearningsReviewOutput = wire.LearningsReviewOutput
 
+// LegCoverage is a model used by Loom operations.
+type LegCoverage = wire.LegCoverage
+
+// LineRange is a model used by Loom operations.
+type LineRange = wire.LineRange
+
 // LineageAuditEvent is a model used by Loom operations.
 type LineageAuditEvent = wire.LineageAuditEvent
 
@@ -1790,14 +3536,209 @@ type LineageCandidate = wire.LineageCandidate
 // LineageSupporter is a model used by Loom operations.
 type LineageSupporter = wire.LineageSupporter
 
+// LinkAuditEnd is a model used by Loom operations.
+type LinkAuditEnd = wire.LinkAuditEnd
+
+// LinkAuditSample is a model used by Loom operations.
+type LinkAuditSample = wire.LinkAuditSample
+
+// LinkAuditSpan is a model used by Loom operations.
+type LinkAuditSpan = wire.LinkAuditSpan
+
+// LinkFieldRule is a model used by Loom operations.
+type LinkFieldRule = wire.LinkFieldRule
+
+// LinkOutput is a model used by Loom operations.
+type LinkOutput = wire.LinkOutput
+
+// LinkPatternView is a model used by Loom operations.
+type LinkPatternView = wire.LinkPatternView
+
+// LinkWarningOut is a model used by Loom operations.
+type LinkWarningOut = wire.LinkWarningOut
+
+// LinkedItem is a model used by Loom operations.
+type LinkedItem = wire.LinkedItem
+
+// LinkedRequirement is a model used by Loom operations.
+type LinkedRequirement = wire.LinkedRequirement
+
+// LinkedRun is a model used by Loom operations.
+type LinkedRun = wire.LinkedRun
+
+// LinkedTo is a model used by Loom operations.
+type LinkedTo = wire.LinkedTo
+
+// LinksRequest is a model used by Loom operations.
+type LinksRequest = wire.LinksRequest
+
+// LintView is a model used by Loom operations.
+type LintView = wire.LintView
+
+// ListingDecision is a model used by Loom operations.
+type ListingDecision = wire.ListingDecision
+
+// LiveCallEstimate is a model used by Loom operations.
+type LiveCallEstimate = wire.LiveCallEstimate
+
+// LiveCallIn is a model used by Loom operations.
+type LiveCallIn = wire.LiveCallIn
+
+// LiveCallResult is a model used by Loom operations.
+type LiveCallResult = wire.LiveCallResult
+
+// LiveCallSource is a model used by Loom operations.
+type LiveCallSource = wire.LiveCallSource
+
+// LiveCallStats is a model used by Loom operations.
+type LiveCallStats = wire.LiveCallStats
+
+// LiveCardView is a model used by Loom operations.
+type LiveCardView = wire.LiveCardView
+
+// LiveCheckItem is a model used by Loom operations.
+type LiveCheckItem = wire.LiveCheckItem
+
+// LiveColumnIn is a model used by Loom operations.
+type LiveColumnIn = wire.LiveColumnIn
+
+// LiveHandleRef is a model used by Loom operations.
+type LiveHandleRef = wire.LiveHandleRef
+
+// LiveHeaderChange is a model used by Loom operations.
+type LiveHeaderChange = wire.LiveHeaderChange
+
+// LiveLimits is a model used by Loom operations.
+type LiveLimits = wire.LiveLimits
+
+// LiveOpChange is a model used by Loom operations.
+type LiveOpChange = wire.LiveOpChange
+
+// LiveOperationCard is a model used by Loom operations.
+type LiveOperationCard = wire.LiveOperationCard
+
+// LiveOperationView is a model used by Loom operations.
+type LiveOperationView = wire.LiveOperationView
+
+// LiveParamIn is a model used by Loom operations.
+type LiveParamIn = wire.LiveParamIn
+
+// LiveParamView is a model used by Loom operations.
+type LiveParamView = wire.LiveParamView
+
+// LivePendingSpec is a model used by Loom operations.
+type LivePendingSpec = wire.LivePendingSpec
+
+// LiveQueryInput is the request to live.query.
+type LiveQueryInput = wire.LiveQueryInput
+
+// LiveQueryOutput is the response from live.query.
+type LiveQueryOutput = wire.LiveQueryOutput
+
+// LiveReceipt is a model used by Loom operations.
+type LiveReceipt = wire.LiveReceipt
+
+// LiveRowHit is a model used by Loom operations.
+type LiveRowHit = wire.LiveRowHit
+
 // LiveSearchHit is a model used by Loom operations.
 type LiveSearchHit = wire.LiveSearchHit
 
 // LiveSearchResults is a model used by Loom operations.
 type LiveSearchResults = wire.LiveSearchResults
 
+// LiveSourceAddInput is the request to live.source.add.
+type LiveSourceAddInput = wire.LiveSourceAddInput
+
+// LiveSourceAddOutput is the response from live.source.add.
+type LiveSourceAddOutput = wire.LiveSourceAddOutput
+
+// LiveSourceApproveInput is the request to live.source.approve.
+type LiveSourceApproveInput = wire.LiveSourceApproveInput
+
+// LiveSourceApproveOutput is the response from live.source.approve.
+type LiveSourceApproveOutput = wire.LiveSourceApproveOutput
+
+// LiveSourceCheckInput is the request to live.source.check.
+type LiveSourceCheckInput = wire.LiveSourceCheckInput
+
+// LiveSourceCheckOutput is the response from live.source.check.
+type LiveSourceCheckOutput = wire.LiveSourceCheckOutput
+
+// LiveSourceListInput is the request to live.source.list.
+type LiveSourceListInput = wire.LiveSourceListInput
+
+// LiveSourceListOutput is the response from live.source.list.
+type LiveSourceListOutput = wire.LiveSourceListOutput
+
+// LiveSourceOutcome is a model used by Loom operations.
+type LiveSourceOutcome = wire.LiveSourceOutcome
+
+// LiveSourceRef is a model used by Loom operations.
+type LiveSourceRef = wire.LiveSourceRef
+
+// LiveSourceRemoveInput is the request to live.source.remove.
+type LiveSourceRemoveInput = wire.LiveSourceRemoveInput
+
+// LiveSourceRemoveOutput is the response from live.source.remove.
+type LiveSourceRemoveOutput = wire.LiveSourceRemoveOutput
+
+// LiveSourceRotateInput is the request to live.source.rotate.
+type LiveSourceRotateInput = wire.LiveSourceRotateInput
+
+// LiveSourceRotateOutput is the response from live.source.rotate.
+type LiveSourceRotateOutput = wire.LiveSourceRotateOutput
+
+// LiveSourceRow is a model used by Loom operations.
+type LiveSourceRow = wire.LiveSourceRow
+
+// LiveSourceRowHTTPResponse is a model used by Loom operations.
+type LiveSourceRowHTTPResponse = wire.LiveSourceRowHTTPResponse
+
+// LiveSourceSetSpecInput is the request to live.source.set_spec.
+type LiveSourceSetSpecInput = wire.LiveSourceSetSpecInput
+
+// LiveSourceSetSpecOutput is the response from live.source.set_spec.
+type LiveSourceSetSpecOutput = wire.LiveSourceSetSpecOutput
+
+// LiveSpecDiff is a model used by Loom operations.
+type LiveSpecDiff = wire.LiveSpecDiff
+
 // LostName is a model used by Loom operations.
 type LostName = wire.LostName
+
+// LowConfidenceSpan is a model used by Loom operations.
+type LowConfidenceSpan = wire.LowConfidenceSpan
+
+// LowPrecision is a model used by Loom operations.
+type LowPrecision = wire.LowPrecision
+
+// MCPUse is a model used by Loom operations.
+type MCPUse = wire.MCPUse
+
+// MapEntry is a model used by Loom operations.
+type MapEntry = wire.MapEntry
+
+// MarkOut is a model used by Loom operations.
+type MarkOut = wire.MarkOut
+
+// MarkRef is a model used by Loom operations.
+type MarkRef = wire.MarkRef
+
+// MarkTrendDay is a model used by Loom operations.
+type MarkTrendDay = wire.MarkTrendDay
+
+// MarkedWrong is a model used by Loom operations.
+type MarkedWrong = wire.MarkedWrong
+
+// MatchKeySpec is a model used by Loom operations.
+type MatchKeySpec = wire.MatchKeySpec
+
+// Matcher is a model used by Loom operations.
+type Matcher = wire.Matcher
+
+// MemoriesWrittenLeft is a model used by Loom operations.
+type MemoriesWrittenLeft = wire.MemoriesWrittenLeft
 
 // MemoryAgentsListInput is the request to memory.agents_list.
 type MemoryAgentsListInput = wire.MemoryAgentsListInput
@@ -1811,11 +3752,23 @@ type MemoryAggregateInput = wire.MemoryAggregateInput
 // MemoryAggregateOutput is the response from memory.aggregate.
 type MemoryAggregateOutput = wire.MemoryAggregateOutput
 
+// MemoryAmendInput is the request to memory.amend.
+type MemoryAmendInput = wire.MemoryAmendInput
+
+// MemoryAmendOutput is the response from memory.amend.
+type MemoryAmendOutput = wire.MemoryAmendOutput
+
 // MemoryAppendBatchInput is the request to memory.append_batch.
 type MemoryAppendBatchInput = wire.MemoryAppendBatchInput
 
 // MemoryAppendBatchOutput is the response from memory.append_batch.
 type MemoryAppendBatchOutput = wire.MemoryAppendBatchOutput
+
+// MemoryApplyEverywhereInput is the request to memory.apply_everywhere.
+type MemoryApplyEverywhereInput = wire.MemoryApplyEverywhereInput
+
+// MemoryApplyEverywhereOutput is the response from memory.apply_everywhere.
+type MemoryApplyEverywhereOutput = wire.MemoryApplyEverywhereOutput
 
 // MemoryApplyInput is the request to memory.apply.
 type MemoryApplyInput = wire.MemoryApplyInput
@@ -1868,11 +3821,50 @@ type MemoryBulkSetInput = wire.MemoryBulkSetInput
 // MemoryBulkSetOutput is the response from memory.bulk_set.
 type MemoryBulkSetOutput = wire.MemoryBulkSetOutput
 
+// MemoryChainInput is the request to memory.chain.
+type MemoryChainInput = wire.MemoryChainInput
+
+// MemoryChainOutput is the response from memory.chain.
+type MemoryChainOutput = wire.MemoryChainOutput
+
+// MemoryChange is a model used by Loom operations.
+type MemoryChange = wire.MemoryChange
+
+// MemoryChangeRequestDecideInput is the request to memory.change_request_decide.
+type MemoryChangeRequestDecideInput = wire.MemoryChangeRequestDecideInput
+
+// MemoryChangeRequestDecideOutput is the response from memory.change_request_decide.
+type MemoryChangeRequestDecideOutput = wire.MemoryChangeRequestDecideOutput
+
+// MemoryChangeRequestsInput is the request to memory.change_requests.
+type MemoryChangeRequestsInput = wire.MemoryChangeRequestsInput
+
+// MemoryChangeRequestsOutput is the response from memory.change_requests.
+type MemoryChangeRequestsOutput = wire.MemoryChangeRequestsOutput
+
+// MemoryChangesInput is the request to memory.changes.
+type MemoryChangesInput = wire.MemoryChangesInput
+
+// MemoryChangesOutput is the response from memory.changes.
+type MemoryChangesOutput = wire.MemoryChangesOutput
+
+// MemoryCleanUpInput is the request to memory.clean_up.
+type MemoryCleanUpInput = wire.MemoryCleanUpInput
+
+// MemoryCleanUpOutput is the response from memory.clean_up.
+type MemoryCleanUpOutput = wire.MemoryCleanUpOutput
+
 // MemoryClearInput is the request to memory.clear.
 type MemoryClearInput = wire.MemoryClearInput
 
 // MemoryClearOutput is the response from memory.clear.
 type MemoryClearOutput = wire.MemoryClearOutput
+
+// MemoryConsolidateApplyInput is the request to memory.consolidate_apply.
+type MemoryConsolidateApplyInput = wire.MemoryConsolidateApplyInput
+
+// MemoryConsolidateApplyOutput is the response from memory.consolidate_apply.
+type MemoryConsolidateApplyOutput = wire.MemoryConsolidateApplyOutput
 
 // MemoryConsolidateInput is the request to memory.consolidate.
 type MemoryConsolidateInput = wire.MemoryConsolidateInput
@@ -2048,6 +4040,9 @@ type MemoryGetOutput = wire.MemoryGetOutput
 // MemoryHealthFootprint is a model used by Loom operations.
 type MemoryHealthFootprint = wire.MemoryHealthFootprint
 
+// MemoryHealthIdentity is a model used by Loom operations.
+type MemoryHealthIdentity = wire.MemoryHealthIdentity
+
 // MemoryHealthInput is the request to memory.health.
 type MemoryHealthInput = wire.MemoryHealthInput
 
@@ -2056,6 +4051,9 @@ type MemoryHealthOutput = wire.MemoryHealthOutput
 
 // MemoryHealthStaleness is a model used by Loom operations.
 type MemoryHealthStaleness = wire.MemoryHealthStaleness
+
+// MemoryHealthStoreWrites is a model used by Loom operations.
+type MemoryHealthStoreWrites = wire.MemoryHealthStoreWrites
 
 // MemoryHealthTopRow is a model used by Loom operations.
 type MemoryHealthTopRow = wire.MemoryHealthTopRow
@@ -2108,6 +4106,18 @@ type MemoryInspectInput = wire.MemoryInspectInput
 // MemoryInspectOutput is the response from memory.inspect.
 type MemoryInspectOutput = wire.MemoryInspectOutput
 
+// MemoryInstructionsPlanInput is the request to memory.instructions_plan.
+type MemoryInstructionsPlanInput = wire.MemoryInstructionsPlanInput
+
+// MemoryInstructionsPlanOutput is the response from memory.instructions_plan.
+type MemoryInstructionsPlanOutput = wire.MemoryInstructionsPlanOutput
+
+// MemoryInstructionsSyncInput is the request to memory.instructions_sync.
+type MemoryInstructionsSyncInput = wire.MemoryInstructionsSyncInput
+
+// MemoryInstructionsSyncOutput is the response from memory.instructions_sync.
+type MemoryInstructionsSyncOutput = wire.MemoryInstructionsSyncOutput
+
 // MemoryKeyRef is a model used by Loom operations.
 type MemoryKeyRef = wire.MemoryKeyRef
 
@@ -2149,6 +4159,12 @@ type MemoryMoveInput = wire.MemoryMoveInput
 
 // MemoryMoveOutput is the response from memory.move.
 type MemoryMoveOutput = wire.MemoryMoveOutput
+
+// MemoryMoveToTeamInput is the request to memory.move_to_team.
+type MemoryMoveToTeamInput = wire.MemoryMoveToTeamInput
+
+// MemoryMoveToTeamOutput is the response from memory.move_to_team.
+type MemoryMoveToTeamOutput = wire.MemoryMoveToTeamOutput
 
 // MemoryOutcomeInput is the request to memory.outcome.
 type MemoryOutcomeInput = wire.MemoryOutcomeInput
@@ -2212,6 +4228,9 @@ type MemoryProvenanceLink = wire.MemoryProvenanceLink
 
 // MemoryProvenanceOutput is the response from memory.provenance.
 type MemoryProvenanceOutput = wire.MemoryProvenanceOutput
+
+// MemoryRead is a model used by Loom operations.
+type MemoryRead = wire.MemoryRead
 
 // MemoryRecallInput is the request to memory.recall.
 type MemoryRecallInput = wire.MemoryRecallInput
@@ -2342,6 +4361,12 @@ type MemorySearchTraceLogOutput = wire.MemorySearchTraceLogOutput
 // MemorySearchTraceOutput is the response from memory.search_trace.
 type MemorySearchTraceOutput = wire.MemorySearchTraceOutput
 
+// MemorySetAsideInput is the request to memory.set_aside.
+type MemorySetAsideInput = wire.MemorySetAsideInput
+
+// MemorySetAsideOutput is the response from memory.set_aside.
+type MemorySetAsideOutput = wire.MemorySetAsideOutput
+
 // MemorySetFromMessagesInput is the request to memory.set_from_messages.
 type MemorySetFromMessagesInput = wire.MemorySetFromMessagesInput
 
@@ -2371,6 +4396,24 @@ type MemoryStatusesInput = wire.MemoryStatusesInput
 
 // MemoryStatusesOutput is the response from memory.statuses.
 type MemoryStatusesOutput = wire.MemoryStatusesOutput
+
+// MemorySuggestChangeInput is the request to memory.suggest_change.
+type MemorySuggestChangeInput = wire.MemorySuggestChangeInput
+
+// MemorySuggestChangeOutput is the response from memory.suggest_change.
+type MemorySuggestChangeOutput = wire.MemorySuggestChangeOutput
+
+// MemorySuggestionDecideInput is the request to memory.suggestion_decide.
+type MemorySuggestionDecideInput = wire.MemorySuggestionDecideInput
+
+// MemorySuggestionDecideOutput is the response from memory.suggestion_decide.
+type MemorySuggestionDecideOutput = wire.MemorySuggestionDecideOutput
+
+// MemorySuggestionsInput is the request to memory.suggestions.
+type MemorySuggestionsInput = wire.MemorySuggestionsInput
+
+// MemorySuggestionsOutput is the response from memory.suggestions.
+type MemorySuggestionsOutput = wire.MemorySuggestionsOutput
 
 // MemorySweepExpiredInput is the request to memory.sweep_expired.
 type MemorySweepExpiredInput = wire.MemorySweepExpiredInput
@@ -2423,11 +4466,44 @@ type MemoryUpdateInput = wire.MemoryUpdateInput
 // MemoryUpdateOutput is the response from memory.update.
 type MemoryUpdateOutput = wire.MemoryUpdateOutput
 
+// MemoryUserCorrectionsAcceptInput is the request to memory.user_corrections.accept.
+type MemoryUserCorrectionsAcceptInput = wire.MemoryUserCorrectionsAcceptInput
+
+// MemoryUserCorrectionsAcceptOutput is the response from memory.user_corrections.accept.
+type MemoryUserCorrectionsAcceptOutput = wire.MemoryUserCorrectionsAcceptOutput
+
+// MemoryUserCorrectionsDeclineInput is the request to memory.user_corrections.decline.
+type MemoryUserCorrectionsDeclineInput = wire.MemoryUserCorrectionsDeclineInput
+
+// MemoryUserCorrectionsDeclineOutput is the response from memory.user_corrections.decline.
+type MemoryUserCorrectionsDeclineOutput = wire.MemoryUserCorrectionsDeclineOutput
+
+// MemoryUserCorrectionsDismissInput is the request to memory.user_corrections.dismiss.
+type MemoryUserCorrectionsDismissInput = wire.MemoryUserCorrectionsDismissInput
+
+// MemoryUserCorrectionsDismissOutput is the response from memory.user_corrections.dismiss.
+type MemoryUserCorrectionsDismissOutput = wire.MemoryUserCorrectionsDismissOutput
+
+// MemoryUserCorrectionsListInput is the request to memory.user_corrections.list.
+type MemoryUserCorrectionsListInput = wire.MemoryUserCorrectionsListInput
+
+// MemoryUserCorrectionsListOutput is the response from memory.user_corrections.list.
+type MemoryUserCorrectionsListOutput = wire.MemoryUserCorrectionsListOutput
+
+// MemoryUserCorrectionsUndeclineInput is the request to memory.user_corrections.undecline.
+type MemoryUserCorrectionsUndeclineInput = wire.MemoryUserCorrectionsUndeclineInput
+
+// MemoryUserCorrectionsUndeclineOutput is the response from memory.user_corrections.undecline.
+type MemoryUserCorrectionsUndeclineOutput = wire.MemoryUserCorrectionsUndeclineOutput
+
 // MemoryVerifyInput is the request to memory.verify.
 type MemoryVerifyInput = wire.MemoryVerifyInput
 
 // MemoryVerifyOutput is the response from memory.verify.
 type MemoryVerifyOutput = wire.MemoryVerifyOutput
+
+// MentionOutput is a model used by Loom operations.
+type MentionOutput = wire.MentionOutput
 
 // MentorAdoption is a model used by Loom operations.
 type MentorAdoption = wire.MentorAdoption
@@ -2456,11 +4532,35 @@ type Message = wire.Message
 // MineEntry is a model used by Loom operations.
 type MineEntry = wire.MineEntry
 
+// ModeAdvice is a model used by Loom operations.
+type ModeAdvice = wire.ModeAdvice
+
+// ModeMove is a model used by Loom operations.
+type ModeMove = wire.ModeMove
+
+// ModeView is a model used by Loom operations.
+type ModeView = wire.ModeView
+
+// ModelCodeRepoRemoveOutput is a model used by Loom operations.
+type ModelCodeRepoRemoveOutput = wire.ModelCodeRepoRemoveOutput
+
 // ModelMemoryGetOutput is a model used by Loom operations.
 type ModelMemoryGetOutput = wire.ModelMemoryGetOutput
 
 // ModelNamespaceGuideGetOutput is a model used by Loom operations.
 type ModelNamespaceGuideGetOutput = wire.ModelNamespaceGuideGetOutput
+
+// NameMatch is a model used by Loom operations.
+type NameMatch = wire.NameMatch
+
+// NameMember is a model used by Loom operations.
+type NameMember = wire.NameMember
+
+// NamesReplaced is a model used by Loom operations.
+type NamesReplaced = wire.NamesReplaced
+
+// NamespaceAccessibleEntry is a model used by Loom operations.
+type NamespaceAccessibleEntry = wire.NamespaceAccessibleEntry
 
 // NamespaceAuditFinding is a model used by Loom operations.
 type NamespaceAuditFinding = wire.NamespaceAuditFinding
@@ -2486,6 +4586,12 @@ type NamespaceCancelRequestInput = wire.NamespaceCancelRequestInput
 // NamespaceCancelRequestOutput is the response from namespace.cancel_request.
 type NamespaceCancelRequestOutput = wire.NamespaceCancelRequestOutput
 
+// NamespaceConfirmOntologyInput is the request to namespace.confirm_ontology.
+type NamespaceConfirmOntologyInput = wire.NamespaceConfirmOntologyInput
+
+// NamespaceConfirmOntologyOutput is the response from namespace.confirm_ontology.
+type NamespaceConfirmOntologyOutput = wire.NamespaceConfirmOntologyOutput
+
 // NamespaceDeleteInput is the request to namespace.delete.
 type NamespaceDeleteInput = wire.NamespaceDeleteInput
 
@@ -2494,6 +4600,12 @@ type NamespaceDeleteOutput = wire.NamespaceDeleteOutput
 
 // NamespaceEntry is a model used by Loom operations.
 type NamespaceEntry = wire.NamespaceEntry
+
+// NamespaceFindingsHistoryInput is the request to namespace.findings_history.
+type NamespaceFindingsHistoryInput = wire.NamespaceFindingsHistoryInput
+
+// NamespaceFindingsHistoryOutput is the response from namespace.findings_history.
+type NamespaceFindingsHistoryOutput = wire.NamespaceFindingsHistoryOutput
 
 // NamespaceGetInput is the request to namespace.get.
 type NamespaceGetInput = wire.NamespaceGetInput
@@ -2519,6 +4631,12 @@ type NamespaceGuideSetInput = wire.NamespaceGuideSetInput
 // NamespaceGuideSetOutput is the response from namespace.guide_set.
 type NamespaceGuideSetOutput = wire.NamespaceGuideSetOutput
 
+// NamespaceHistoryCoverageInput is the request to namespace.history_coverage.
+type NamespaceHistoryCoverageInput = wire.NamespaceHistoryCoverageInput
+
+// NamespaceHistoryCoverageOutput is the response from namespace.history_coverage.
+type NamespaceHistoryCoverageOutput = wire.NamespaceHistoryCoverageOutput
+
 // NamespaceInventoryInput is the request to namespace.inventory.
 type NamespaceInventoryInput = wire.NamespaceInventoryInput
 
@@ -2536,6 +4654,12 @@ type NamespaceLeaveInput = wire.NamespaceLeaveInput
 
 // NamespaceLeaveOutput is the response from namespace.leave.
 type NamespaceLeaveOutput = wire.NamespaceLeaveOutput
+
+// NamespaceListAccessibleInput is the request to namespace.list_accessible.
+type NamespaceListAccessibleInput = wire.NamespaceListAccessibleInput
+
+// NamespaceListAccessibleOutput is the response from namespace.list_accessible.
+type NamespaceListAccessibleOutput = wire.NamespaceListAccessibleOutput
 
 // NamespaceListCategoriesInput is the request to namespace.list_categories.
 type NamespaceListCategoriesInput = wire.NamespaceListCategoriesInput
@@ -2633,6 +4757,18 @@ type NamespaceTaxonomyOutput = wire.NamespaceTaxonomyOutput
 // NamespaceTopEntity is a model used by Loom operations.
 type NamespaceTopEntity = wire.NamespaceTopEntity
 
+// NamespaceTryOntologyInput is the request to namespace.try_ontology.
+type NamespaceTryOntologyInput = wire.NamespaceTryOntologyInput
+
+// NamespaceTryOntologyOutput is the response from namespace.try_ontology.
+type NamespaceTryOntologyOutput = wire.NamespaceTryOntologyOutput
+
+// NamespaceTuneApplyInput is the request to namespace.tune_apply.
+type NamespaceTuneApplyInput = wire.NamespaceTuneApplyInput
+
+// NamespaceTuneApplyOutput is the response from namespace.tune_apply.
+type NamespaceTuneApplyOutput = wire.NamespaceTuneApplyOutput
+
 // NamespaceTuneInput is the request to namespace.tune.
 type NamespaceTuneInput = wire.NamespaceTuneInput
 
@@ -2660,6 +4796,24 @@ type NamespaceWorklistInput = wire.NamespaceWorklistInput
 // NamespaceWorklistOutput is the response from namespace.worklist.
 type NamespaceWorklistOutput = wire.NamespaceWorklistOutput
 
+// NegationWindow is a model used by Loom operations.
+type NegationWindow = wire.NegationWindow
+
+// NextCall is a model used by Loom operations.
+type NextCall = wire.NextCall
+
+// NoLongerCurrent is a model used by Loom operations.
+type NoLongerCurrent = wire.NoLongerCurrent
+
+// NodeCut is a model used by Loom operations.
+type NodeCut = wire.NodeCut
+
+// NotLinked is a model used by Loom operations.
+type NotLinked = wire.NotLinked
+
+// NotLive is a model used by Loom operations.
+type NotLive = wire.NotLive
+
 // ObserveCrystallizeInput is the request to observe.crystallize.
 type ObserveCrystallizeInput = wire.ObserveCrystallizeInput
 
@@ -2672,11 +4826,29 @@ type ObserveRecordInput = wire.ObserveRecordInput
 // ObserveRecordOutput is the response from observe.record.
 type ObserveRecordOutput = wire.ObserveRecordOutput
 
+// OntologyDerivedRule is a model used by Loom operations.
+type OntologyDerivedRule = wire.OntologyDerivedRule
+
+// OntologyDerivedStep is a model used by Loom operations.
+type OntologyDerivedStep = wire.OntologyDerivedStep
+
 // OntologyEntry is a model used by Loom operations.
 type OntologyEntry = wire.OntologyEntry
 
+// OntologyNote is a model used by Loom operations.
+type OntologyNote = wire.OntologyNote
+
+// OntologyRef is a model used by Loom operations.
+type OntologyRef = wire.OntologyRef
+
 // OpCapability is a model used by Loom operations.
 type OpCapability = wire.OpCapability
+
+// OpCount is a model used by Loom operations.
+type OpCount = wire.OpCount
+
+// OpenDraftOut is a model used by Loom operations.
+type OpenDraftOut = wire.OpenDraftOut
 
 // OpsCapabilitiesInput is the request to ops.capabilities.
 type OpsCapabilitiesInput = wire.OpsCapabilitiesInput
@@ -2708,6 +4880,12 @@ type OpsIncidentsInput = wire.OpsIncidentsInput
 // OpsIncidentsOutput is the response from ops.incidents.
 type OpsIncidentsOutput = wire.OpsIncidentsOutput
 
+// OpsNoticeWaiting is a model used by Loom operations.
+type OpsNoticeWaiting = wire.OpsNoticeWaiting
+
+// OpsObjective is a model used by Loom operations.
+type OpsObjective = wire.OpsObjective
+
 // OpsProjectionFailuresListInput is the request to ops.projection_failures.list.
 type OpsProjectionFailuresListInput = wire.OpsProjectionFailuresListInput
 
@@ -2726,17 +4904,203 @@ type OpsProjectionFailuresRetryInput = wire.OpsProjectionFailuresRetryInput
 // OpsProjectionFailuresRetryOutput is the response from ops.projection_failures.retry.
 type OpsProjectionFailuresRetryOutput = wire.OpsProjectionFailuresRetryOutput
 
+// OptOutEntryOut is a model used by Loom operations.
+type OptOutEntryOut = wire.OptOutEntryOut
+
+// Org is a model used by Loom operations.
+type Org = wire.Org
+
+// OrgAdminAddInput is the request to org.admin.add.
+type OrgAdminAddInput = wire.OrgAdminAddInput
+
+// OrgAdminAddOutput is the response from org.admin.add.
+type OrgAdminAddOutput = wire.OrgAdminAddOutput
+
+// OrgAdminChangeInput is a model used by Loom operations.
+type OrgAdminChangeInput = wire.OrgAdminChangeInput
+
+// OrgAdminChangeOutput is a model used by Loom operations.
+type OrgAdminChangeOutput = wire.OrgAdminChangeOutput
+
+// OrgAdminRemoveInput is the request to org.admin.remove.
+type OrgAdminRemoveInput = wire.OrgAdminRemoveInput
+
+// OrgAdminRemoveOutput is the response from org.admin.remove.
+type OrgAdminRemoveOutput = wire.OrgAdminRemoveOutput
+
+// OrgBudget is a model used by Loom operations.
+type OrgBudget = wire.OrgBudget
+
+// OrgClaimed is a model used by Loom operations.
+type OrgClaimed = wire.OrgClaimed
+
+// OrgCreateInput is the request to org.create.
+type OrgCreateInput = wire.OrgCreateInput
+
+// OrgCreateOutput is the response from org.create.
+type OrgCreateOutput = wire.OrgCreateOutput
+
+// OrgDeleteInput is the request to org.delete.
+type OrgDeleteInput = wire.OrgDeleteInput
+
+// OrgDeleteOutput is the response from org.delete.
+type OrgDeleteOutput = wire.OrgDeleteOutput
+
+// OrgDomain is a model used by Loom operations.
+type OrgDomain = wire.OrgDomain
+
+// OrgDomainAddInput is the request to org.domain.add.
+type OrgDomainAddInput = wire.OrgDomainAddInput
+
+// OrgDomainAddOutput is the response from org.domain.add.
+type OrgDomainAddOutput = wire.OrgDomainAddOutput
+
+// OrgDomainListInput is the request to org.domain.list.
+type OrgDomainListInput = wire.OrgDomainListInput
+
+// OrgDomainListOutput is the response from org.domain.list.
+type OrgDomainListOutput = wire.OrgDomainListOutput
+
+// OrgDomainRemoveInput is the request to org.domain.remove.
+type OrgDomainRemoveInput = wire.OrgDomainRemoveInput
+
+// OrgDomainRemoveOutput is the response from org.domain.remove.
+type OrgDomainRemoveOutput = wire.OrgDomainRemoveOutput
+
+// OrgDomainVerifyInput is the request to org.domain.verify.
+type OrgDomainVerifyInput = wire.OrgDomainVerifyInput
+
+// OrgDomainVerifyOutput is the response from org.domain.verify.
+type OrgDomainVerifyOutput = wire.OrgDomainVerifyOutput
+
+// OrgGetInput is the request to org.get.
+type OrgGetInput = wire.OrgGetInput
+
+// OrgGetOutput is the response from org.get.
+type OrgGetOutput = wire.OrgGetOutput
+
+// OrgHTTPResponse is a model used by Loom operations.
+type OrgHTTPResponse = wire.OrgHTTPResponse
+
+// OrgIssuer is a model used by Loom operations.
+type OrgIssuer = wire.OrgIssuer
+
+// OrgIssuersDeleteInput is the request to org.issuers.delete.
+type OrgIssuersDeleteInput = wire.OrgIssuersDeleteInput
+
+// OrgIssuersDeleteOutput is the response from org.issuers.delete.
+type OrgIssuersDeleteOutput = wire.OrgIssuersDeleteOutput
+
+// OrgIssuersGetInput is the request to org.issuers.get.
+type OrgIssuersGetInput = wire.OrgIssuersGetInput
+
+// OrgIssuersGetOutput is the response from org.issuers.get.
+type OrgIssuersGetOutput = wire.OrgIssuersGetOutput
+
+// OrgIssuersOutput is a model used by Loom operations.
+type OrgIssuersOutput = wire.OrgIssuersOutput
+
+// OrgIssuersSetInput is the request to org.issuers.set.
+type OrgIssuersSetInput = wire.OrgIssuersSetInput
+
+// OrgIssuersSetOutput is the response from org.issuers.set.
+type OrgIssuersSetOutput = wire.OrgIssuersSetOutput
+
+// OrgListInput is the request to org.list.
+type OrgListInput = wire.OrgListInput
+
+// OrgListOutput is the response from org.list.
+type OrgListOutput = wire.OrgListOutput
+
+// OrgLiveRow is a model used by Loom operations.
+type OrgLiveRow = wire.OrgLiveRow
+
 // OrgModelCallsInput is the request to org.model_calls.
 type OrgModelCallsInput = wire.OrgModelCallsInput
 
 // OrgModelCallsOutput is the response from org.model_calls.
 type OrgModelCallsOutput = wire.OrgModelCallsOutput
 
+// OrgRetentionInput is the request to org.retention.
+type OrgRetentionInput = wire.OrgRetentionInput
+
+// OrgRetentionOutput is the response from org.retention.
+type OrgRetentionOutput = wire.OrgRetentionOutput
+
+// OrgScimIssueInput is the request to org.scim.issue.
+type OrgScimIssueInput = wire.OrgScimIssueInput
+
+// OrgScimIssueOutput is the response from org.scim.issue.
+type OrgScimIssueOutput = wire.OrgScimIssueOutput
+
+// OrgScimRevokeInput is the request to org.scim.revoke.
+type OrgScimRevokeInput = wire.OrgScimRevokeInput
+
+// OrgScimRevokeOutput is the response from org.scim.revoke.
+type OrgScimRevokeOutput = wire.OrgScimRevokeOutput
+
 // OrgSetModelCallsInput is the request to org.set_model_calls.
 type OrgSetModelCallsInput = wire.OrgSetModelCallsInput
 
 // OrgSetModelCallsOutput is the response from org.set_model_calls.
 type OrgSetModelCallsOutput = wire.OrgSetModelCallsOutput
+
+// OrgSetRetentionInput is the request to org.set_retention.
+type OrgSetRetentionInput = wire.OrgSetRetentionInput
+
+// OrgSetRetentionOutput is the response from org.set_retention.
+type OrgSetRetentionOutput = wire.OrgSetRetentionOutput
+
+// OrgSourceRow is a model used by Loom operations.
+type OrgSourceRow = wire.OrgSourceRow
+
+// OrgSourceTotals is a model used by Loom operations.
+type OrgSourceTotals = wire.OrgSourceTotals
+
+// OrgSsoConnection is a model used by Loom operations.
+type OrgSsoConnection = wire.OrgSsoConnection
+
+// OrgSsoDeleteInput is the request to org.sso.delete.
+type OrgSsoDeleteInput = wire.OrgSsoDeleteInput
+
+// OrgSsoDeleteOutput is the response from org.sso.delete.
+type OrgSsoDeleteOutput = wire.OrgSsoDeleteOutput
+
+// OrgSsoGetInput is the request to org.sso.get.
+type OrgSsoGetInput = wire.OrgSsoGetInput
+
+// OrgSsoGetOutput is the response from org.sso.get.
+type OrgSsoGetOutput = wire.OrgSsoGetOutput
+
+// OrgSsoOutput is a model used by Loom operations.
+type OrgSsoOutput = wire.OrgSsoOutput
+
+// OrgSsoSetInput is the request to org.sso.set.
+type OrgSsoSetInput = wire.OrgSsoSetInput
+
+// OrgSsoSetOutput is the response from org.sso.set.
+type OrgSsoSetOutput = wire.OrgSsoSetOutput
+
+// OrgUpdateInput is the request to org.update.
+type OrgUpdateInput = wire.OrgUpdateInput
+
+// OrgUpdateOutput is the response from org.update.
+type OrgUpdateOutput = wire.OrgUpdateOutput
+
+// OtherClaim is a model used by Loom operations.
+type OtherClaim = wire.OtherClaim
+
+// OutOfDateGap is a model used by Loom operations.
+type OutOfDateGap = wire.OutOfDateGap
+
+// OutOfDateItem is a model used by Loom operations.
+type OutOfDateItem = wire.OutOfDateItem
+
+// OutOfDateSlot is a model used by Loom operations.
+type OutOfDateSlot = wire.OutOfDateSlot
+
+// Outcomes is a model used by Loom operations.
+type Outcomes = wire.Outcomes
 
 // OutlineCommunity is a model used by Loom operations.
 type OutlineCommunity = wire.OutlineCommunity
@@ -2750,6 +5114,15 @@ type OutlineHub = wire.OutlineHub
 // OutlineSession is a model used by Loom operations.
 type OutlineSession = wire.OutlineSession
 
+// Overlap is a model used by Loom operations.
+type Overlap = wire.Overlap
+
+// OverlayChangeWire is a model used by Loom operations.
+type OverlayChangeWire = wire.OverlayChangeWire
+
+// OverlayUnused is a model used by Loom operations.
+type OverlayUnused = wire.OverlayUnused
+
 // OwnerReadsRow is a model used by Loom operations.
 type OwnerReadsRow = wire.OwnerReadsRow
 
@@ -2759,11 +5132,83 @@ type OwnerRowsRow = wire.OwnerRowsRow
 // OwnerUsageRow is a model used by Loom operations.
 type OwnerUsageRow = wire.OwnerUsageRow
 
+// PairEndView is a model used by Loom operations.
+type PairEndView = wire.PairEndView
+
+// PairEvidenceView is a model used by Loom operations.
+type PairEvidenceView = wire.PairEvidenceView
+
+// ParamIn is a model used by Loom operations.
+type ParamIn = wire.ParamIn
+
+// ParamView is a model used by Loom operations.
+type ParamView = wire.ParamView
+
+// PartCheck is a model used by Loom operations.
+type PartCheck = wire.PartCheck
+
+// PartDetail is a model used by Loom operations.
+type PartDetail = wire.PartDetail
+
+// PartIn is a model used by Loom operations.
+type PartIn = wire.PartIn
+
+// PartOut is a model used by Loom operations.
+type PartOut = wire.PartOut
+
+// PartSummary is a model used by Loom operations.
+type PartSummary = wire.PartSummary
+
 // PathEdge is a model used by Loom operations.
 type PathEdge = wire.PathEdge
 
+// PathEntry is a model used by Loom operations.
+type PathEntry = wire.PathEntry
+
+// PathInput is a model used by Loom operations.
+type PathInput = wire.PathInput
+
+// PathMapRule is a model used by Loom operations.
+type PathMapRule = wire.PathMapRule
+
+// PathsHeader is a model used by Loom operations.
+type PathsHeader = wire.PathsHeader
+
+// PendingChange is a model used by Loom operations.
+type PendingChange = wire.PendingChange
+
 // PendingForMeEntry is a model used by Loom operations.
 type PendingForMeEntry = wire.PendingForMeEntry
+
+// PendingItem is a model used by Loom operations.
+type PendingItem = wire.PendingItem
+
+// PersonAlias is a model used by Loom operations.
+type PersonAlias = wire.PersonAlias
+
+// PersonAliasAddInput is the request to person.alias_add.
+type PersonAliasAddInput = wire.PersonAliasAddInput
+
+// PersonAliasAddOutput is the response from person.alias_add.
+type PersonAliasAddOutput = wire.PersonAliasAddOutput
+
+// PersonAliasConfirmInput is the request to person.alias_confirm.
+type PersonAliasConfirmInput = wire.PersonAliasConfirmInput
+
+// PersonAliasConfirmOutput is the response from person.alias_confirm.
+type PersonAliasConfirmOutput = wire.PersonAliasConfirmOutput
+
+// PersonAliasRemoveInput is the request to person.alias_remove.
+type PersonAliasRemoveInput = wire.PersonAliasRemoveInput
+
+// PersonAliasRemoveOutput is the response from person.alias_remove.
+type PersonAliasRemoveOutput = wire.PersonAliasRemoveOutput
+
+// PersonDecisionRef is a model used by Loom operations.
+type PersonDecisionRef = wire.PersonDecisionRef
+
+// PlaceOut is a model used by Loom operations.
+type PlaceOut = wire.PlaceOut
 
 // PolicyCheckInput is the request to policy.check.
 type PolicyCheckInput = wire.PolicyCheckInput
@@ -2804,8 +5249,68 @@ type PolicySetInput = wire.PolicySetInput
 // PolicySetOutput is the response from policy.set.
 type PolicySetOutput = wire.PolicySetOutput
 
+// PostingsState is a model used by Loom operations.
+type PostingsState = wire.PostingsState
+
+// PrBlockDecision is a model used by Loom operations.
+type PrBlockDecision = wire.PrBlockDecision
+
+// PrBlockElsewhere is a model used by Loom operations.
+type PrBlockElsewhere = wire.PrBlockElsewhere
+
+// PrBlockKey is a model used by Loom operations.
+type PrBlockKey = wire.PrBlockKey
+
+// PrBlockNotCurrent is a model used by Loom operations.
+type PrBlockNotCurrent = wire.PrBlockNotCurrent
+
+// PrBlockRemoved is a model used by Loom operations.
+type PrBlockRemoved = wire.PrBlockRemoved
+
+// PrBlockWithheld is a model used by Loom operations.
+type PrBlockWithheld = wire.PrBlockWithheld
+
+// Precision is a model used by Loom operations.
+type Precision = wire.Precision
+
+// PrecisionBucket is a model used by Loom operations.
+type PrecisionBucket = wire.PrecisionBucket
+
+// PreviewBackfill is a model used by Loom operations.
+type PreviewBackfill = wire.PreviewBackfill
+
+// PreviewBlock is a model used by Loom operations.
+type PreviewBlock = wire.PreviewBlock
+
+// PreviewFacet is a model used by Loom operations.
+type PreviewFacet = wire.PreviewFacet
+
+// PreviewItem is a model used by Loom operations.
+type PreviewItem = wire.PreviewItem
+
+// PreviewKey is a model used by Loom operations.
+type PreviewKey = wire.PreviewKey
+
+// PreviewLink is a model used by Loom operations.
+type PreviewLink = wire.PreviewLink
+
+// PreviewMatch is a model used by Loom operations.
+type PreviewMatch = wire.PreviewMatch
+
+// PreviewStrip is a model used by Loom operations.
+type PreviewStrip = wire.PreviewStrip
+
 // Principal is a model used by Loom operations.
 type Principal = wire.Principal
+
+// PrivateSignal is a model used by Loom operations.
+type PrivateSignal = wire.PrivateSignal
+
+// ProbeOut is a model used by Loom operations.
+type ProbeOut = wire.ProbeOut
+
+// ProbeView is a model used by Loom operations.
+type ProbeView = wire.ProbeView
 
 // ProcedureAddInput is the request to procedure.add.
 type ProcedureAddInput = wire.ProcedureAddInput
@@ -2870,6 +5375,9 @@ type ProfileActivityInput = wire.ProfileActivityInput
 // ProfileActivityOutput is the response from profile.activity.
 type ProfileActivityOutput = wire.ProfileActivityOutput
 
+// ProfileAnswer is a model used by Loom operations.
+type ProfileAnswer = wire.ProfileAnswer
+
 // ProfileAppendInput is the request to profile.append.
 type ProfileAppendInput = wire.ProfileAppendInput
 
@@ -2878,6 +5386,9 @@ type ProfileAppendOutput = wire.ProfileAppendOutput
 
 // ProfileMutationOutput is a model used by Loom operations.
 type ProfileMutationOutput = wire.ProfileMutationOutput
+
+// ProfilePreview is a model used by Loom operations.
+type ProfilePreview = wire.ProfilePreview
 
 // ProfileRenderInput is the request to profile.render.
 type ProfileRenderInput = wire.ProfileRenderInput
@@ -2902,9 +5413,6 @@ type ProfileSchemaGetInput = wire.ProfileSchemaGetInput
 
 // ProfileSchemaGetOutput is the response from profile_schema.get.
 type ProfileSchemaGetOutput = wire.ProfileSchemaGetOutput
-
-// ProfileSchemaInput is a model used by Loom operations.
-type ProfileSchemaInput = wire.ProfileSchemaInput
 
 // ProfileSchemaOutput is a model used by Loom operations.
 type ProfileSchemaOutput = wire.ProfileSchemaOutput
@@ -2951,14 +5459,29 @@ type ProjectionFailureRetryRow = wire.ProjectionFailureRetryRow
 // ProjectionFailureRow is a model used by Loom operations.
 type ProjectionFailureRow = wire.ProjectionFailureRow
 
+// PromqlOptions is a model used by Loom operations.
+type PromqlOptions = wire.PromqlOptions
+
 // ProposalAdviceReason is a model used by Loom operations.
 type ProposalAdviceReason = wire.ProposalAdviceReason
 
 // ProposalChecks is a model used by Loom operations.
 type ProposalChecks = wire.ProposalChecks
 
+// ProposalCitationCheck is a model used by Loom operations.
+type ProposalCitationCheck = wire.ProposalCitationCheck
+
 // ProposalPolicy is a model used by Loom operations.
 type ProposalPolicy = wire.ProposalPolicy
+
+// ProposalSource is a model used by Loom operations.
+type ProposalSource = wire.ProposalSource
+
+// ProtectedCounts is a model used by Loom operations.
+type ProtectedCounts = wire.ProtectedCounts
+
+// ProtectedPrefixOut is a model used by Loom operations.
+type ProtectedPrefixOut = wire.ProtectedPrefixOut
 
 // PushConfigureInput is a model used by Loom operations.
 type PushConfigureInput = wire.PushConfigureInput
@@ -2971,6 +5494,12 @@ type PushStatusInput = wire.PushStatusInput
 
 // PushStatusOutput is a model used by Loom operations.
 type PushStatusOutput = wire.PushStatusOutput
+
+// PushedSet is a model used by Loom operations.
+type PushedSet = wire.PushedSet
+
+// QualificationView is a model used by Loom operations.
+type QualificationView = wire.QualificationView
 
 // QueryAggregate is a model used by Loom operations.
 type QueryAggregate = wire.QueryAggregate
@@ -3023,14 +5552,86 @@ type QueryResultColumn = wire.QueryResultColumn
 // QuerySnapshot is a model used by Loom operations.
 type QuerySnapshot = wire.QuerySnapshot
 
+// QuestionAnswer is a model used by Loom operations.
+type QuestionAnswer = wire.QuestionAnswer
+
+// QuestionAnswerInput is the request to question.answer.
+type QuestionAnswerInput = wire.QuestionAnswerInput
+
+// QuestionAnswerOutput is the response from question.answer.
+type QuestionAnswerOutput = wire.QuestionAnswerOutput
+
+// QuestionAskInput is the request to question.ask.
+type QuestionAskInput = wire.QuestionAskInput
+
+// QuestionAskOutput is the response from question.ask.
+type QuestionAskOutput = wire.QuestionAskOutput
+
+// QuestionCount is a model used by Loom operations.
+type QuestionCount = wire.QuestionCount
+
+// QuestionLinks is a model used by Loom operations.
+type QuestionLinks = wire.QuestionLinks
+
+// QuestionOption is a model used by Loom operations.
+type QuestionOption = wire.QuestionOption
+
+// QuestionPrecedent is a model used by Loom operations.
+type QuestionPrecedent = wire.QuestionPrecedent
+
+// QuestionRef is a model used by Loom operations.
+type QuestionRef = wire.QuestionRef
+
+// QuestionSummary is a model used by Loom operations.
+type QuestionSummary = wire.QuestionSummary
+
+// QueueItem is a model used by Loom operations.
+type QueueItem = wire.QueueItem
+
+// QueueQuote is a model used by Loom operations.
+type QueueQuote = wire.QueueQuote
+
+// QueueRow is a model used by Loom operations.
+type QueueRow = wire.QueueRow
+
+// QuoteOut is a model used by Loom operations.
+type QuoteOut = wire.QuoteOut
+
+// Range is a model used by Loom operations.
+type Range = wire.Range
+
+// Ratio is a model used by Loom operations.
+type Ratio = wire.Ratio
+
+// ReResolved is a model used by Loom operations.
+type ReResolved = wire.ReResolved
+
+// ReadTotals is a model used by Loom operations.
+type ReadTotals = wire.ReadTotals
+
 // ReaderPolicy is a model used by Loom operations.
 type ReaderPolicy = wire.ReaderPolicy
+
+// ReadsAsLabel is a model used by Loom operations.
+type ReadsAsLabel = wire.ReadsAsLabel
+
+// ReadsAsTarget is a model used by Loom operations.
+type ReadsAsTarget = wire.ReadsAsTarget
+
+// ReasonCount is a model used by Loom operations.
+type ReasonCount = wire.ReasonCount
 
 // RecallByAgent is a model used by Loom operations.
 type RecallByAgent = wire.RecallByAgent
 
 // RecallTurn is a model used by Loom operations.
 type RecallTurn = wire.RecallTurn
+
+// ReceiptCoverage is a model used by Loom operations.
+type ReceiptCoverage = wire.ReceiptCoverage
+
+// ReceiptRow is a model used by Loom operations.
+type ReceiptRow = wire.ReceiptRow
 
 // RecentMessage is a model used by Loom operations.
 type RecentMessage = wire.RecentMessage
@@ -3041,8 +5642,23 @@ type RecordFieldInput = wire.RecordFieldInput
 // RecordPredicate is a model used by Loom operations.
 type RecordPredicate = wire.RecordPredicate
 
+// ReduceAggregate is a model used by Loom operations.
+type ReduceAggregate = wire.ReduceAggregate
+
+// ReduceOrder is a model used by Loom operations.
+type ReduceOrder = wire.ReduceOrder
+
+// ReducePlan is a model used by Loom operations.
+type ReducePlan = wire.ReducePlan
+
+// ReferenceRule is a model used by Loom operations.
+type ReferenceRule = wire.ReferenceRule
+
 // RefusedFact is a model used by Loom operations.
 type RefusedFact = wire.RefusedFact
+
+// RegistrationWire is a model used by Loom operations.
+type RegistrationWire = wire.RegistrationWire
 
 // RelatedEntity is a model used by Loom operations.
 type RelatedEntity = wire.RelatedEntity
@@ -3050,17 +5666,176 @@ type RelatedEntity = wire.RelatedEntity
 // RelatedGrepEvidence is a model used by Loom operations.
 type RelatedGrepEvidence = wire.RelatedGrepEvidence
 
+// RelationAttribute is a model used by Loom operations.
+type RelationAttribute = wire.RelationAttribute
+
+// RelationAttributeIn is a model used by Loom operations.
+type RelationAttributeIn = wire.RelationAttributeIn
+
+// RemovalEffect is a model used by Loom operations.
+type RemovalEffect = wire.RemovalEffect
+
+// RemovalTarget is a model used by Loom operations.
+type RemovalTarget = wire.RemovalTarget
+
+// RenameCandidate is a model used by Loom operations.
+type RenameCandidate = wire.RenameCandidate
+
+// RenameFile is a model used by Loom operations.
+type RenameFile = wire.RenameFile
+
+// RenameTarget is a model used by Loom operations.
+type RenameTarget = wire.RenameTarget
+
+// RenameUnresolved is a model used by Loom operations.
+type RenameUnresolved = wire.RenameUnresolved
+
+// ReplacedByOut is a model used by Loom operations.
+type ReplacedByOut = wire.ReplacedByOut
+
+// ReplacedMemory is a model used by Loom operations.
+type ReplacedMemory = wire.ReplacedMemory
+
+// ReplacesOut is a model used by Loom operations.
+type ReplacesOut = wire.ReplacesOut
+
+// RepoAnchorTotals is a model used by Loom operations.
+type RepoAnchorTotals = wire.RepoAnchorTotals
+
+// RepoAudienceCounts is a model used by Loom operations.
+type RepoAudienceCounts = wire.RepoAudienceCounts
+
+// RepoAudiencePreview is a model used by Loom operations.
+type RepoAudiencePreview = wire.RepoAudiencePreview
+
+// RepoGroup is a model used by Loom operations.
+type RepoGroup = wire.RepoGroup
+
+// RepoPrecision is a model used by Loom operations.
+type RepoPrecision = wire.RepoPrecision
+
+// RepoRead is a model used by Loom operations.
+type RepoRead = wire.RepoRead
+
 // ReportCoverage is a model used by Loom operations.
 type ReportCoverage = wire.ReportCoverage
 
+// RepositoryDocumentsOut is a model used by Loom operations.
+type RepositoryDocumentsOut = wire.RepositoryDocumentsOut
+
+// Requirement is a model used by Loom operations.
+type Requirement = wire.Requirement
+
+// RequirementRecordInput is the request to requirement.record.
+type RequirementRecordInput = wire.RequirementRecordInput
+
+// RequirementRecordOutput is the response from requirement.record.
+type RequirementRecordOutput = wire.RequirementRecordOutput
+
+// RequirementView is a model used by Loom operations.
+type RequirementView = wire.RequirementView
+
+// RerankLeg is a model used by Loom operations.
+type RerankLeg = wire.RerankLeg
+
+// ResolutionActionWire is a model used by Loom operations.
+type ResolutionActionWire = wire.ResolutionActionWire
+
+// ResolvedGrant is a model used by Loom operations.
+type ResolvedGrant = wire.ResolvedGrant
+
 // ResourceIdentity is a model used by Loom operations.
 type ResourceIdentity = wire.ResourceIdentity
+
+// RestingDocumentOut is a model used by Loom operations.
+type RestingDocumentOut = wire.RestingDocumentOut
+
+// RestsOnOut is a model used by Loom operations.
+type RestsOnOut = wire.RestsOnOut
+
+// RetentionByType is a model used by Loom operations.
+type RetentionByType = wire.RetentionByType
+
+// RetentionValues is a model used by Loom operations.
+type RetentionValues = wire.RetentionValues
+
+// RetirementCount is a model used by Loom operations.
+type RetirementCount = wire.RetirementCount
+
+// ReviewEntry is a model used by Loom operations.
+type ReviewEntry = wire.ReviewEntry
+
+// RevisionView is a model used by Loom operations.
+type RevisionView = wire.RevisionView
+
+// RuleChanges is a model used by Loom operations.
+type RuleChanges = wire.RuleChanges
+
+// RuleInput is a model used by Loom operations.
+type RuleInput = wire.RuleInput
+
+// RuleOut is a model used by Loom operations.
+type RuleOut = wire.RuleOut
+
+// RulePreview is a model used by Loom operations.
+type RulePreview = wire.RulePreview
+
+// RuleSample is a model used by Loom operations.
+type RuleSample = wire.RuleSample
+
+// RuleUnchecked is a model used by Loom operations.
+type RuleUnchecked = wire.RuleUnchecked
+
+// RunActiveInput is the request to run.active.
+type RunActiveInput = wire.RunActiveInput
+
+// RunActiveOutput is the response from run.active.
+type RunActiveOutput = wire.RunActiveOutput
 
 // RunBeginInput is the request to run.begin.
 type RunBeginInput = wire.RunBeginInput
 
 // RunBeginOutput is the response from run.begin.
 type RunBeginOutput = wire.RunBeginOutput
+
+// RunCode is a model used by Loom operations.
+type RunCode = wire.RunCode
+
+// RunCommit is a model used by Loom operations.
+type RunCommit = wire.RunCommit
+
+// RunCompareRevisionsCost is a model used by Loom operations.
+type RunCompareRevisionsCost = wire.RunCompareRevisionsCost
+
+// RunCompareRevisionsInput is the request to run.compare_revisions.
+type RunCompareRevisionsInput = wire.RunCompareRevisionsInput
+
+// RunCompareRevisionsInterval is a model used by Loom operations.
+type RunCompareRevisionsInterval = wire.RunCompareRevisionsInterval
+
+// RunCompareRevisionsOutput is the response from run.compare_revisions.
+type RunCompareRevisionsOutput = wire.RunCompareRevisionsOutput
+
+// RunCompareRevisionsSide is a model used by Loom operations.
+type RunCompareRevisionsSide = wire.RunCompareRevisionsSide
+
+// RunCompareRevisionsSideValues is a model used by Loom operations.
+type RunCompareRevisionsSideValues = wire.RunCompareRevisionsSideValues
+
+// RunCompareRevisionsSuite is a model used by Loom operations.
+type RunCompareRevisionsSuite = wire.RunCompareRevisionsSuite
+
+// RunCompareRevisionsSuiteCounts is a model used by Loom operations.
+type RunCompareRevisionsSuiteCounts = wire.RunCompareRevisionsSuiteCounts
+
+// RunCompareRevisionsTaskSet is a model used by Loom operations.
+type RunCompareRevisionsTaskSet = wire.RunCompareRevisionsTaskSet
+
+// RunCompareRevisionsValue is a model used by Loom operations.
+type RunCompareRevisionsValue = wire.RunCompareRevisionsValue
+
+// RunCompareRevisionsValues is a model used by Loom operations.
+type RunCompareRevisionsValues = wire.RunCompareRevisionsValues
 
 // RunCompleteInput is the request to run.complete.
 type RunCompleteInput = wire.RunCompleteInput
@@ -3083,11 +5858,29 @@ type RunGradeOutput = wire.RunGradeOutput
 // RunGradeProposal is a model used by Loom operations.
 type RunGradeProposal = wire.RunGradeProposal
 
+// RunIntentInput is the request to run.intent.
+type RunIntentInput = wire.RunIntentInput
+
+// RunIntentOutput is the response from run.intent.
+type RunIntentOutput = wire.RunIntentOutput
+
 // RunListInput is the request to run.list.
 type RunListInput = wire.RunListInput
 
 // RunListOutput is the response from run.list.
 type RunListOutput = wire.RunListOutput
+
+// RunPending is a model used by Loom operations.
+type RunPending = wire.RunPending
+
+// RunPr is a model used by Loom operations.
+type RunPr = wire.RunPr
+
+// RunProgressInput is the request to run.progress.
+type RunProgressInput = wire.RunProgressInput
+
+// RunProgressOutput is the response from run.progress.
+type RunProgressOutput = wire.RunProgressOutput
 
 // RunReflection is a model used by Loom operations.
 type RunReflection = wire.RunReflection
@@ -3098,11 +5891,20 @@ type RunRelianceInput = wire.RunRelianceInput
 // RunRelianceItem is a model used by Loom operations.
 type RunRelianceItem = wire.RunRelianceItem
 
+// RunRelianceNow is a model used by Loom operations.
+type RunRelianceNow = wire.RunRelianceNow
+
 // RunRelianceOutput is the response from run.reliance.
 type RunRelianceOutput = wire.RunRelianceOutput
 
+// RunReliancePassage is a model used by Loom operations.
+type RunReliancePassage = wire.RunReliancePassage
+
 // RunRelianceRevision is a model used by Loom operations.
 type RunRelianceRevision = wire.RunRelianceRevision
+
+// RunRelianceServed is a model used by Loom operations.
+type RunRelianceServed = wire.RunRelianceServed
 
 // RunRetractCreditInput is the request to run.retract_credit.
 type RunRetractCreditInput = wire.RunRetractCreditInput
@@ -3110,17 +5912,110 @@ type RunRetractCreditInput = wire.RunRetractCreditInput
 // RunRetractCreditOutput is the response from run.retract_credit.
 type RunRetractCreditOutput = wire.RunRetractCreditOutput
 
+// RunRevisionRunsFlag is a model used by Loom operations.
+type RunRevisionRunsFlag = wire.RunRevisionRunsFlag
+
+// RunRevisionRunsInput is the request to run.revision_runs.
+type RunRevisionRunsInput = wire.RunRevisionRunsInput
+
+// RunRevisionRunsListedRun is a model used by Loom operations.
+type RunRevisionRunsListedRun = wire.RunRevisionRunsListedRun
+
+// RunRevisionRunsOutput is the response from run.revision_runs.
+type RunRevisionRunsOutput = wire.RunRevisionRunsOutput
+
+// RunRevisionRunsReport is a model used by Loom operations.
+type RunRevisionRunsReport = wire.RunRevisionRunsReport
+
+// RunRevisionRunsReports is a model used by Loom operations.
+type RunRevisionRunsReports = wire.RunRevisionRunsReports
+
+// RunRevisionRunsRevision is a model used by Loom operations.
+type RunRevisionRunsRevision = wire.RunRevisionRunsRevision
+
 // RunRow is a model used by Loom operations.
 type RunRow = wire.RunRow
 
+// RunStateView is a model used by Loom operations.
+type RunStateView = wire.RunStateView
+
+// RunSummary is a model used by Loom operations.
+type RunSummary = wire.RunSummary
+
+// RungChoice is a model used by Loom operations.
+type RungChoice = wire.RungChoice
+
+// RungView is a model used by Loom operations.
+type RungView = wire.RungView
+
+// SQLAccessGrant is a model used by Loom operations.
+type SQLAccessGrant = wire.SQLAccessGrant
+
 // SavedMessageHit is a model used by Loom operations.
 type SavedMessageHit = wire.SavedMessageHit
+
+// SchemaCheckCounts is a model used by Loom operations.
+type SchemaCheckCounts = wire.SchemaCheckCounts
+
+// SchemaCheckFinding is a model used by Loom operations.
+type SchemaCheckFinding = wire.SchemaCheckFinding
+
+// SchemaCheckGetInput is a model used by Loom operations.
+type SchemaCheckGetInput = wire.SchemaCheckGetInput
+
+// SchemaCheckGetOutput is a model used by Loom operations.
+type SchemaCheckGetOutput = wire.SchemaCheckGetOutput
+
+// SchemaCheckItem is a model used by Loom operations.
+type SchemaCheckItem = wire.SchemaCheckItem
+
+// SchemaCheckLastResult is a model used by Loom operations.
+type SchemaCheckLastResult = wire.SchemaCheckLastResult
+
+// SchemaCheckListInput is a model used by Loom operations.
+type SchemaCheckListInput = wire.SchemaCheckListInput
+
+// SchemaCheckListOutput is a model used by Loom operations.
+type SchemaCheckListOutput = wire.SchemaCheckListOutput
+
+// SchemaCheckObject is a model used by Loom operations.
+type SchemaCheckObject = wire.SchemaCheckObject
+
+// SchemaCheckResult is a model used by Loom operations.
+type SchemaCheckResult = wire.SchemaCheckResult
+
+// SchemaCheckRunInput is a model used by Loom operations.
+type SchemaCheckRunInput = wire.SchemaCheckRunInput
+
+// SchemaCheckRunOutput is a model used by Loom operations.
+type SchemaCheckRunOutput = wire.SchemaCheckRunOutput
+
+// SchemaCheckSetInput is a model used by Loom operations.
+type SchemaCheckSetInput = wire.SchemaCheckSetInput
+
+// SchemaCheckSetOutput is a model used by Loom operations.
+type SchemaCheckSetOutput = wire.SchemaCheckSetOutput
+
+// SchemaCheckSummary is a model used by Loom operations.
+type SchemaCheckSummary = wire.SchemaCheckSummary
 
 // SchemaFieldInput is a model used by Loom operations.
 type SchemaFieldInput = wire.SchemaFieldInput
 
 // SchemaFieldOutput is a model used by Loom operations.
 type SchemaFieldOutput = wire.SchemaFieldOutput
+
+// SchemaLinkInput is a model used by Loom operations.
+type SchemaLinkInput = wire.SchemaLinkInput
+
+// ScopeStatus is a model used by Loom operations.
+type ScopeStatus = wire.ScopeStatus
+
+// ScopeWarning is a model used by Loom operations.
+type ScopeWarning = wire.ScopeWarning
+
+// ScopedEnded is a model used by Loom operations.
+type ScopedEnded = wire.ScopedEnded
 
 // WireSearchHit is a model used by Loom operations.
 type WireSearchHit = wire.SearchHit
@@ -3137,6 +6032,12 @@ type SearchQueryInput = wire.SearchQueryInput
 // SearchQueryOutput is the response from search.query.
 type SearchQueryOutput = wire.SearchQueryOutput
 
+// SearchSection is a model used by Loom operations.
+type SearchSection = wire.SearchSection
+
+// SearchSectionHit is a model used by Loom operations.
+type SearchSectionHit = wire.SearchSectionHit
+
 // SearchTraceHit is a model used by Loom operations.
 type SearchTraceHit = wire.SearchTraceHit
 
@@ -3148,6 +6049,30 @@ type SearchTraceLogOutput = wire.SearchTraceLogOutput
 
 // SearchTraceLogRow is a model used by Loom operations.
 type SearchTraceLogRow = wire.SearchTraceLogRow
+
+// SectionEstimate is a model used by Loom operations.
+type SectionEstimate = wire.SectionEstimate
+
+// SectionRule is a model used by Loom operations.
+type SectionRule = wire.SectionRule
+
+// SeenDecision is a model used by Loom operations.
+type SeenDecision = wire.SeenDecision
+
+// SeenSource is a model used by Loom operations.
+type SeenSource = wire.SeenSource
+
+// ServedMemory is a model used by Loom operations.
+type ServedMemory = wire.ServedMemory
+
+// ServedTo is a model used by Loom operations.
+type ServedTo = wire.ServedTo
+
+// SessionBriefCloseInput is the request to session.brief_close.
+type SessionBriefCloseInput = wire.SessionBriefCloseInput
+
+// SessionBriefCloseOutput is the response from session.brief_close.
+type SessionBriefCloseOutput = wire.SessionBriefCloseOutput
 
 // SessionBriefDeleteInput is the request to session.brief_delete.
 type SessionBriefDeleteInput = wire.SessionBriefDeleteInput
@@ -3179,6 +6104,45 @@ type SessionBriefStats = wire.SessionBriefStats
 // SessionBriefSummary is a model used by Loom operations.
 type SessionBriefSummary = wire.SessionBriefSummary
 
+// SessionCost is a model used by Loom operations.
+type SessionCost = wire.SessionCost
+
+// SessionListInput is the request to session.list.
+type SessionListInput = wire.SessionListInput
+
+// SessionListOutput is the response from session.list.
+type SessionListOutput = wire.SessionListOutput
+
+// SessionListRow is a model used by Loom operations.
+type SessionListRow = wire.SessionListRow
+
+// SessionReceiptInput is the request to session.receipt.
+type SessionReceiptInput = wire.SessionReceiptInput
+
+// SessionReceiptOutput is the response from session.receipt.
+type SessionReceiptOutput = wire.SessionReceiptOutput
+
+// SessionRow is a model used by Loom operations.
+type SessionRow = wire.SessionRow
+
+// SessionTurn is a model used by Loom operations.
+type SessionTurn = wire.SessionTurn
+
+// SetAside is a model used by Loom operations.
+type SetAside = wire.SetAside
+
+// SetAsideRow is a model used by Loom operations.
+type SetAsideRow = wire.SetAsideRow
+
+// SettledNote is a model used by Loom operations.
+type SettledNote = wire.SettledNote
+
+// SettledRow is a model used by Loom operations.
+type SettledRow = wire.SettledRow
+
+// Silent is a model used by Loom operations.
+type Silent = wire.Silent
+
 // SkillBinding is a model used by Loom operations.
 type SkillBinding = wire.SkillBinding
 
@@ -3203,11 +6167,35 @@ type SkillDeleteInput = wire.SkillDeleteInput
 // SkillDeleteOutput is the response from skill.delete.
 type SkillDeleteOutput = wire.SkillDeleteOutput
 
+// SkillDraftEvidence is a model used by Loom operations.
+type SkillDraftEvidence = wire.SkillDraftEvidence
+
+// SkillEvidence is a model used by Loom operations.
+type SkillEvidence = wire.SkillEvidence
+
+// SkillEvidenceEntry is a model used by Loom operations.
+type SkillEvidenceEntry = wire.SkillEvidenceEntry
+
+// SkillFetchSubject is a model used by Loom operations.
+type SkillFetchSubject = wire.SkillFetchSubject
+
+// SkillFetches is a model used by Loom operations.
+type SkillFetches = wire.SkillFetches
+
 // SkillFile is a model used by Loom operations.
 type SkillFile = wire.SkillFile
 
 // SkillFileEntry is a model used by Loom operations.
 type SkillFileEntry = wire.SkillFileEntry
+
+// SkillForkInput is the request to skill.fork.
+type SkillForkInput = wire.SkillForkInput
+
+// SkillForkOutput is the response from skill.fork.
+type SkillForkOutput = wire.SkillForkOutput
+
+// SkillForkedFrom is a model used by Loom operations.
+type SkillForkedFrom = wire.SkillForkedFrom
 
 // SkillGetInput is the request to skill.get.
 type SkillGetInput = wire.SkillGetInput
@@ -3223,6 +6211,9 @@ type SkillListInput = wire.SkillListInput
 
 // SkillListOutput is the response from skill.list.
 type SkillListOutput = wire.SkillListOutput
+
+// SkillMemoryRef is a model used by Loom operations.
+type SkillMemoryRef = wire.SkillMemoryRef
 
 // SkillNote is a model used by Loom operations.
 type SkillNote = wire.SkillNote
@@ -3248,6 +6239,18 @@ type SkillSaveOutput = wire.SkillSaveOutput
 // SkillSource is a model used by Loom operations.
 type SkillSource = wire.SkillSource
 
+// SkillUsage is a model used by Loom operations.
+type SkillUsage = wire.SkillUsage
+
+// SkillUsageInput is the request to skill.usage.
+type SkillUsageInput = wire.SkillUsageInput
+
+// SkillUsageOutput is the response from skill.usage.
+type SkillUsageOutput = wire.SkillUsageOutput
+
+// SkippedEntry is a model used by Loom operations.
+type SkippedEntry = wire.SkippedEntry
+
 // SnapshotAuditRow is a model used by Loom operations.
 type SnapshotAuditRow = wire.SnapshotAuditRow
 
@@ -3260,14 +6263,101 @@ type SnapshotMemoryRow = wire.SnapshotMemoryRow
 // SnapshotTypeRow is a model used by Loom operations.
 type SnapshotTypeRow = wire.SnapshotTypeRow
 
+// SourceCardSummary is a model used by Loom operations.
+type SourceCardSummary = wire.SourceCardSummary
+
+// SourceCoverage is a model used by Loom operations.
+type SourceCoverage = wire.SourceCoverage
+
+// SourceDecisions is a model used by Loom operations.
+type SourceDecisions = wire.SourceDecisions
+
+// SourceExtractor is a model used by Loom operations.
+type SourceExtractor = wire.SourceExtractor
+
 // SourceJobs is a model used by Loom operations.
 type SourceJobs = wire.SourceJobs
+
+// SourceListOrgInput is a model used by Loom operations.
+type SourceListOrgInput = wire.SourceListOrgInput
+
+// SourceListOrgOutput is a model used by Loom operations.
+type SourceListOrgOutput = wire.SourceListOrgOutput
+
+// SourceNote is a model used by Loom operations.
+type SourceNote = wire.SourceNote
+
+// SourceProfile is a model used by Loom operations.
+type SourceProfile = wire.SourceProfile
 
 // SourceRef is a model used by Loom operations.
 type SourceRef = wire.SourceRef
 
+// SourceRetentionInput is a model used by Loom operations.
+type SourceRetentionInput = wire.SourceRetentionInput
+
+// SourceRetirements is a model used by Loom operations.
+type SourceRetirements = wire.SourceRetirements
+
+// SourceWithoutReader is a model used by Loom operations.
+type SourceWithoutReader = wire.SourceWithoutReader
+
+// SpeakerCodeRow is a model used by Loom operations.
+type SpeakerCodeRow = wire.SpeakerCodeRow
+
+// SpeakerHeld is a model used by Loom operations.
+type SpeakerHeld = wire.SpeakerHeld
+
+// SpeakerIdentifiersInput is a model used by Loom operations.
+type SpeakerIdentifiersInput = wire.SpeakerIdentifiersInput
+
+// SpeakerMatchedID is a model used by Loom operations.
+type SpeakerMatchedID = wire.SpeakerMatchedID
+
+// SpeakerMirrorLine is a model used by Loom operations.
+type SpeakerMirrorLine = wire.SpeakerMirrorLine
+
+// SpeakerNameSuggestion is a model used by Loom operations.
+type SpeakerNameSuggestion = wire.SpeakerNameSuggestion
+
+// SpeakerNamingDecision is a model used by Loom operations.
+type SpeakerNamingDecision = wire.SpeakerNamingDecision
+
+// SpeakerPreviewDocument is a model used by Loom operations.
+type SpeakerPreviewDocument = wire.SpeakerPreviewDocument
+
+// SpeakerPreviewNamespace is a model used by Loom operations.
+type SpeakerPreviewNamespace = wire.SpeakerPreviewNamespace
+
+// SpeakerQuotingDecision is a model used by Loom operations.
+type SpeakerQuotingDecision = wire.SpeakerQuotingDecision
+
+// SpeakerReceiptID is a model used by Loom operations.
+type SpeakerReceiptID = wire.SpeakerReceiptID
+
+// SpeakerReceiptMirror is a model used by Loom operations.
+type SpeakerReceiptMirror = wire.SpeakerReceiptMirror
+
+// SpeakerResolved is a model used by Loom operations.
+type SpeakerResolved = wire.SpeakerResolved
+
+// SpeakerSuggestionSource is a model used by Loom operations.
+type SpeakerSuggestionSource = wire.SpeakerSuggestionSource
+
+// SpeakerTitle is a model used by Loom operations.
+type SpeakerTitle = wire.SpeakerTitle
+
+// SpeakerUnchecked is a model used by Loom operations.
+type SpeakerUnchecked = wire.SpeakerUnchecked
+
 // StackEntry is a model used by Loom operations.
 type StackEntry = wire.StackEntry
+
+// StackSignatureFacet is a model used by Loom operations.
+type StackSignatureFacet = wire.StackSignatureFacet
+
+// StatusSet is a model used by Loom operations.
+type StatusSet = wire.StatusSet
 
 // StewardshipAssignInput is the request to stewardship.assign.
 type StewardshipAssignInput = wire.StewardshipAssignInput
@@ -3305,6 +6395,42 @@ type StewardshipReviewOutput = wire.StewardshipReviewOutput
 // StewardshipReviewRow is a model used by Loom operations.
 type StewardshipReviewRow = wire.StewardshipReviewRow
 
+// StillHeld is a model used by Loom operations.
+type StillHeld = wire.StillHeld
+
+// StoreCheck is a model used by Loom operations.
+type StoreCheck = wire.StoreCheck
+
+// StoredFindingCode is a model used by Loom operations.
+type StoredFindingCode = wire.StoredFindingCode
+
+// StoredFindingDay is a model used by Loom operations.
+type StoredFindingDay = wire.StoredFindingDay
+
+// StreamPlan is a model used by Loom operations.
+type StreamPlan = wire.StreamPlan
+
+// SuccessorRef is a model used by Loom operations.
+type SuccessorRef = wire.SuccessorRef
+
+// SuggestChangeInput is a model used by Loom operations.
+type SuggestChangeInput = wire.SuggestChangeInput
+
+// SuggestChangeOutput is a model used by Loom operations.
+type SuggestChangeOutput = wire.SuggestChangeOutput
+
+// SuggestedPair is a model used by Loom operations.
+type SuggestedPair = wire.SuggestedPair
+
+// Suggestion is a model used by Loom operations.
+type Suggestion = wire.Suggestion
+
+// SuggestionDecided is a model used by Loom operations.
+type SuggestionDecided = wire.SuggestionDecided
+
+// SuggestionEdge is a model used by Loom operations.
+type SuggestionEdge = wire.SuggestionEdge
+
 // SuiteCase is a model used by Loom operations.
 type SuiteCase = wire.SuiteCase
 
@@ -3326,11 +6452,26 @@ type SuiteHead = wire.SuiteHead
 // SuiteOrigin is a model used by Loom operations.
 type SuiteOrigin = wire.SuiteOrigin
 
+// SuitePin is a model used by Loom operations.
+type SuitePin = wire.SuitePin
+
+// SupersedeSkipped is a model used by Loom operations.
+type SupersedeSkipped = wire.SupersedeSkipped
+
+// SuppressionEntryOut is a model used by Loom operations.
+type SuppressionEntryOut = wire.SuppressionEntryOut
+
+// SuppressionIdentifierCounts is a model used by Loom operations.
+type SuppressionIdentifierCounts = wire.SuppressionIdentifierCounts
+
 // SyncedFrom is a model used by Loom operations.
 type SyncedFrom = wire.SyncedFrom
 
 // SynthesizeCalculation is a model used by Loom operations.
 type SynthesizeCalculation = wire.SynthesizeCalculation
+
+// TargetCoverage is a model used by Loom operations.
+type TargetCoverage = wire.TargetCoverage
 
 // TaskAcceptInput is the request to task.accept.
 type TaskAcceptInput = wire.TaskAcceptInput
@@ -3482,6 +6623,48 @@ type TaxonomyCommunity = wire.TaxonomyCommunity
 // TaxonomyEntry is a model used by Loom operations.
 type TaxonomyEntry = wire.TaxonomyEntry
 
+// TemplateGeneration is a model used by Loom operations.
+type TemplateGeneration = wire.TemplateGeneration
+
+// TemplateReadiness is a model used by Loom operations.
+type TemplateReadiness = wire.TemplateReadiness
+
+// TemplateRule is a model used by Loom operations.
+type TemplateRule = wire.TemplateRule
+
+// TermsInput is a model used by Loom operations.
+type TermsInput = wire.TermsInput
+
+// TermsView is a model used by Loom operations.
+type TermsView = wire.TermsView
+
+// TestedHypothesis is a model used by Loom operations.
+type TestedHypothesis = wire.TestedHypothesis
+
+// TextOwner is a model used by Loom operations.
+type TextOwner = wire.TextOwner
+
+// TextRange is a model used by Loom operations.
+type TextRange = wire.TextRange
+
+// TieRule is a model used by Loom operations.
+type TieRule = wire.TieRule
+
+// TierFilter is a model used by Loom operations.
+type TierFilter = wire.TierFilter
+
+// TimelineStep is a model used by Loom operations.
+type TimelineStep = wire.TimelineStep
+
+// TitleTagRule is a model used by Loom operations.
+type TitleTagRule = wire.TitleTagRule
+
+// TopPath is a model used by Loom operations.
+type TopPath = wire.TopPath
+
+// TouchedSet is a model used by Loom operations.
+type TouchedSet = wire.TouchedSet
+
 // TrackerAnswerInput is the request to tracker.answer.
 type TrackerAnswerInput = wire.TrackerAnswerInput
 
@@ -3584,6 +6767,12 @@ type TrackerSourceRotateInput = wire.TrackerSourceRotateInput
 // TrackerSourceRotateOutput is the response from tracker.source.rotate.
 type TrackerSourceRotateOutput = wire.TrackerSourceRotateOutput
 
+// TrackerSourceSetAudienceInput is the request to tracker.source.set_audience.
+type TrackerSourceSetAudienceInput = wire.TrackerSourceSetAudienceInput
+
+// TrackerSourceSetAudienceOutput is the response from tracker.source.set_audience.
+type TrackerSourceSetAudienceOutput = wire.TrackerSourceSetAudienceOutput
+
 // TrackerSourceSetMappingInput is the request to tracker.source.set_mapping.
 type TrackerSourceSetMappingInput = wire.TrackerSourceSetMappingInput
 
@@ -3596,17 +6785,71 @@ type TrackerTestSignalInput = wire.TrackerTestSignalInput
 // TrackerTestSignalOutput is the response from tracker.test_signal.
 type TrackerTestSignalOutput = wire.TrackerTestSignalOutput
 
+// TranscribedByOut is a model used by Loom operations.
+type TranscribedByOut = wire.TranscribedByOut
+
+// Transfer is a model used by Loom operations.
+type Transfer = wire.Transfer
+
+// TransferDeleteInput is a model used by Loom operations.
+type TransferDeleteInput = wire.TransferDeleteInput
+
+// TransferGetInput is a model used by Loom operations.
+type TransferGetInput = wire.TransferGetInput
+
+// TransferHTTPResponse is a model used by Loom operations.
+type TransferHTTPResponse = wire.TransferHTTPResponse
+
+// TransferListInput is a model used by Loom operations.
+type TransferListInput = wire.TransferListInput
+
+// TransferListOutput is a model used by Loom operations.
+type TransferListOutput = wire.TransferListOutput
+
 // TraversalNode is a model used by Loom operations.
 type TraversalNode = wire.TraversalNode
 
+// TriedEntry is a model used by Loom operations.
+type TriedEntry = wire.TriedEntry
+
+// TrunkChange is a model used by Loom operations.
+type TrunkChange = wire.TrunkChange
+
+// TrustEntry is a model used by Loom operations.
+type TrustEntry = wire.TrustEntry
+
+// TryEntry is a model used by Loom operations.
+type TryEntry = wire.TryEntry
+
+// TryPreview is a model used by Loom operations.
+type TryPreview = wire.TryPreview
+
 // TuneApply is a model used by Loom operations.
 type TuneApply = wire.TuneApply
+
+// TuneApplyProposal is a model used by Loom operations.
+type TuneApplyProposal = wire.TuneApplyProposal
+
+// TuneApplyResult is a model used by Loom operations.
+type TuneApplyResult = wire.TuneApplyResult
+
+// TuneCodeSkip is a model used by Loom operations.
+type TuneCodeSkip = wire.TuneCodeSkip
+
+// TuneCodeSymbol is a model used by Loom operations.
+type TuneCodeSymbol = wire.TuneCodeSymbol
 
 // TuneEvidence is a model used by Loom operations.
 type TuneEvidence = wire.TuneEvidence
 
 // TuneProposal is a model used by Loom operations.
 type TuneProposal = wire.TuneProposal
+
+// TuneUndo is a model used by Loom operations.
+type TuneUndo = wire.TuneUndo
+
+// Turn is a model used by Loom operations.
+type Turn = wire.Turn
 
 // TurnUsage is a model used by Loom operations.
 type TurnUsage = wire.TurnUsage
@@ -3617,14 +6860,143 @@ type UIVitalsInput = wire.UIVitalsInput
 // UIVitalsOutput is the response from ui.vitals.
 type UIVitalsOutput = wire.UIVitalsOutput
 
+// UnresolvedGroup is a model used by Loom operations.
+type UnresolvedGroup = wire.UnresolvedGroup
+
+// UpgradeSeparated is a model used by Loom operations.
+type UpgradeSeparated = wire.UpgradeSeparated
+
+// UpstreamCause is a model used by Loom operations.
+type UpstreamCause = wire.UpstreamCause
+
+// UpstreamChange is a model used by Loom operations.
+type UpstreamChange = wire.UpstreamChange
+
+// UpstreamFlag is a model used by Loom operations.
+type UpstreamFlag = wire.UpstreamFlag
+
+// UsageLaw is a model used by Loom operations.
+type UsageLaw = wire.UsageLaw
+
+// UsageLines is a model used by Loom operations.
+type UsageLines = wire.UsageLines
+
+// UsageMonthInput is the request to usage.month.
+type UsageMonthInput = wire.UsageMonthInput
+
+// UsageMonthOutput is the response from usage.month.
+type UsageMonthOutput = wire.UsageMonthOutput
+
+// UsageOrg is a model used by Loom operations.
+type UsageOrg = wire.UsageOrg
+
 // UsageRung is a model used by Loom operations.
 type UsageRung = wire.UsageRung
+
+// UseGuidance is a model used by Loom operations.
+type UseGuidance = wire.UseGuidance
+
+// UserCorrectionEvent is a model used by Loom operations.
+type UserCorrectionEvent = wire.UserCorrectionEvent
+
+// UserCorrectionOffer is a model used by Loom operations.
+type UserCorrectionOffer = wire.UserCorrectionOffer
+
+// UserCorrectionRate is a model used by Loom operations.
+type UserCorrectionRate = wire.UserCorrectionRate
+
+// UserCorrectionSession is a model used by Loom operations.
+type UserCorrectionSession = wire.UserCorrectionSession
+
+// UserCorrectionWeek is a model used by Loom operations.
+type UserCorrectionWeek = wire.UserCorrectionWeek
+
+// UserCorrectionsAcceptInput is a model used by Loom operations.
+type UserCorrectionsAcceptInput = wire.UserCorrectionsAcceptInput
+
+// UserCorrectionsAcceptOutput is a model used by Loom operations.
+type UserCorrectionsAcceptOutput = wire.UserCorrectionsAcceptOutput
+
+// UserCorrectionsDeclineInput is a model used by Loom operations.
+type UserCorrectionsDeclineInput = wire.UserCorrectionsDeclineInput
+
+// UserCorrectionsDeclineOutput is a model used by Loom operations.
+type UserCorrectionsDeclineOutput = wire.UserCorrectionsDeclineOutput
+
+// UserCorrectionsDismissInput is a model used by Loom operations.
+type UserCorrectionsDismissInput = wire.UserCorrectionsDismissInput
+
+// UserCorrectionsDismissOutput is a model used by Loom operations.
+type UserCorrectionsDismissOutput = wire.UserCorrectionsDismissOutput
+
+// UserCorrectionsListInput is a model used by Loom operations.
+type UserCorrectionsListInput = wire.UserCorrectionsListInput
+
+// UserCorrectionsListOutput is a model used by Loom operations.
+type UserCorrectionsListOutput = wire.UserCorrectionsListOutput
+
+// UserCorrectionsUndeclineInput is a model used by Loom operations.
+type UserCorrectionsUndeclineInput = wire.UserCorrectionsUndeclineInput
+
+// UserCorrectionsUndeclineOutput is a model used by Loom operations.
+type UserCorrectionsUndeclineOutput = wire.UserCorrectionsUndeclineOutput
 
 // UserNamespaceGrant is a model used by Loom operations.
 type UserNamespaceGrant = wire.UserNamespaceGrant
 
 // UserSummary is a model used by Loom operations.
 type UserSummary = wire.UserSummary
+
+// ValidBasis is a model used by Loom operations.
+type ValidBasis = wire.ValidBasis
+
+// Validity is a model used by Loom operations.
+type Validity = wire.Validity
+
+// VectorCopyStatus is a model used by Loom operations.
+type VectorCopyStatus = wire.VectorCopyStatus
+
+// VectorIndexSkip is a model used by Loom operations.
+type VectorIndexSkip = wire.VectorIndexSkip
+
+// VectorIvfStatus is a model used by Loom operations.
+type VectorIvfStatus = wire.VectorIvfStatus
+
+// VectorLeg is a model used by Loom operations.
+type VectorLeg = wire.VectorLeg
+
+// VectorSearchSetInput is a model used by Loom operations.
+type VectorSearchSetInput = wire.VectorSearchSetInput
+
+// VectorSearchSetOutput is a model used by Loom operations.
+type VectorSearchSetOutput = wire.VectorSearchSetOutput
+
+// VectorSearchStatusInput is a model used by Loom operations.
+type VectorSearchStatusInput = wire.VectorSearchStatusInput
+
+// VectorSearchStatusOutput is a model used by Loom operations.
+type VectorSearchStatusOutput = wire.VectorSearchStatusOutput
+
+// VisibleTo is a model used by Loom operations.
+type VisibleTo = wire.VisibleTo
+
+// VocabularyDelivery is a model used by Loom operations.
+type VocabularyDelivery = wire.VocabularyDelivery
+
+// VocabularyKey is a model used by Loom operations.
+type VocabularyKey = wire.VocabularyKey
+
+// VocabularyManifest is a model used by Loom operations.
+type VocabularyManifest = wire.VocabularyManifest
+
+// VocabularyManifestEntry is a model used by Loom operations.
+type VocabularyManifestEntry = wire.VocabularyManifestEntry
+
+// WaitingErasure is a model used by Loom operations.
+type WaitingErasure = wire.WaitingErasure
+
+// WaitingOnHold is a model used by Loom operations.
+type WaitingOnHold = wire.WaitingOnHold
 
 // WebhookDeliveriesInput is the request to webhook.deliveries.
 type WebhookDeliveriesInput = wire.WebhookDeliveriesInput
@@ -3656,6 +7028,12 @@ type WebhookRemoveInput = wire.WebhookRemoveInput
 // WebhookRemoveOutput is the response from webhook.remove.
 type WebhookRemoveOutput = wire.WebhookRemoveOutput
 
+// WhyPr is a model used by Loom operations.
+type WhyPr = wire.WhyPr
+
+// WordView is a model used by Loom operations.
+type WordView = wire.WordView
+
 // WorkerAccountChoice is a model used by Loom operations.
 type WorkerAccountChoice = wire.WorkerAccountChoice
 
@@ -3670,6 +7048,18 @@ type WorkerApproveInput = wire.WorkerApproveInput
 
 // WorkerApproveOutput is a model used by Loom operations.
 type WorkerApproveOutput = wire.WorkerApproveOutput
+
+// WorkerCapabilitiesInput is a model used by Loom operations.
+type WorkerCapabilitiesInput = wire.WorkerCapabilitiesInput
+
+// WorkerCapabilitiesOutput is a model used by Loom operations.
+type WorkerCapabilitiesOutput = wire.WorkerCapabilitiesOutput
+
+// WorkerDisconnectInput is a model used by Loom operations.
+type WorkerDisconnectInput = wire.WorkerDisconnectInput
+
+// WorkerDisconnectOutput is a model used by Loom operations.
+type WorkerDisconnectOutput = wire.WorkerDisconnectOutput
 
 // WorkerEnrollInput is a model used by Loom operations.
 type WorkerEnrollInput = wire.WorkerEnrollInput
@@ -3698,17 +7088,32 @@ type WorkerProfileChoice = wire.WorkerProfileChoice
 // WorkerProfileCursor is a model used by Loom operations.
 type WorkerProfileCursor = wire.WorkerProfileCursor
 
+// WorkerProfileFields is a model used by Loom operations.
+type WorkerProfileFields = wire.WorkerProfileFields
+
 // WorkerProfilesInput is a model used by Loom operations.
 type WorkerProfilesInput = wire.WorkerProfilesInput
 
 // WorkerProfilesOutput is a model used by Loom operations.
 type WorkerProfilesOutput = wire.WorkerProfilesOutput
 
+// WorkerReference is a model used by Loom operations.
+type WorkerReference = wire.WorkerReference
+
 // WorkerRegisterInput is a model used by Loom operations.
 type WorkerRegisterInput = wire.WorkerRegisterInput
 
 // WorkerRegisterOutput is a model used by Loom operations.
 type WorkerRegisterOutput = wire.WorkerRegisterOutput
+
+// WorkerResourceChoice is a model used by Loom operations.
+type WorkerResourceChoice = wire.WorkerResourceChoice
+
+// WorkerResourcesInput is a model used by Loom operations.
+type WorkerResourcesInput = wire.WorkerResourcesInput
+
+// WorkerResourcesOutput is a model used by Loom operations.
+type WorkerResourcesOutput = wire.WorkerResourcesOutput
 
 // WorkerUnlinkInput is a model used by Loom operations.
 type WorkerUnlinkInput = wire.WorkerUnlinkInput
@@ -3758,11 +7163,26 @@ type WorkingMemorySetInput = wire.WorkingMemorySetInput
 // WorkingMemorySetOutput is the response from working_memory.set.
 type WorkingMemorySetOutput = wire.WorkingMemorySetOutput
 
+// WorklistEntry is a model used by Loom operations.
+type WorklistEntry = wire.WorklistEntry
+
 // WorklistItem is a model used by Loom operations.
 type WorklistItem = wire.WorklistItem
 
 // WorklistKind is a model used by Loom operations.
 type WorklistKind = wire.WorklistKind
+
+// WorklistNotListed is a model used by Loom operations.
+type WorklistNotListed = wire.WorklistNotListed
+
+// WouldDelete is a model used by Loom operations.
+type WouldDelete = wire.WouldDelete
+
+// WouldRun is a model used by Loom operations.
+type WouldRun = wire.WouldRun
+
+// WouldRunErasure is a model used by Loom operations.
+type WouldRunErasure = wire.WouldRunErasure
 
 // Client calls Loom operations as one org, namespace and agent.
 // Construct it with New. It is safe for concurrent use.
@@ -3775,23 +7195,32 @@ type Client struct {
 	Calibration      CalibrationService
 	Code             CodeService
 	Collection       CollectionService
+	Compliance       ComplianceService
 	Conflicts        ConflictsService
 	Connection       ConnectionService
 	Consolidations   ConsolidationsService
 	Context          ContextService
 	Conversation     ConversationService
 	Cost             CostService
+	Credentials      CredentialsService
 	Curator          CuratorService
 	Decision         DecisionService
+	Delegation       DelegationService
+	Entity           EntityService
 	Erasure          ErasureService
+	Experiment       ExperimentService
 	ExtractionPolicy ExtractionPolicyService
 	Facts            FactsService
 	Grants           GrantsService
 	Help             HelpService
+	Hypothesis       HypothesisService
+	Identity         IdentityService
 	Inbox            InboxService
 	Insights         InsightsService
+	Instance         InstanceService
 	Knowledge        KnowledgeService
 	Learnings        LearningsService
+	Live             LiveService
 	LoomSearch       LoomSearchService
 	Memory           MemoryService
 	MemorySchema     MemorySchemaService
@@ -3800,10 +7229,13 @@ type Client struct {
 	Observe          ObserveService
 	Ops              OpsService
 	Org              OrgService
+	Person           PersonService
 	Policy           PolicyService
 	Procedure        ProcedureService
 	Profile          ProfileService
 	ProfileSchema    ProfileSchemaService
+	Question         QuestionService
+	Requirement      RequirementService
 	Run              RunService
 	Session          SessionService
 	Skill            SkillService
@@ -3811,59 +7243,73 @@ type Client struct {
 	Task             TaskService
 	Tracker          TrackerService
 	UI               UIService
+	Usage            UsageService
 	Webhook          WebhookService
 	WorkingMemory    WorkingMemoryService
 
-	clientTransport
+	*clientTransport
 }
 
 func (c *Client) initServices() {
-	c.Admin = AdminService{client: &c.clientTransport}
-	c.Agents = AgentsService{client: &c.clientTransport}
-	c.Assistant = AssistantService{client: &c.clientTransport}
-	c.Audit = AuditService{client: &c.clientTransport}
-	c.Blacklist = BlacklistService{client: &c.clientTransport}
-	c.Calibration = CalibrationService{client: &c.clientTransport}
-	c.Code = CodeService{client: &c.clientTransport}
-	c.Collection = CollectionService{client: &c.clientTransport}
-	c.Conflicts = ConflictsService{client: &c.clientTransport}
-	c.Connection = ConnectionService{client: &c.clientTransport}
-	c.Consolidations = ConsolidationsService{client: &c.clientTransport}
-	c.Context = ContextService{client: &c.clientTransport}
-	c.Conversation = ConversationService{client: &c.clientTransport}
-	c.Cost = CostService{client: &c.clientTransport}
-	c.Curator = CuratorService{client: &c.clientTransport}
-	c.Decision = DecisionService{client: &c.clientTransport}
-	c.Erasure = ErasureService{client: &c.clientTransport}
-	c.ExtractionPolicy = ExtractionPolicyService{client: &c.clientTransport}
-	c.Facts = FactsService{client: &c.clientTransport}
-	c.Grants = GrantsService{client: &c.clientTransport}
-	c.Help = HelpService{client: &c.clientTransport}
-	c.Inbox = InboxService{client: &c.clientTransport}
-	c.Insights = InsightsService{client: &c.clientTransport}
-	c.Knowledge = KnowledgeService{client: &c.clientTransport}
-	c.Learnings = LearningsService{client: &c.clientTransport}
-	c.LoomSearch = LoomSearchService{client: &c.clientTransport}
-	c.Memory = MemoryService{client: &c.clientTransport}
-	c.MemorySchema = MemorySchemaService{client: &c.clientTransport}
-	c.Mentor = MentorService{client: &c.clientTransport}
-	c.Namespace = NamespaceService{client: &c.clientTransport}
-	c.Observe = ObserveService{client: &c.clientTransport}
-	c.Ops = OpsService{client: &c.clientTransport}
-	c.Org = OrgService{client: &c.clientTransport}
-	c.Policy = PolicyService{client: &c.clientTransport}
-	c.Procedure = ProcedureService{client: &c.clientTransport}
-	c.Profile = ProfileService{client: &c.clientTransport}
-	c.ProfileSchema = ProfileSchemaService{client: &c.clientTransport}
-	c.Run = RunService{client: &c.clientTransport}
-	c.Session = SessionService{client: &c.clientTransport}
-	c.Skill = SkillService{client: &c.clientTransport}
-	c.Stewardship = StewardshipService{client: &c.clientTransport}
-	c.Task = TaskService{client: &c.clientTransport}
-	c.Tracker = TrackerService{client: &c.clientTransport}
-	c.UI = UIService{client: &c.clientTransport}
-	c.Webhook = WebhookService{client: &c.clientTransport}
-	c.WorkingMemory = WorkingMemoryService{client: &c.clientTransport}
+	c.Admin = AdminService{client: c.clientTransport}
+	c.Agents = AgentsService{client: c.clientTransport}
+	c.Assistant = AssistantService{client: c.clientTransport}
+	c.Audit = AuditService{client: c.clientTransport}
+	c.Blacklist = BlacklistService{client: c.clientTransport}
+	c.Calibration = CalibrationService{client: c.clientTransport}
+	c.Code = CodeService{client: c.clientTransport}
+	c.Collection = CollectionService{client: c.clientTransport}
+	c.Compliance = ComplianceService{client: c.clientTransport}
+	c.Conflicts = ConflictsService{client: c.clientTransport}
+	c.Connection = ConnectionService{client: c.clientTransport}
+	c.Consolidations = ConsolidationsService{client: c.clientTransport}
+	c.Context = ContextService{client: c.clientTransport}
+	c.Conversation = ConversationService{client: c.clientTransport}
+	c.Cost = CostService{client: c.clientTransport}
+	c.Credentials = CredentialsService{client: c.clientTransport}
+	c.Curator = CuratorService{client: c.clientTransport}
+	c.Decision = DecisionService{client: c.clientTransport}
+	c.Delegation = DelegationService{client: c.clientTransport}
+	c.Entity = EntityService{client: c.clientTransport}
+	c.Erasure = ErasureService{client: c.clientTransport}
+	c.Experiment = ExperimentService{client: c.clientTransport}
+	c.ExtractionPolicy = ExtractionPolicyService{client: c.clientTransport}
+	c.Facts = FactsService{client: c.clientTransport}
+	c.Grants = GrantsService{client: c.clientTransport}
+	c.Help = HelpService{client: c.clientTransport}
+	c.Hypothesis = HypothesisService{client: c.clientTransport}
+	c.Identity = IdentityService{client: c.clientTransport}
+	c.Inbox = InboxService{client: c.clientTransport}
+	c.Insights = InsightsService{client: c.clientTransport}
+	c.Instance = InstanceService{client: c.clientTransport}
+	c.Knowledge = KnowledgeService{client: c.clientTransport}
+	c.Learnings = LearningsService{client: c.clientTransport}
+	c.Live = LiveService{client: c.clientTransport}
+	c.LoomSearch = LoomSearchService{client: c.clientTransport}
+	c.Memory = MemoryService{client: c.clientTransport}
+	c.MemorySchema = MemorySchemaService{client: c.clientTransport}
+	c.Mentor = MentorService{client: c.clientTransport}
+	c.Namespace = NamespaceService{client: c.clientTransport}
+	c.Observe = ObserveService{client: c.clientTransport}
+	c.Ops = OpsService{client: c.clientTransport}
+	c.Org = OrgService{client: c.clientTransport}
+	c.Person = PersonService{client: c.clientTransport}
+	c.Policy = PolicyService{client: c.clientTransport}
+	c.Procedure = ProcedureService{client: c.clientTransport}
+	c.Profile = ProfileService{client: c.clientTransport}
+	c.ProfileSchema = ProfileSchemaService{client: c.clientTransport}
+	c.Question = QuestionService{client: c.clientTransport}
+	c.Requirement = RequirementService{client: c.clientTransport}
+	c.Run = RunService{client: c.clientTransport}
+	c.Session = SessionService{client: c.clientTransport}
+	c.Skill = SkillService{client: c.clientTransport}
+	c.Stewardship = StewardshipService{client: c.clientTransport}
+	c.Task = TaskService{client: c.clientTransport}
+	c.Tracker = TrackerService{client: c.clientTransport}
+	c.UI = UIService{client: c.clientTransport}
+	c.Usage = UsageService{client: c.clientTransport}
+	c.Webhook = WebhookService{client: c.clientTransport}
+	c.WorkingMemory = WorkingMemoryService{client: c.clientTransport}
 }
 
 // AdminService provides the operations on Client.Admin.
@@ -3890,6 +7336,9 @@ type CodeService struct{ client *clientTransport }
 // CollectionService provides the operations on Client.Collection.
 type CollectionService struct{ client *clientTransport }
 
+// ComplianceService provides the operations on Client.Compliance.
+type ComplianceService struct{ client *clientTransport }
+
 // ConflictsService provides the operations on Client.Conflicts.
 type ConflictsService struct{ client *clientTransport }
 
@@ -3908,14 +7357,26 @@ type ConversationService struct{ client *clientTransport }
 // CostService provides the operations on Client.Cost.
 type CostService struct{ client *clientTransport }
 
+// CredentialsService provides the operations on Client.Credentials.
+type CredentialsService struct{ client *clientTransport }
+
 // CuratorService provides the operations on Client.Curator.
 type CuratorService struct{ client *clientTransport }
 
 // DecisionService provides the operations on Client.Decision.
 type DecisionService struct{ client *clientTransport }
 
+// DelegationService provides the operations on Client.Delegation.
+type DelegationService struct{ client *clientTransport }
+
+// EntityService provides the operations on Client.Entity.
+type EntityService struct{ client *clientTransport }
+
 // ErasureService provides the operations on Client.Erasure.
 type ErasureService struct{ client *clientTransport }
+
+// ExperimentService provides the operations on Client.Experiment.
+type ExperimentService struct{ client *clientTransport }
 
 // ExtractionPolicyService provides the operations on Client.ExtractionPolicy.
 type ExtractionPolicyService struct{ client *clientTransport }
@@ -3929,17 +7390,29 @@ type GrantsService struct{ client *clientTransport }
 // HelpService provides the operations on Client.Help.
 type HelpService struct{ client *clientTransport }
 
+// HypothesisService provides the operations on Client.Hypothesis.
+type HypothesisService struct{ client *clientTransport }
+
+// IdentityService provides the operations on Client.Identity.
+type IdentityService struct{ client *clientTransport }
+
 // InboxService provides the operations on Client.Inbox.
 type InboxService struct{ client *clientTransport }
 
 // InsightsService provides the operations on Client.Insights.
 type InsightsService struct{ client *clientTransport }
 
+// InstanceService provides the operations on Client.Instance.
+type InstanceService struct{ client *clientTransport }
+
 // KnowledgeService provides the operations on Client.Knowledge.
 type KnowledgeService struct{ client *clientTransport }
 
 // LearningsService provides the operations on Client.Learnings.
 type LearningsService struct{ client *clientTransport }
+
+// LiveService provides the operations on Client.Live.
+type LiveService struct{ client *clientTransport }
 
 // LoomSearchService provides the operations on Client.LoomSearch.
 type LoomSearchService struct{ client *clientTransport }
@@ -3965,6 +7438,9 @@ type OpsService struct{ client *clientTransport }
 // OrgService provides the operations on Client.Org.
 type OrgService struct{ client *clientTransport }
 
+// PersonService provides the operations on Client.Person.
+type PersonService struct{ client *clientTransport }
+
 // PolicyService provides the operations on Client.Policy.
 type PolicyService struct{ client *clientTransport }
 
@@ -3976,6 +7452,12 @@ type ProfileService struct{ client *clientTransport }
 
 // ProfileSchemaService provides the operations on Client.ProfileSchema.
 type ProfileSchemaService struct{ client *clientTransport }
+
+// QuestionService provides the operations on Client.Question.
+type QuestionService struct{ client *clientTransport }
+
+// RequirementService provides the operations on Client.Requirement.
+type RequirementService struct{ client *clientTransport }
 
 // RunService provides the operations on Client.Run.
 type RunService struct{ client *clientTransport }
@@ -3997,6 +7479,9 @@ type TrackerService struct{ client *clientTransport }
 
 // UIService provides the operations on Client.UI.
 type UIService struct{ client *clientTransport }
+
+// UsageService provides the operations on Client.Usage.
+type UsageService struct{ client *clientTransport }
 
 // WebhookService provides the operations on Client.Webhook.
 type WebhookService struct{ client *clientTransport }
@@ -4055,6 +7540,19 @@ func (s AuditService) List(ctx context.Context, opts ...Option[AuditListInput]) 
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[AuditListOutput](s.client, ctx, "audit.list", in)
+}
+
+// Reads calls audit.reads.
+// Use WithInput to supply additional request fields.
+func (s AuditService) Reads(ctx context.Context, opts ...Option[AuditReadsInput]) (*AuditReadsOutput, error) {
+	in := applyOptions(opts)
+	if len(in.Namespace) == 0 && s.client.identity.Namespace != "" {
+		in.Namespace = Some(s.client.identity.Namespace)
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[AuditReadsOutput](s.client, ctx, "audit.reads", in)
 }
 
 // Add calls blacklist.add.
@@ -4120,6 +7618,32 @@ func (s CalibrationService) Get(ctx context.Context, opts ...Option[CalibrationG
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[CalibrationGetOutput](s.client, ctx, "calibration.get", in)
+}
+
+// AgentSessions calls code.agent_sessions.
+// Use WithInput to supply additional request fields.
+func (s CodeService) AgentSessions(ctx context.Context, opts ...Option[CodeAgentSessionsInput]) (*CodeAgentSessionsOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == nil && s.client.identity.Namespace != "" {
+		in.Namespace = Ptr(s.client.identity.Namespace)
+	}
+	if in.Org == nil && s.client.identity.Org != "" {
+		in.Org = Ptr(s.client.identity.Org)
+	}
+	return callOperation[CodeAgentSessionsOutput](s.client, ctx, "code.agent_sessions", in)
+}
+
+// AgentUse calls code.agent_use.
+// Use WithInput to supply additional request fields.
+func (s CodeService) AgentUse(ctx context.Context, opts ...Option[CodeAgentUseInput]) (*CodeAgentUseOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == nil && s.client.identity.Namespace != "" {
+		in.Namespace = Ptr(s.client.identity.Namespace)
+	}
+	if in.Org == nil && s.client.identity.Org != "" {
+		in.Org = Ptr(s.client.identity.Org)
+	}
+	return callOperation[CodeAgentUseOutput](s.client, ctx, "code.agent_use", in)
 }
 
 // Ask calls code.ask.
@@ -4201,6 +7725,23 @@ func (s CodeService) BlameRange(ctx context.Context, in CodeBlameRangeInput) (*C
 	return callOperation[CodeBlameRangeOutput](s.client, ctx, "code.blame_range", in)
 }
 
+// BranchDiff calls code.branch.diff.
+// Use WithInput to supply additional request fields.
+func (s CodeService) BranchDiff(ctx context.Context, against string, opts ...Option[CodeBranchDiffInput]) (*CodeBranchDiffOutput, error) {
+	in := applyOptions(opts)
+	in.Against = against
+	if in.Agent == nil && s.client.identity.Agent != "" {
+		in.Agent = Ptr(s.client.identity.Agent)
+	}
+	if in.Namespace == nil && s.client.identity.Namespace != "" {
+		in.Namespace = Ptr(s.client.identity.Namespace)
+	}
+	if in.Org == nil && s.client.identity.Org != "" {
+		in.Org = Ptr(s.client.identity.Org)
+	}
+	return callOperation[CodeBranchDiffOutput](s.client, ctx, "code.branch.diff", in)
+}
+
 // Calibrate calls code.calibrate.
 // Use WithInput to supply additional request fields.
 func (s CodeService) Calibrate(ctx context.Context, opts ...Option[CodeCalibrateInput]) (*CodeCalibrateOutput, error) {
@@ -4247,6 +7788,39 @@ func (s CodeService) Callers(ctx context.Context, opts ...Option[CodeCallersInpu
 		in.Org = Ptr(s.client.identity.Org)
 	}
 	return callOperation[CodeCallersOutput](s.client, ctx, "code.callers", in)
+}
+
+// CatchUp calls code.catch_up.
+// Use WithInput to supply additional request fields.
+func (s CodeService) CatchUp(ctx context.Context, opts ...Option[CodeCatchUpInput]) (*CodeCatchUpOutput, error) {
+	in := applyOptions(opts)
+	if in.Agent == nil && s.client.identity.Agent != "" {
+		in.Agent = Ptr(s.client.identity.Agent)
+	}
+	if in.Namespace == nil && s.client.identity.Namespace != "" {
+		in.Namespace = Ptr(s.client.identity.Namespace)
+	}
+	if in.Org == nil && s.client.identity.Org != "" {
+		in.Org = Ptr(s.client.identity.Org)
+	}
+	return callOperation[CodeCatchUpOutput](s.client, ctx, "code.catch_up", in)
+}
+
+// ChangedPaths calls code.changed_paths.
+// Use WithInput to supply additional request fields.
+func (s CodeService) ChangedPaths(ctx context.Context, baseCommit string, opts ...Option[CodeChangedPathsInput]) (*CodeChangedPathsOutput, error) {
+	in := applyOptions(opts)
+	in.BaseCommit = baseCommit
+	if in.Agent == nil && s.client.identity.Agent != "" {
+		in.Agent = Ptr(s.client.identity.Agent)
+	}
+	if in.Namespace == nil && s.client.identity.Namespace != "" {
+		in.Namespace = Ptr(s.client.identity.Namespace)
+	}
+	if in.Org == nil && s.client.identity.Org != "" {
+		in.Org = Ptr(s.client.identity.Org)
+	}
+	return callOperation[CodeChangedPathsOutput](s.client, ctx, "code.changed_paths", in)
 }
 
 // ContextPack calls code.context_pack.
@@ -4357,6 +7931,44 @@ func (s CodeService) CoverageClaim(ctx context.Context, opts ...Option[CodeCover
 	return callOperation[CodeCoverageClaimOutput](s.client, ctx, "code.coverage_claim", in)
 }
 
+// Diagram calls code.diagram.
+// Use WithInput to supply additional request fields.
+func (s CodeService) Diagram(ctx context.Context, kind string, opts ...Option[CodeDiagramInput]) (*CodeDiagramOutput, error) {
+	in := applyOptions(opts)
+	in.Kind = kind
+	if in.Agent == nil && s.client.identity.Agent != "" {
+		in.Agent = Ptr(s.client.identity.Agent)
+	}
+	if in.Namespace == nil && s.client.identity.Namespace != "" {
+		in.Namespace = Ptr(s.client.identity.Namespace)
+	}
+	if in.Org == nil && s.client.identity.Org != "" {
+		in.Org = Ptr(s.client.identity.Org)
+	}
+	return callOperation[CodeDiagramOutput](s.client, ctx, "code.diagram", in)
+}
+
+// DraftDoc calls code.draft_doc.
+// Use WithInput to supply additional request fields.
+func (s CodeService) DraftDoc(ctx context.Context, opts ...Option[CodeDraftDocInput]) (*CodeDraftDocOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == nil && s.client.identity.Namespace != "" {
+		in.Namespace = Ptr(s.client.identity.Namespace)
+	}
+	if in.Org == nil && s.client.identity.Org != "" {
+		in.Org = Ptr(s.client.identity.Org)
+	}
+	return callOperation[CodeDraftDocOutput](s.client, ctx, "code.draft_doc", in)
+}
+
+// DraftTargets calls code.draft_targets.
+func (s CodeService) DraftTargets(ctx context.Context, in CodeDraftTargetsInput) (*CodeDraftTargetsOutput, error) {
+	if in.Org == nil && s.client.identity.Org != "" {
+		in.Org = Ptr(s.client.identity.Org)
+	}
+	return callOperation[CodeDraftTargetsOutput](s.client, ctx, "code.draft_targets", in)
+}
+
 // EditContext calls code.edit_context.
 // Use WithInput to supply additional request fields.
 func (s CodeService) EditContext(ctx context.Context, opts ...Option[CodeEditContextInput]) (*CodeEditContextOutput, error) {
@@ -4463,6 +8075,20 @@ func (s CodeService) History(ctx context.Context, opts ...Option[CodeHistoryInpu
 		in.Org = Ptr(s.client.identity.Org)
 	}
 	return callOperation[CodeHistoryOutput](s.client, ctx, "code.history", in)
+}
+
+// HookEvents calls code.hook_events.
+func (s CodeService) HookEvents(ctx context.Context, in CodeHookEventsInput) (*CodeHookEventsOutput, error) {
+	if in.Agent == nil && s.client.identity.Agent != "" {
+		in.Agent = Ptr(s.client.identity.Agent)
+	}
+	if in.Namespace == nil && s.client.identity.Namespace != "" {
+		in.Namespace = Ptr(s.client.identity.Namespace)
+	}
+	if in.Org == nil && s.client.identity.Org != "" {
+		in.Org = Ptr(s.client.identity.Org)
+	}
+	return callOperation[CodeHookEventsOutput](s.client, ctx, "code.hook_events", in)
 }
 
 // Impact calls code.impact.
@@ -4577,6 +8203,36 @@ func (s CodeService) PathGuards(ctx context.Context, in CodePathGuardsInput) (*C
 	return callOperation[CodePathGuardsOutput](s.client, ctx, "code.path_guards", in)
 }
 
+// PathsIngest calls code.paths_ingest.
+func (s CodeService) PathsIngest(ctx context.Context, in CodePathsIngestInput) (*CodePathsIngestOutput, error) {
+	if in.Agent == nil && s.client.identity.Agent != "" {
+		in.Agent = Ptr(s.client.identity.Agent)
+	}
+	if in.Namespace == nil && s.client.identity.Namespace != "" {
+		in.Namespace = Ptr(s.client.identity.Namespace)
+	}
+	if in.Org == nil && s.client.identity.Org != "" {
+		in.Org = Ptr(s.client.identity.Org)
+	}
+	return callOperation[CodePathsIngestOutput](s.client, ctx, "code.paths_ingest", in)
+}
+
+// PathsStatus calls code.paths_status.
+// Use WithInput to supply additional request fields.
+func (s CodeService) PathsStatus(ctx context.Context, opts ...Option[CodePathsStatusInput]) (*CodePathsStatusOutput, error) {
+	in := applyOptions(opts)
+	if in.Agent == nil && s.client.identity.Agent != "" {
+		in.Agent = Ptr(s.client.identity.Agent)
+	}
+	if in.Namespace == nil && s.client.identity.Namespace != "" {
+		in.Namespace = Ptr(s.client.identity.Namespace)
+	}
+	if in.Org == nil && s.client.identity.Org != "" {
+		in.Org = Ptr(s.client.identity.Org)
+	}
+	return callOperation[CodePathsStatusOutput](s.client, ctx, "code.paths_status", in)
+}
+
 // PrCheck calls code.pr_check.
 // Use WithInput to supply additional request fields.
 func (s CodeService) PrCheck(ctx context.Context, opts ...Option[CodePrCheckInput]) (*CodePrCheckOutput, error) {
@@ -4658,6 +8314,23 @@ func (s CodeService) Reindex(ctx context.Context, gitHead string, opts ...Option
 	return callOperation[CodeReindexOutput](s.client, ctx, "code.reindex", in)
 }
 
+// RenamePlan calls code.rename_plan.
+// Use WithInput to supply additional request fields.
+func (s CodeService) RenamePlan(ctx context.Context, newName string, opts ...Option[CodeRenamePlanInput]) (*CodeRenamePlanOutput, error) {
+	in := applyOptions(opts)
+	in.NewName = newName
+	if in.Agent == nil && s.client.identity.Agent != "" {
+		in.Agent = Ptr(s.client.identity.Agent)
+	}
+	if in.Namespace == nil && s.client.identity.Namespace != "" {
+		in.Namespace = Ptr(s.client.identity.Namespace)
+	}
+	if in.Org == nil && s.client.identity.Org != "" {
+		in.Org = Ptr(s.client.identity.Org)
+	}
+	return callOperation[CodeRenamePlanOutput](s.client, ctx, "code.rename_plan", in)
+}
+
 // RepoAdd calls code.repo.add.
 // Use WithInput to supply additional request fields.
 func (s CodeService) RepoAdd(ctx context.Context, repo string, opts ...Option[CodeRepoAddInput]) (*CodeRepoAddOutput, error) {
@@ -4707,8 +8380,21 @@ func (s CodeService) RepoRemove(ctx context.Context, opts ...Option[CodeRepoRemo
 	return callOperation[CodeRepoRemoveOutput](s.client, ctx, "code.repo.remove", in)
 }
 
+// RepoRemoveAll calls code.repo.remove_all.
+func (s CodeService) RepoRemoveAll(ctx context.Context, in CodeRepoRemoveAllInput) (*CodeRepoRemoveAllOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[CodeRepoRemoveAllOutput](s.client, ctx, "code.repo.remove_all", in)
+}
+
 // RepoSetAccess calls code.repo.set_access.
-func (s CodeService) RepoSetAccess(ctx context.Context, in CodeRepoSetAccessInput) (*CodeRepoSetAccessOutput, error) {
+// Use WithInput to supply additional request fields.
+func (s CodeService) RepoSetAccess(ctx context.Context, opts ...Option[CodeRepoSetAccessInput]) (*CodeRepoSetAccessOutput, error) {
+	in := applyOptions(opts)
 	if in.Namespace == "" {
 		in.Namespace = s.client.identity.Namespace
 	}
@@ -4716,6 +8402,33 @@ func (s CodeService) RepoSetAccess(ctx context.Context, in CodeRepoSetAccessInpu
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[CodeRepoSetAccessOutput](s.client, ctx, "code.repo.set_access", in)
+}
+
+// RepoSetDocuments calls code.repo.set_documents.
+// Use WithInput to supply additional request fields.
+func (s CodeService) RepoSetDocuments(ctx context.Context, enabled bool, opts ...Option[CodeRepoSetDocumentsInput]) (*CodeRepoSetDocumentsOutput, error) {
+	in := applyOptions(opts)
+	in.Enabled = enabled
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[CodeRepoSetDocumentsOutput](s.client, ctx, "code.repo.set_documents", in)
+}
+
+// RepoSetPrDecisions calls code.repo.set_pr_decisions.
+// Use WithInput to supply additional request fields.
+func (s CodeService) RepoSetPrDecisions(ctx context.Context, opts ...Option[CodeRepoSetPrDecisionsInput]) (*CodeRepoSetPrDecisionsOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[CodeRepoSetPrDecisionsOutput](s.client, ctx, "code.repo.set_pr_decisions", in)
 }
 
 // RepoSetSource calls code.repo.set_source.
@@ -4727,6 +8440,35 @@ func (s CodeService) RepoSetSource(ctx context.Context, in CodeRepoSetSourceInpu
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[CodeRepoSetSourceOutput](s.client, ctx, "code.repo.set_source", in)
+}
+
+// RepoGroupDelete calls code.repo_group.delete.
+// Use WithInput to supply additional request fields.
+func (s CodeService) RepoGroupDelete(ctx context.Context, repoGroup string, opts ...Option[CodeRepoGroupDeleteInput]) (*CodeRepoGroupDeleteOutput, error) {
+	in := applyOptions(opts)
+	in.RepoGroup = repoGroup
+	if in.Org == nil && s.client.identity.Org != "" {
+		in.Org = Ptr(s.client.identity.Org)
+	}
+	return callOperation[CodeRepoGroupDeleteOutput](s.client, ctx, "code.repo_group.delete", in)
+}
+
+// RepoGroupList calls code.repo_group.list.
+// Use WithInput to supply additional request fields.
+func (s CodeService) RepoGroupList(ctx context.Context, opts ...Option[CodeRepoGroupListInput]) (*CodeRepoGroupListOutput, error) {
+	in := applyOptions(opts)
+	if in.Org == nil && s.client.identity.Org != "" {
+		in.Org = Ptr(s.client.identity.Org)
+	}
+	return callOperation[CodeRepoGroupListOutput](s.client, ctx, "code.repo_group.list", in)
+}
+
+// RepoGroupSet calls code.repo_group.set.
+func (s CodeService) RepoGroupSet(ctx context.Context, in CodeRepoGroupSetInput) (*CodeRepoGroupSetOutput, error) {
+	if in.Org == nil && s.client.identity.Org != "" {
+		in.Org = Ptr(s.client.identity.Org)
+	}
+	return callOperation[CodeRepoGroupSetOutput](s.client, ctx, "code.repo_group.set", in)
 }
 
 // Repos calls code.repos.
@@ -4807,6 +8549,16 @@ func (s CodeService) Search(ctx context.Context, query string, opts ...Option[Co
 		in.Org = Ptr(s.client.identity.Org)
 	}
 	return callOperation[CodeSearchOutput](s.client, ctx, "code.search", in)
+}
+
+// SessionTimeline calls code.session_timeline.
+// Use WithInput to supply additional request fields.
+func (s CodeService) SessionTimeline(ctx context.Context, opts ...Option[CodeSessionTimelineInput]) (*CodeSessionTimelineOutput, error) {
+	in := applyOptions(opts)
+	if in.Org == nil && s.client.identity.Org != "" {
+		in.Org = Ptr(s.client.identity.Org)
+	}
+	return callOperation[CodeSessionTimelineOutput](s.client, ctx, "code.session_timeline", in)
 }
 
 // SettingFacts calls code.setting_facts.
@@ -4952,6 +8704,20 @@ func (s CodeService) VerifyCitations(ctx context.Context, text string, opts ...O
 	return callOperation[CodeVerifyCitationsOutput](s.client, ctx, "code.verify_citations", in)
 }
 
+// Why calls code.why.
+func (s CodeService) Why(ctx context.Context, in CodeWhyInput) (*CodeWhyOutput, error) {
+	if in.Agent == nil && s.client.identity.Agent != "" {
+		in.Agent = Ptr(s.client.identity.Agent)
+	}
+	if in.Namespace == nil && s.client.identity.Namespace != "" {
+		in.Namespace = Ptr(s.client.identity.Namespace)
+	}
+	if in.Org == nil && s.client.identity.Org != "" {
+		in.Org = Ptr(s.client.identity.Org)
+	}
+	return callOperation[CodeWhyOutput](s.client, ctx, "code.why", in)
+}
+
 // BudgetSet calls collection.budget_set.
 // Use WithInput to supply additional request fields.
 // The namespace must be named explicitly.
@@ -4959,6 +8725,7 @@ func (s CollectionService) BudgetSet(ctx context.Context, namespace string, opts
 	in := applyOptions(opts)
 	in.Namespace = namespace
 	if err := requireNamedNamespace("collection.budget_set", in.Namespace); err != nil {
+		responseCapture(ctx).store(nil)
 		return nil, err
 	}
 	if in.Org == "" {
@@ -4984,12 +8751,26 @@ func (s CollectionService) Delete(ctx context.Context, namespace string, opts ..
 	in := applyOptions(opts)
 	in.Namespace = namespace
 	if err := requireNamedNamespace("collection.delete", in.Namespace); err != nil {
+		responseCapture(ctx).store(nil)
 		return nil, err
 	}
 	if in.Org == "" {
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[CollectionDeleteOutput](s.client, ctx, "collection.delete", in)
+}
+
+// DocumentRulesSet calls collection.document_rules_set.
+// Use WithInput to supply additional request fields.
+func (s CollectionService) DocumentRulesSet(ctx context.Context, opts ...Option[CollectionDocumentRulesSetInput]) (*CollectionDocumentRulesSetOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[CollectionDocumentRulesSetOutput](s.client, ctx, "collection.document_rules_set", in)
 }
 
 // List calls collection.list.
@@ -5009,12 +8790,34 @@ func (s CollectionService) Move(ctx context.Context, namespace string, opts ...O
 	in := applyOptions(opts)
 	in.Namespace = namespace
 	if err := requireNamedNamespace("collection.move", in.Namespace); err != nil {
+		responseCapture(ctx).store(nil)
 		return nil, err
 	}
 	if in.Org == "" {
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[CollectionMoveOutput](s.client, ctx, "collection.move", in)
+}
+
+// SettingsSet calls collection.settings_set.
+// Use WithInput to supply additional request fields.
+func (s CollectionService) SettingsSet(ctx context.Context, opts ...Option[CollectionSettingsSetInput]) (*CollectionSettingsSetOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[CollectionSettingsSetOutput](s.client, ctx, "collection.settings_set", in)
+}
+
+// Export calls compliance.export.
+func (s ComplianceService) Export(ctx context.Context, in ComplianceExportInput) (*ComplianceExportOutput, error) {
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[ComplianceExportOutput](s.client, ctx, "compliance.export", in)
 }
 
 // AllowlistList calls conflicts.allowlist_list.
@@ -5039,6 +8842,17 @@ func (s ConflictsService) AllowlistRemove(ctx context.Context, in ConflictsAllow
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[ConflictsAllowlistRemoveOutput](s.client, ctx, "conflicts.allowlist_remove", in)
+}
+
+// BulkAccept calls conflicts.bulk_accept.
+func (s ConflictsService) BulkAccept(ctx context.Context, in ConflictsBulkAcceptInput) (*ConflictsBulkAcceptOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[ConflictsBulkAcceptOutput](s.client, ctx, "conflicts.bulk_accept", in)
 }
 
 // List calls conflicts.list.
@@ -5104,8 +8918,8 @@ func (s ConnectionService) List(ctx context.Context, opts ...Option[ConnectionLi
 // Use WithInput to supply additional request fields.
 func (s ConsolidationsService) List(ctx context.Context, opts ...Option[ConsolidationsListInput]) (*ConsolidationsListOutput, error) {
 	in := applyOptions(opts)
-	if in.Agent == nil && s.client.identity.Agent != "" {
-		in.Agent = Ptr(s.client.identity.Agent)
+	if in.Agent == nil {
+		in.Agent = Ptr("*")
 	}
 	if in.Namespace == "" {
 		in.Namespace = s.client.identity.Namespace
@@ -5229,7 +9043,10 @@ func (s ConversationService) Create(ctx context.Context, threadID string, opts .
 }
 
 // Delete calls conversation.delete.
-func (s ConversationService) Delete(ctx context.Context, in ConversationDeleteInput) (*ConversationDeleteOutput, error) {
+// Use WithInput to supply additional request fields.
+func (s ConversationService) Delete(ctx context.Context, confirmThreadID string, opts ...Option[ConversationDeleteInput]) (*ConversationDeleteOutput, error) {
+	in := applyOptions(opts)
+	in.ConfirmThreadID = confirmThreadID
 	if in.Agent == "" {
 		in.Agent = s.client.identity.Agent
 	}
@@ -5244,9 +9061,8 @@ func (s ConversationService) Delete(ctx context.Context, in ConversationDeleteIn
 
 // Get calls conversation.get.
 // Use WithInput to supply additional request fields.
-func (s ConversationService) Get(ctx context.Context, threadID string, opts ...Option[ConversationGetInput]) (*ConversationGetOutput, error) {
+func (s ConversationService) Get(ctx context.Context, opts ...Option[ConversationGetInput]) (*ConversationGetOutput, error) {
 	in := applyOptions(opts)
-	in.ThreadID = threadID
 	if in.Agent == "" {
 		in.Agent = s.client.identity.Agent
 	}
@@ -5257,6 +9073,20 @@ func (s ConversationService) Get(ctx context.Context, threadID string, opts ...O
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[ConversationGetOutput](s.client, ctx, "conversation.get", in)
+}
+
+// Import calls conversation.import.
+func (s ConversationService) Import(ctx context.Context, in ConversationImportInput) (*ConversationImportOutput, error) {
+	if in.Agent == "" {
+		in.Agent = s.client.identity.Agent
+	}
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[ConversationImportOutput](s.client, ctx, "conversation.import", in)
 }
 
 // List calls conversation.list.
@@ -5323,9 +9153,8 @@ func (s ConversationService) SavedStatus(ctx context.Context, in ConversationSav
 
 // Search calls conversation.search.
 // Use WithInput to supply additional request fields.
-func (s ConversationService) Search(ctx context.Context, query string, opts ...Option[ConversationSearchInput]) (*ConversationSearchOutput, error) {
+func (s ConversationService) Search(ctx context.Context, opts ...Option[ConversationSearchInput]) (*ConversationSearchOutput, error) {
 	in := applyOptions(opts)
-	in.Query = query
 	if in.Agent == "" {
 		in.Agent = s.client.identity.Agent
 	}
@@ -5370,8 +9199,8 @@ func (s ConversationService) SetLogging(ctx context.Context, enabled bool, opts 
 // Use WithInput to supply additional request fields.
 func (s ConversationService) Threads(ctx context.Context, opts ...Option[ConversationThreadsInput]) (*ConversationThreadsOutput, error) {
 	in := applyOptions(opts)
-	if in.Agent == nil && s.client.identity.Agent != "" {
-		in.Agent = Ptr(s.client.identity.Agent)
+	if in.Agent == nil {
+		in.Agent = Ptr("*")
 	}
 	if in.Namespace == "" {
 		in.Namespace = s.client.identity.Namespace
@@ -5380,6 +9209,20 @@ func (s ConversationService) Threads(ctx context.Context, opts ...Option[Convers
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[ConversationThreadsOutput](s.client, ctx, "conversation.threads", in)
+}
+
+// UndoImport calls conversation.undo_import.
+// Use WithInput to supply additional request fields.
+func (s ConversationService) UndoImport(ctx context.Context, batchID string, opts ...Option[ConversationUndoImportInput]) (*ConversationUndoImportOutput, error) {
+	in := applyOptions(opts)
+	in.BatchID = batchID
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[ConversationUndoImportOutput](s.client, ctx, "conversation.undo_import", in)
 }
 
 // UnsaveMessage calls conversation.unsave_message.
@@ -5468,6 +9311,27 @@ func (s CostService) Summary(ctx context.Context, in CostSummaryInput) (*CostSum
 	return callOperation[CostSummaryOutput](s.client, ctx, "cost.summary", in)
 }
 
+// List calls credentials.list.
+// Use WithInput to supply additional request fields.
+func (s CredentialsService) List(ctx context.Context, opts ...Option[CredentialsListInput]) (*CredentialsListOutput, error) {
+	in := applyOptions(opts)
+	if len(in.Org) == 0 && s.client.identity.Org != "" {
+		in.Org = Some(s.client.identity.Org)
+	}
+	return callOperation[CredentialsListOutput](s.client, ctx, "credentials.list", in)
+}
+
+// OpinionsRequest calls curator.opinions_request.
+func (s CuratorService) OpinionsRequest(ctx context.Context, in CuratorOpinionsRequestInput) (*CuratorOpinionsRequestOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[CuratorOpinionsRequestOutput](s.client, ctx, "curator.opinions_request", in)
+}
+
 // Status calls curator.status.
 // Use WithInput to supply additional request fields.
 func (s CuratorService) Status(ctx context.Context, opts ...Option[CuratorStatusInput]) (*CuratorStatusOutput, error) {
@@ -5479,20 +9343,6 @@ func (s CuratorService) Status(ctx context.Context, opts ...Option[CuratorStatus
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[CuratorStatusOutput](s.client, ctx, "curator.status", in)
-}
-
-// Chain calls decision.chain.
-// Use WithInput to supply additional request fields.
-func (s DecisionService) Chain(ctx context.Context, memoryKey string, opts ...Option[DecisionChainInput]) (*DecisionChainOutput, error) {
-	in := applyOptions(opts)
-	in.MemoryKey = memoryKey
-	if in.Namespace == "" {
-		in.Namespace = s.client.identity.Namespace
-	}
-	if in.Org == "" {
-		in.Org = s.client.identity.Org
-	}
-	return callOperation[DecisionChainOutput](s.client, ctx, "decision.chain", in)
 }
 
 // Outcome calls decision.outcome.
@@ -5509,13 +9359,26 @@ func (s DecisionService) Outcome(ctx context.Context, in DecisionOutcomeInput) (
 	return callOperation[DecisionOutcomeOutput](s.client, ctx, "decision.outcome", in)
 }
 
+// PrBlock calls decision.pr_block.
+// Use WithInput to supply additional request fields.
+func (s DecisionService) PrBlock(ctx context.Context, opts ...Option[DecisionPrBlockInput]) (*DecisionPrBlockOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[DecisionPrBlockOutput](s.client, ctx, "decision.pr_block", in)
+}
+
 // Precedents calls decision.precedents.
 // Use WithInput to supply additional request fields.
 func (s DecisionService) Precedents(ctx context.Context, query string, opts ...Option[DecisionPrecedentsInput]) (*DecisionPrecedentsOutput, error) {
 	in := applyOptions(opts)
 	in.Query = query
-	if in.Agent == nil && s.client.identity.Agent != "" {
-		in.Agent = Ptr(s.client.identity.Agent)
+	if in.Agent == nil {
+		in.Agent = Ptr("*")
 	}
 	if in.Namespace == "" {
 		in.Namespace = s.client.identity.Namespace
@@ -5538,6 +9401,133 @@ func (s DecisionService) Record(ctx context.Context, in DecisionRecordInput) (*D
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[DecisionRecordOutput](s.client, ctx, "decision.record", in)
+}
+
+// Review calls decision.review.
+func (s DecisionService) Review(ctx context.Context, in DecisionReviewInput) (*DecisionReviewOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[DecisionReviewOutput](s.client, ctx, "decision.review", in)
+}
+
+// ReviewQueue calls decision.review_queue.
+// Use WithInput to supply additional request fields.
+func (s DecisionService) ReviewQueue(ctx context.Context, opts ...Option[DecisionReviewQueueInput]) (*DecisionReviewQueueOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[DecisionReviewQueueOutput](s.client, ctx, "decision.review_queue", in)
+}
+
+// AdminConsentList calls delegation.admin_consent.list.
+// Use WithInput to supply additional request fields.
+func (s DelegationService) AdminConsentList(ctx context.Context, opts ...Option[DelegationAdminConsentListInput]) (*DelegationAdminConsentListOutput, error) {
+	in := applyOptions(opts)
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[DelegationAdminConsentListOutput](s.client, ctx, "delegation.admin_consent.list", in)
+}
+
+// AdminConsentRevoke calls delegation.admin_consent.revoke.
+func (s DelegationService) AdminConsentRevoke(ctx context.Context, in DelegationAdminConsentRevokeInput) (*DelegationAdminConsentRevokeOutput, error) {
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[DelegationAdminConsentRevokeOutput](s.client, ctx, "delegation.admin_consent.revoke", in)
+}
+
+// AdminConsentSet calls delegation.admin_consent.set.
+func (s DelegationService) AdminConsentSet(ctx context.Context, in DelegationAdminConsentSetInput) (*DelegationAdminConsentSetOutput, error) {
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[DelegationAdminConsentSetOutput](s.client, ctx, "delegation.admin_consent.set", in)
+}
+
+// ConsentLink calls delegation.consent_link.
+func (s DelegationService) ConsentLink(ctx context.Context, in DelegationConsentLinkInput) (*DelegationConsentLinkOutput, error) {
+	if len(in.Org) == 0 && s.client.identity.Org != "" {
+		in.Org = Some(s.client.identity.Org)
+	}
+	return callOperation[DelegationConsentLinkOutput](s.client, ctx, "delegation.consent_link", in)
+}
+
+// Grant calls delegation.grant.
+// Use WithInput to supply additional request fields.
+func (s DelegationService) Grant(ctx context.Context, state string, opts ...Option[DelegationGrantInput]) (*DelegationGrantOutput, error) {
+	in := applyOptions(opts)
+	in.State = state
+	return callOperation[DelegationGrantOutput](s.client, ctx, "delegation.grant", in)
+}
+
+// List calls delegation.list.
+// Use WithInput to supply additional request fields.
+func (s DelegationService) List(ctx context.Context, opts ...Option[DelegationListInput]) (*DelegationListOutput, error) {
+	in := applyOptions(opts)
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[DelegationListOutput](s.client, ctx, "delegation.list", in)
+}
+
+// Revoke calls delegation.revoke.
+// Use WithInput to supply additional request fields.
+func (s DelegationService) Revoke(ctx context.Context, consentID string, opts ...Option[DelegationRevokeInput]) (*DelegationRevokeOutput, error) {
+	in := applyOptions(opts)
+	in.ConsentID = consentID
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[DelegationRevokeOutput](s.client, ctx, "delegation.revoke", in)
+}
+
+// Decide calls entity.decide.
+// Use WithInput to supply additional request fields.
+func (s EntityService) Decide(ctx context.Context, decision string, opts ...Option[EntityDecideInput]) (*EntityDecideOutput, error) {
+	in := applyOptions(opts)
+	in.Decision = decision
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[EntityDecideOutput](s.client, ctx, "entity.decide", in)
+}
+
+// History calls entity.history.
+// Use WithInput to supply additional request fields.
+func (s EntityService) History(ctx context.Context, opts ...Option[EntityHistoryInput]) (*EntityHistoryOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[EntityHistoryOutput](s.client, ctx, "entity.history", in)
+}
+
+// Suggestions calls entity.suggestions.
+// Use WithInput to supply additional request fields.
+func (s EntityService) Suggestions(ctx context.Context, opts ...Option[EntitySuggestionsInput]) (*EntitySuggestionsOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[EntitySuggestionsOutput](s.client, ctx, "entity.suggestions", in)
 }
 
 // Export calls erasure.export.
@@ -5566,12 +9556,61 @@ func (s ErasureService) Request(ctx context.Context, in ErasureRequestInput) (*E
 	return callOperation[ErasureRequestOutput](s.client, ctx, "erasure.request", in)
 }
 
+// SpeakerPreview calls erasure.speaker_preview.
+func (s ErasureService) SpeakerPreview(ctx context.Context, in ErasureSpeakerPreviewInput) (*ErasureSpeakerPreviewOutput, error) {
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[ErasureSpeakerPreviewOutput](s.client, ctx, "erasure.speaker_preview", in)
+}
+
 // Status calls erasure.status.
 // Use WithInput to supply additional request fields.
 func (s ErasureService) Status(ctx context.Context, erasureID string, opts ...Option[ErasureStatusInput]) (*ErasureStatusOutput, error) {
 	in := applyOptions(opts)
 	in.ErasureID = erasureID
 	return callOperation[ErasureStatusOutput](s.client, ctx, "erasure.status", in)
+}
+
+// SuppressionsList calls erasure.suppressions_list.
+// Use WithInput to supply additional request fields.
+func (s ErasureService) SuppressionsList(ctx context.Context, opts ...Option[ErasureSuppressionsListInput]) (*ErasureSuppressionsListOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[ErasureSuppressionsListOutput](s.client, ctx, "erasure.suppressions_list", in)
+}
+
+// SuppressionsRemove calls erasure.suppressions_remove.
+// Use WithInput to supply additional request fields.
+func (s ErasureService) SuppressionsRemove(ctx context.Context, entryID string, opts ...Option[ErasureSuppressionsRemoveInput]) (*ErasureSuppressionsRemoveOutput, error) {
+	in := applyOptions(opts)
+	in.EntryID = entryID
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[ErasureSuppressionsRemoveOutput](s.client, ctx, "erasure.suppressions_remove", in)
+}
+
+// Record calls experiment.record.
+func (s ExperimentService) Record(ctx context.Context, in ExperimentRecordInput) (*ExperimentRecordOutput, error) {
+	if in.Agent == "" {
+		in.Agent = s.client.identity.Agent
+	}
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[ExperimentRecordOutput](s.client, ctx, "experiment.record", in)
 }
 
 // Clear calls extraction_policy.clear.
@@ -5581,6 +9620,7 @@ func (s ExtractionPolicyService) Clear(ctx context.Context, scope string, opts .
 	in := applyOptions(opts)
 	in.Scope = scope
 	if err := requirePolicyNamespace("extraction_policy.clear", in.Scope, in.Namespace); err != nil {
+		responseCapture(ctx).store(nil)
 		return nil, err
 	}
 	if in.Org == "" {
@@ -5596,6 +9636,7 @@ func (s ExtractionPolicyService) Get(ctx context.Context, scope string, opts ...
 	in := applyOptions(opts)
 	in.Scope = scope
 	if err := requirePolicyNamespace("extraction_policy.get", in.Scope, in.Namespace); err != nil {
+		responseCapture(ctx).store(nil)
 		return nil, err
 	}
 	if in.Org == "" {
@@ -5608,6 +9649,7 @@ func (s ExtractionPolicyService) Get(ctx context.Context, scope string, opts ...
 // Scope "namespace" requires the target namespace in the input.
 func (s ExtractionPolicyService) Set(ctx context.Context, in ExtractionPolicySetInput) (*ExtractionPolicySetOutput, error) {
 	if err := requirePolicyNamespace("extraction_policy.set", in.Scope, in.Namespace); err != nil {
+		responseCapture(ctx).store(nil)
 		return nil, err
 	}
 	if in.Org == "" {
@@ -5682,6 +9724,20 @@ func (s FactsService) Traverse(ctx context.Context, seedEntity string, opts ...O
 	return callOperation[FactsTraverseOutput](s.client, ctx, "facts.traverse", in)
 }
 
+// AcceptInvite calls grants.accept_invite.
+// Use WithInput to supply additional request fields.
+func (s GrantsService) AcceptInvite(ctx context.Context, secret string, opts ...Option[GrantsAcceptInviteInput]) (*GrantsAcceptInviteOutput, error) {
+	in := applyOptions(opts)
+	in.Secret = secret
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[GrantsAcceptInviteOutput](s.client, ctx, "grants.accept_invite", in)
+}
+
 // Approve calls grants.approve.
 // Use WithInput to supply additional request fields.
 func (s GrantsService) Approve(ctx context.Context, subject string, opts ...Option[GrantsApproveInput]) (*GrantsApproveOutput, error) {
@@ -5696,6 +9752,20 @@ func (s GrantsService) Approve(ctx context.Context, subject string, opts ...Opti
 	return callOperation[GrantsApproveOutput](s.client, ctx, "grants.approve", in)
 }
 
+// CancelInvite calls grants.cancel_invite.
+// Use WithInput to supply additional request fields.
+func (s GrantsService) CancelInvite(ctx context.Context, inviteID string, opts ...Option[GrantsCancelInviteInput]) (*GrantsCancelInviteOutput, error) {
+	in := applyOptions(opts)
+	in.InviteID = inviteID
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[GrantsCancelInviteOutput](s.client, ctx, "grants.cancel_invite", in)
+}
+
 // Create calls grants.create.
 func (s GrantsService) Create(ctx context.Context, in GrantsCreateInput) (*GrantsCreateOutput, error) {
 	if in.Namespace == "" {
@@ -5705,6 +9775,17 @@ func (s GrantsService) Create(ctx context.Context, in GrantsCreateInput) (*Grant
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[GrantsCreateOutput](s.client, ctx, "grants.create", in)
+}
+
+// Invite calls grants.invite.
+func (s GrantsService) Invite(ctx context.Context, in GrantsInviteInput) (*GrantsInviteOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[GrantsInviteOutput](s.client, ctx, "grants.invite", in)
 }
 
 // List calls grants.list.
@@ -5720,6 +9801,19 @@ func (s GrantsService) List(ctx context.Context, opts ...Option[GrantsListInput]
 	return callOperation[GrantsListOutput](s.client, ctx, "grants.list", in)
 }
 
+// ListInvites calls grants.list_invites.
+// Use WithInput to supply additional request fields.
+func (s GrantsService) ListInvites(ctx context.Context, opts ...Option[GrantsListInvitesInput]) (*GrantsListInvitesOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[GrantsListInvitesOutput](s.client, ctx, "grants.list_invites", in)
+}
+
 // PendingForMe calls grants.pending_for_me.
 // Use WithInput to supply additional request fields.
 func (s GrantsService) PendingForMe(ctx context.Context, opts ...Option[GrantsPendingForMeInput]) (*GrantsPendingForMeOutput, error) {
@@ -5728,6 +9822,17 @@ func (s GrantsService) PendingForMe(ctx context.Context, opts ...Option[GrantsPe
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[GrantsPendingForMeOutput](s.client, ctx, "grants.pending_for_me", in)
+}
+
+// Resolve calls grants.resolve.
+func (s GrantsService) Resolve(ctx context.Context, in GrantsResolveInput) (*GrantsResolveOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[GrantsResolveOutput](s.client, ctx, "grants.resolve", in)
 }
 
 // Revoke calls grants.revoke.
@@ -5792,6 +9897,28 @@ func (s HelpService) Search(ctx context.Context, query string, opts ...Option[He
 		in.Org = Ptr(s.client.identity.Org)
 	}
 	return callOperation[HelpSearchOutput](s.client, ctx, "help.search", in)
+}
+
+// Record calls hypothesis.record.
+func (s HypothesisService) Record(ctx context.Context, in HypothesisRecordInput) (*HypothesisRecordOutput, error) {
+	if in.Agent == "" {
+		in.Agent = s.client.identity.Agent
+	}
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[HypothesisRecordOutput](s.client, ctx, "hypothesis.record", in)
+}
+
+// MembersIn calls identity.members_in.
+func (s IdentityService) MembersIn(ctx context.Context, in IdentityMembersInInput) (*IdentityMembersInOutput, error) {
+	if in.Org == nil && s.client.identity.Org != "" {
+		in.Org = Ptr(s.client.identity.Org)
+	}
+	return callOperation[IdentityMembersInOutput](s.client, ctx, "identity.members_in", in)
 }
 
 // List calls inbox.list.
@@ -5899,6 +10026,76 @@ func (s InsightsService) Query(ctx context.Context, sql string, opts ...Option[I
 	return callOperation[InsightsQueryOutput](s.client, ctx, "insights.query", in)
 }
 
+// SQLAccess calls insights.sql_access.
+// Use WithInput to supply additional request fields.
+func (s InsightsService) SQLAccess(ctx context.Context, opts ...Option[InsightsSQLAccessInput]) (*InsightsSQLAccessOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[InsightsSQLAccessOutput](s.client, ctx, "insights.sql_access", in)
+}
+
+// BundleGetPart calls instance.bundle.get_part.
+func (s InstanceService) BundleGetPart(ctx context.Context, in InstanceBundleGetPartInput) (*InstanceBundleGetPartOutput, error) {
+	return callOperation[InstanceBundleGetPartOutput](s.client, ctx, "instance.bundle.get_part", in)
+}
+
+// BundlePutPart calls instance.bundle.put_part.
+func (s InstanceService) BundlePutPart(ctx context.Context, in InstanceBundlePutPartInput) (*InstanceBundlePutPartOutput, error) {
+	return callOperation[InstanceBundlePutPartOutput](s.client, ctx, "instance.bundle.put_part", in)
+}
+
+// Export calls instance.export.
+func (s InstanceService) Export(ctx context.Context, in InstanceExportInput) (*InstanceExportOutput, error) {
+	return callOperation[InstanceExportOutput](s.client, ctx, "instance.export", in)
+}
+
+// Import calls instance.import.
+// Use WithInput to supply additional request fields.
+func (s InstanceService) Import(ctx context.Context, bundleID string, opts ...Option[InstanceImportInput]) (*InstanceImportOutput, error) {
+	in := applyOptions(opts)
+	in.BundleID = bundleID
+	return callOperation[InstanceImportOutput](s.client, ctx, "instance.import", in)
+}
+
+// TransferDelete calls instance.transfer.delete.
+// Use WithInput to supply additional request fields.
+func (s InstanceService) TransferDelete(ctx context.Context, transferID string, opts ...Option[InstanceTransferDeleteInput]) (*InstanceTransferDeleteOutput, error) {
+	in := applyOptions(opts)
+	in.TransferID = transferID
+	return callOperation[InstanceTransferDeleteOutput](s.client, ctx, "instance.transfer.delete", in)
+}
+
+// TransferGet calls instance.transfer.get.
+// Use WithInput to supply additional request fields.
+func (s InstanceService) TransferGet(ctx context.Context, transferID string, opts ...Option[InstanceTransferGetInput]) (*InstanceTransferGetOutput, error) {
+	in := applyOptions(opts)
+	in.TransferID = transferID
+	return callOperation[InstanceTransferGetOutput](s.client, ctx, "instance.transfer.get", in)
+}
+
+// TransferList calls instance.transfer.list.
+// Use WithInput to supply additional request fields.
+func (s InstanceService) TransferList(ctx context.Context, opts ...Option[InstanceTransferListInput]) (*InstanceTransferListOutput, error) {
+	in := applyOptions(opts)
+	return callOperation[InstanceTransferListOutput](s.client, ctx, "instance.transfer.list", in)
+}
+
+// AccessExplain calls knowledge.access.explain.
+func (s KnowledgeService) AccessExplain(ctx context.Context, in KnowledgeAccessExplainInput) (*KnowledgeAccessExplainOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeAccessExplainOutput](s.client, ctx, "knowledge.access.explain", in)
+}
+
 // Add calls knowledge.add.
 func (s KnowledgeService) Add(ctx context.Context, in KnowledgeAddInput) (*KnowledgeAddOutput, error) {
 	if in.Agent == nil && s.client.identity.Agent != "" {
@@ -5938,6 +10135,19 @@ func (s KnowledgeService) BulkDelete(ctx context.Context, in KnowledgeBulkDelete
 	return callOperation[KnowledgeBulkDeleteOutput](s.client, ctx, "knowledge.bulk_delete", in)
 }
 
+// Catalog calls knowledge.catalog.
+// Use WithInput to supply additional request fields.
+func (s KnowledgeService) Catalog(ctx context.Context, opts ...Option[KnowledgeCatalogInput]) (*KnowledgeCatalogOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeCatalogOutput](s.client, ctx, "knowledge.catalog", in)
+}
+
 // CitationsCheck calls knowledge.citations.check.
 func (s KnowledgeService) CitationsCheck(ctx context.Context, in KnowledgeCitationsCheckInput) (*KnowledgeCitationsCheckOutput, error) {
 	if in.Namespace == "" {
@@ -5947,6 +10157,154 @@ func (s KnowledgeService) CitationsCheck(ctx context.Context, in KnowledgeCitati
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[KnowledgeCitationsCheckOutput](s.client, ctx, "knowledge.citations.check", in)
+}
+
+// CompositeApprove calls knowledge.composite.approve.
+func (s KnowledgeService) CompositeApprove(ctx context.Context, in KnowledgeCompositeApproveInput) (*KnowledgeCompositeApproveOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeCompositeApproveOutput](s.client, ctx, "knowledge.composite.approve", in)
+}
+
+// CompositeList calls knowledge.composite.list.
+// Use WithInput to supply additional request fields.
+func (s KnowledgeService) CompositeList(ctx context.Context, opts ...Option[KnowledgeCompositeListInput]) (*KnowledgeCompositeListOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeCompositeListOutput](s.client, ctx, "knowledge.composite.list", in)
+}
+
+// CompositeRemove calls knowledge.composite.remove.
+// Use WithInput to supply additional request fields.
+func (s KnowledgeService) CompositeRemove(ctx context.Context, name string, opts ...Option[KnowledgeCompositeRemoveInput]) (*KnowledgeCompositeRemoveOutput, error) {
+	in := applyOptions(opts)
+	in.Name = name
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeCompositeRemoveOutput](s.client, ctx, "knowledge.composite.remove", in)
+}
+
+// CompositeSet calls knowledge.composite.set.
+func (s KnowledgeService) CompositeSet(ctx context.Context, in KnowledgeCompositeSetInput) (*KnowledgeCompositeSetOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeCompositeSetOutput](s.client, ctx, "knowledge.composite.set", in)
+}
+
+// CorrectionsApply calls knowledge.corrections.apply.
+func (s KnowledgeService) CorrectionsApply(ctx context.Context, in KnowledgeCorrectionsApplyInput) (*KnowledgeCorrectionsApplyOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeCorrectionsApplyOutput](s.client, ctx, "knowledge.corrections.apply", in)
+}
+
+// CorrectionsCancel calls knowledge.corrections.cancel.
+func (s KnowledgeService) CorrectionsCancel(ctx context.Context, in KnowledgeCorrectionsCancelInput) (*KnowledgeCorrectionsCancelOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeCorrectionsCancelOutput](s.client, ctx, "knowledge.corrections.cancel", in)
+}
+
+// CorrectionsCheckpoint calls knowledge.corrections.checkpoint.
+func (s KnowledgeService) CorrectionsCheckpoint(ctx context.Context, in KnowledgeCorrectionsCheckpointInput) (*KnowledgeCorrectionsCheckpointOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeCorrectionsCheckpointOutput](s.client, ctx, "knowledge.corrections.checkpoint", in)
+}
+
+// CorrectionsClose calls knowledge.corrections.close.
+func (s KnowledgeService) CorrectionsClose(ctx context.Context, in KnowledgeCorrectionsCloseInput) (*KnowledgeCorrectionsCloseOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeCorrectionsCloseOutput](s.client, ctx, "knowledge.corrections.close", in)
+}
+
+// CorrectionsGet calls knowledge.corrections.get.
+// Use WithInput to supply additional request fields.
+func (s KnowledgeService) CorrectionsGet(ctx context.Context, correctionID string, opts ...Option[KnowledgeCorrectionsGetInput]) (*KnowledgeCorrectionsGetOutput, error) {
+	in := applyOptions(opts)
+	in.CorrectionID = correctionID
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeCorrectionsGetOutput](s.client, ctx, "knowledge.corrections.get", in)
+}
+
+// CorrectionsList calls knowledge.corrections.list.
+// Use WithInput to supply additional request fields.
+func (s KnowledgeService) CorrectionsList(ctx context.Context, opts ...Option[KnowledgeCorrectionsListInput]) (*KnowledgeCorrectionsListOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeCorrectionsListOutput](s.client, ctx, "knowledge.corrections.list", in)
+}
+
+// CorrectionsOpen calls knowledge.corrections.open.
+func (s KnowledgeService) CorrectionsOpen(ctx context.Context, in KnowledgeCorrectionsOpenInput) (*KnowledgeCorrectionsOpenOutput, error) {
+	if in.Agent == nil && s.client.identity.Agent != "" {
+		in.Agent = Ptr(s.client.identity.Agent)
+	}
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeCorrectionsOpenOutput](s.client, ctx, "knowledge.corrections.open", in)
+}
+
+// Covering calls knowledge.covering.
+// Use WithInput to supply additional request fields.
+func (s KnowledgeService) Covering(ctx context.Context, repo string, opts ...Option[KnowledgeCoveringInput]) (*KnowledgeCoveringOutput, error) {
+	in := applyOptions(opts)
+	in.Repo = repo
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeCoveringOutput](s.client, ctx, "knowledge.covering", in)
 }
 
 // DatasetApprove calls knowledge.dataset_approve.
@@ -6012,6 +10370,17 @@ func (s KnowledgeService) Delete(ctx context.Context, sourceURI string, opts ...
 	return callOperation[KnowledgeDeleteOutput](s.client, ctx, "knowledge.delete", in)
 }
 
+// DraftDecide calls knowledge.draft_decide.
+func (s KnowledgeService) DraftDecide(ctx context.Context, in KnowledgeDraftDecideInput) (*KnowledgeDraftDecideOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeDraftDecideOutput](s.client, ctx, "knowledge.draft_decide", in)
+}
+
 // Formats calls knowledge.formats.
 // Use WithInput to supply additional request fields.
 func (s KnowledgeService) Formats(ctx context.Context, opts ...Option[KnowledgeFormatsInput]) (*KnowledgeFormatsOutput, error) {
@@ -6054,9 +10423,12 @@ func (s KnowledgeService) GapsList(ctx context.Context, opts ...Option[Knowledge
 
 // Get calls knowledge.get.
 // Use WithInput to supply additional request fields.
+// If sourceURI is empty, options or the server supply the value.
 func (s KnowledgeService) Get(ctx context.Context, sourceURI string, opts ...Option[KnowledgeGetInput]) (*KnowledgeGetOutput, error) {
 	in := applyOptions(opts)
-	in.SourceURI = sourceURI
+	if sourceURI != "" {
+		in.SourceURI = Ptr(sourceURI)
+	}
 	if in.Namespace == "" {
 		in.Namespace = s.client.identity.Namespace
 	}
@@ -6066,8 +10438,25 @@ func (s KnowledgeService) Get(ctx context.Context, sourceURI string, opts ...Opt
 	return callOperation[KnowledgeGetOutput](s.client, ctx, "knowledge.get", in)
 }
 
+// Grep calls knowledge.grep.
+// Use WithInput to supply additional request fields.
+func (s KnowledgeService) Grep(ctx context.Context, pattern string, opts ...Option[KnowledgeGrepInput]) (*KnowledgeGrepOutput, error) {
+	in := applyOptions(opts)
+	in.Pattern = pattern
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeGrepOutput](s.client, ctx, "knowledge.grep", in)
+}
+
 // Ingest calls knowledge.ingest.
-func (s KnowledgeService) Ingest(ctx context.Context, in KnowledgeIngestInput) (*KnowledgeIngestOutput, error) {
+// Use WithInput to supply additional request fields.
+func (s KnowledgeService) Ingest(ctx context.Context, sourceURI string, opts ...Option[KnowledgeIngestInput]) (*KnowledgeIngestOutput, error) {
+	in := applyOptions(opts)
+	in.SourceURI = sourceURI
 	if in.Agent == nil && s.client.identity.Agent != "" {
 		in.Agent = Ptr(s.client.identity.Agent)
 	}
@@ -6092,6 +10481,20 @@ func (s KnowledgeService) IngestCancel(ctx context.Context, ingestionID string, 
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[KnowledgeIngestCancelOutput](s.client, ctx, "knowledge.ingest_cancel", in)
+}
+
+// IngestRetry calls knowledge.ingest_retry.
+// Use WithInput to supply additional request fields.
+func (s KnowledgeService) IngestRetry(ctx context.Context, ingestionID string, opts ...Option[KnowledgeIngestRetryInput]) (*KnowledgeIngestRetryOutput, error) {
+	in := applyOptions(opts)
+	in.IngestionID = ingestionID
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeIngestRetryOutput](s.client, ctx, "knowledge.ingest_retry", in)
 }
 
 // IngestStatus calls knowledge.ingest_status.
@@ -6119,6 +10522,94 @@ func (s KnowledgeService) Inspect(ctx context.Context, opts ...Option[KnowledgeI
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[KnowledgeInspectOutput](s.client, ctx, "knowledge.inspect", in)
+}
+
+// LegalHoldGet calls knowledge.legal_hold.get.
+// Use WithInput to supply additional request fields.
+func (s KnowledgeService) LegalHoldGet(ctx context.Context, holdID string, opts ...Option[KnowledgeLegalHoldGetInput]) (*KnowledgeLegalHoldGetOutput, error) {
+	in := applyOptions(opts)
+	in.HoldID = holdID
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeLegalHoldGetOutput](s.client, ctx, "knowledge.legal_hold.get", in)
+}
+
+// LegalHoldList calls knowledge.legal_hold.list.
+// Use WithInput to supply additional request fields.
+func (s KnowledgeService) LegalHoldList(ctx context.Context, opts ...Option[KnowledgeLegalHoldListInput]) (*KnowledgeLegalHoldListOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeLegalHoldListOutput](s.client, ctx, "knowledge.legal_hold.list", in)
+}
+
+// LegalHoldPlace calls knowledge.legal_hold.place.
+func (s KnowledgeService) LegalHoldPlace(ctx context.Context, in KnowledgeLegalHoldPlaceInput) (*KnowledgeLegalHoldPlaceOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeLegalHoldPlaceOutput](s.client, ctx, "knowledge.legal_hold.place", in)
+}
+
+// LegalHoldRelease calls knowledge.legal_hold.release.
+// Use WithInput to supply additional request fields.
+func (s KnowledgeService) LegalHoldRelease(ctx context.Context, holdID string, opts ...Option[KnowledgeLegalHoldReleaseInput]) (*KnowledgeLegalHoldReleaseOutput, error) {
+	in := applyOptions(opts)
+	in.HoldID = holdID
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeLegalHoldReleaseOutput](s.client, ctx, "knowledge.legal_hold.release", in)
+}
+
+// LegalHoldUpdate calls knowledge.legal_hold.update.
+// Use WithInput to supply additional request fields.
+func (s KnowledgeService) LegalHoldUpdate(ctx context.Context, holdID string, opts ...Option[KnowledgeLegalHoldUpdateInput]) (*KnowledgeLegalHoldUpdateOutput, error) {
+	in := applyOptions(opts)
+	in.HoldID = holdID
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeLegalHoldUpdateOutput](s.client, ctx, "knowledge.legal_hold.update", in)
+}
+
+// LinksAudit calls knowledge.links.audit.
+func (s KnowledgeService) LinksAudit(ctx context.Context, in KnowledgeLinksAuditInput) (*KnowledgeLinksAuditOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeLinksAuditOutput](s.client, ctx, "knowledge.links.audit", in)
+}
+
+// LinksConfirm calls knowledge.links.confirm.
+func (s KnowledgeService) LinksConfirm(ctx context.Context, in KnowledgeLinksConfirmInput) (*KnowledgeLinksConfirmOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeLinksConfirmOutput](s.client, ctx, "knowledge.links.confirm", in)
 }
 
 // List calls knowledge.list.
@@ -6259,6 +10750,17 @@ func (s KnowledgeService) ReportsList(ctx context.Context, opts ...Option[Knowle
 	return callOperation[KnowledgeReportsListOutput](s.client, ctx, "knowledge.reports.list", in)
 }
 
+// ReportsRequestRemoval calls knowledge.reports.request_removal.
+func (s KnowledgeService) ReportsRequestRemoval(ctx context.Context, in KnowledgeReportsRequestRemovalInput) (*KnowledgeReportsRequestRemovalOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeReportsRequestRemovalOutput](s.client, ctx, "knowledge.reports.request_removal", in)
+}
+
 // ReportsSubmit calls knowledge.reports.submit.
 func (s KnowledgeService) ReportsSubmit(ctx context.Context, in KnowledgeReportsSubmitInput) (*KnowledgeReportsSubmitOutput, error) {
 	if in.Agent == nil && s.client.identity.Agent != "" {
@@ -6299,6 +10801,61 @@ func (s KnowledgeService) Restore(ctx context.Context, sourceURI string, opts ..
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[KnowledgeRestoreOutput](s.client, ctx, "knowledge.restore", in)
+}
+
+// SchemaChecksGet calls knowledge.schema_checks.get.
+func (s KnowledgeService) SchemaChecksGet(ctx context.Context, in KnowledgeSchemaChecksGetInput) (*KnowledgeSchemaChecksGetOutput, error) {
+	if in.Agent == nil && s.client.identity.Agent != "" {
+		in.Agent = Ptr(s.client.identity.Agent)
+	}
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeSchemaChecksGetOutput](s.client, ctx, "knowledge.schema_checks.get", in)
+}
+
+// SchemaChecksList calls knowledge.schema_checks.list.
+// Use WithInput to supply additional request fields.
+func (s KnowledgeService) SchemaChecksList(ctx context.Context, opts ...Option[KnowledgeSchemaChecksListInput]) (*KnowledgeSchemaChecksListOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeSchemaChecksListOutput](s.client, ctx, "knowledge.schema_checks.list", in)
+}
+
+// SchemaChecksRun calls knowledge.schema_checks.run.
+func (s KnowledgeService) SchemaChecksRun(ctx context.Context, in KnowledgeSchemaChecksRunInput) (*KnowledgeSchemaChecksRunOutput, error) {
+	if in.Agent == nil && s.client.identity.Agent != "" {
+		in.Agent = Ptr(s.client.identity.Agent)
+	}
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeSchemaChecksRunOutput](s.client, ctx, "knowledge.schema_checks.run", in)
+}
+
+// SchemaChecksSet calls knowledge.schema_checks.set.
+func (s KnowledgeService) SchemaChecksSet(ctx context.Context, in KnowledgeSchemaChecksSetInput) (*KnowledgeSchemaChecksSetOutput, error) {
+	if in.Agent == nil && s.client.identity.Agent != "" {
+		in.Agent = Ptr(s.client.identity.Agent)
+	}
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeSchemaChecksSetOutput](s.client, ctx, "knowledge.schema_checks.set", in)
 }
 
 // Search calls knowledge.search.
@@ -6345,6 +10902,48 @@ func (s KnowledgeService) SourceCheck(ctx context.Context, name string, opts ...
 	return callOperation[KnowledgeSourceCheckOutput](s.client, ctx, "knowledge.source.check", in)
 }
 
+// SourceExclude calls knowledge.source.exclude.
+// Use WithInput to supply additional request fields.
+func (s KnowledgeService) SourceExclude(ctx context.Context, name string, opts ...Option[KnowledgeSourceExcludeInput]) (*KnowledgeSourceExcludeOutput, error) {
+	in := applyOptions(opts)
+	in.Name = name
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeSourceExcludeOutput](s.client, ctx, "knowledge.source.exclude", in)
+}
+
+// SourceHeld calls knowledge.source.held.
+// Use WithInput to supply additional request fields.
+func (s KnowledgeService) SourceHeld(ctx context.Context, name string, opts ...Option[KnowledgeSourceHeldInput]) (*KnowledgeSourceHeldOutput, error) {
+	in := applyOptions(opts)
+	in.Name = name
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeSourceHeldOutput](s.client, ctx, "knowledge.source.held", in)
+}
+
+// SourceImportArchive calls knowledge.source.import_archive.
+// Use WithInput to supply additional request fields.
+func (s KnowledgeService) SourceImportArchive(ctx context.Context, name string, opts ...Option[KnowledgeSourceImportArchiveInput]) (*KnowledgeSourceImportArchiveOutput, error) {
+	in := applyOptions(opts)
+	in.Name = name
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeSourceImportArchiveOutput](s.client, ctx, "knowledge.source.import_archive", in)
+}
+
 // SourceInspect calls knowledge.source.inspect.
 // Use WithInput to supply additional request fields.
 func (s KnowledgeService) SourceInspect(ctx context.Context, name string, opts ...Option[KnowledgeSourceInspectInput]) (*KnowledgeSourceInspectOutput, error) {
@@ -6370,6 +10969,16 @@ func (s KnowledgeService) SourceList(ctx context.Context, opts ...Option[Knowled
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[KnowledgeSourceListOutput](s.client, ctx, "knowledge.source.list", in)
+}
+
+// SourceListOrg calls knowledge.source.list_org.
+// Use WithInput to supply additional request fields.
+func (s KnowledgeService) SourceListOrg(ctx context.Context, opts ...Option[KnowledgeSourceListOrgInput]) (*KnowledgeSourceListOrgOutput, error) {
+	in := applyOptions(opts)
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeSourceListOrgOutput](s.client, ctx, "knowledge.source.list_org", in)
 }
 
 // SourceLive calls knowledge.source.live.
@@ -6458,6 +11067,34 @@ func (s KnowledgeService) SourceRotate(ctx context.Context, in KnowledgeSourceRo
 	return callOperation[KnowledgeSourceRotateOutput](s.client, ctx, "knowledge.source.rotate", in)
 }
 
+// SourceSetRetention calls knowledge.source.set_retention.
+// Use WithInput to supply additional request fields.
+func (s KnowledgeService) SourceSetRetention(ctx context.Context, name string, opts ...Option[KnowledgeSourceSetRetentionInput]) (*KnowledgeSourceSetRetentionOutput, error) {
+	in := applyOptions(opts)
+	in.Name = name
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeSourceSetRetentionOutput](s.client, ctx, "knowledge.source.set_retention", in)
+}
+
+// SourceSetRules calls knowledge.source.set_rules.
+// Use WithInput to supply additional request fields.
+func (s KnowledgeService) SourceSetRules(ctx context.Context, name string, opts ...Option[KnowledgeSourceSetRulesInput]) (*KnowledgeSourceSetRulesOutput, error) {
+	in := applyOptions(opts)
+	in.Name = name
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeSourceSetRulesOutput](s.client, ctx, "knowledge.source.set_rules", in)
+}
+
 // SourceSyncNow calls knowledge.source.sync_now.
 // Use WithInput to supply additional request fields.
 func (s KnowledgeService) SourceSyncNow(ctx context.Context, name string, opts ...Option[KnowledgeSourceSyncNowInput]) (*KnowledgeSourceSyncNowOutput, error) {
@@ -6516,6 +11153,17 @@ func (s KnowledgeService) SourceWorkerPut(ctx context.Context, in KnowledgeSourc
 	return callOperation[KnowledgeSourceWorkerPutOutput](s.client, ctx, "knowledge.source.worker.put", in)
 }
 
+// SourceWorkerRenew calls knowledge.source.worker.renew.
+func (s KnowledgeService) SourceWorkerRenew(ctx context.Context, in KnowledgeSourceWorkerRenewInput) (*KnowledgeSourceWorkerRenewOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeSourceWorkerRenewOutput](s.client, ctx, "knowledge.source.worker.renew", in)
+}
+
 // SourceWorkerStored calls knowledge.source.worker.stored.
 func (s KnowledgeService) SourceWorkerStored(ctx context.Context, in KnowledgeSourceWorkerStoredInput) (*KnowledgeSourceWorkerStoredOutput, error) {
 	if in.Namespace == "" {
@@ -6560,6 +11208,39 @@ func (s KnowledgeService) SourceWorkerAssign(ctx context.Context, in KnowledgeSo
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[KnowledgeSourceWorkerAssignOutput](s.client, ctx, "knowledge.source.worker_assign", in)
+}
+
+// SourceWorkerAssignPreview calls knowledge.source.worker_assign_preview.
+func (s KnowledgeService) SourceWorkerAssignPreview(ctx context.Context, in KnowledgeSourceWorkerAssignPreviewInput) (*KnowledgeSourceWorkerAssignPreviewOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeSourceWorkerAssignPreviewOutput](s.client, ctx, "knowledge.source.worker_assign_preview", in)
+}
+
+// SourceWorkerCapabilities calls knowledge.source.worker_capabilities.
+func (s KnowledgeService) SourceWorkerCapabilities(ctx context.Context, in KnowledgeSourceWorkerCapabilitiesInput) (*KnowledgeSourceWorkerCapabilitiesOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeSourceWorkerCapabilitiesOutput](s.client, ctx, "knowledge.source.worker_capabilities", in)
+}
+
+// SourceWorkerDisconnect calls knowledge.source.worker_disconnect.
+func (s KnowledgeService) SourceWorkerDisconnect(ctx context.Context, in KnowledgeSourceWorkerDisconnectInput) (*KnowledgeSourceWorkerDisconnectOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeSourceWorkerDisconnectOutput](s.client, ctx, "knowledge.source.worker_disconnect", in)
 }
 
 // SourceWorkerEnroll calls knowledge.source.worker_enroll.
@@ -6617,6 +11298,17 @@ func (s KnowledgeService) SourceWorkerRegister(ctx context.Context, in Knowledge
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[KnowledgeSourceWorkerRegisterOutput](s.client, ctx, "knowledge.source.worker_register", in)
+}
+
+// SourceWorkerResources calls knowledge.source.worker_resources.
+func (s KnowledgeService) SourceWorkerResources(ctx context.Context, in KnowledgeSourceWorkerResourcesInput) (*KnowledgeSourceWorkerResourcesOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeSourceWorkerResourcesOutput](s.client, ctx, "knowledge.source.worker_resources", in)
 }
 
 // SourceWorkerUnlink calls knowledge.source.worker_unlink.
@@ -6694,7 +11386,10 @@ func (s KnowledgeService) SuitesPublish(ctx context.Context, in KnowledgeSuitesP
 }
 
 // SuitesResults calls knowledge.suites.results.
-func (s KnowledgeService) SuitesResults(ctx context.Context, in KnowledgeSuitesResultsInput) (*KnowledgeSuitesResultsOutput, error) {
+// Use WithInput to supply additional request fields.
+func (s KnowledgeService) SuitesResults(ctx context.Context, contentSHA256 string, opts ...Option[KnowledgeSuitesResultsInput]) (*KnowledgeSuitesResultsOutput, error) {
+	in := applyOptions(opts)
+	in.ContentSHA256 = contentSHA256
 	if in.Namespace == "" {
 		in.Namespace = s.client.identity.Namespace
 	}
@@ -6757,6 +11452,33 @@ func (s KnowledgeService) Upsert(ctx context.Context, in KnowledgeUpsertInput) (
 	return callOperation[KnowledgeUpsertOutput](s.client, ctx, "knowledge.upsert", in)
 }
 
+// VectorSearchSet calls knowledge.vector_search_set.
+// Use WithInput to supply additional request fields.
+func (s KnowledgeService) VectorSearchSet(ctx context.Context, method string, opts ...Option[KnowledgeVectorSearchSetInput]) (*KnowledgeVectorSearchSetOutput, error) {
+	in := applyOptions(opts)
+	in.Method = method
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeVectorSearchSetOutput](s.client, ctx, "knowledge.vector_search_set", in)
+}
+
+// VectorSearchStatus calls knowledge.vector_search_status.
+// Use WithInput to supply additional request fields.
+func (s KnowledgeService) VectorSearchStatus(ctx context.Context, opts ...Option[KnowledgeVectorSearchStatusInput]) (*KnowledgeVectorSearchStatusOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[KnowledgeVectorSearchStatusOutput](s.client, ctx, "knowledge.vector_search_status", in)
+}
+
 // List calls learnings.list.
 // Use WithInput to supply additional request fields.
 func (s LearningsService) List(ctx context.Context, opts ...Option[LearningsListInput]) (*LearningsListOutput, error) {
@@ -6794,6 +11516,104 @@ func (s LearningsService) Review(ctx context.Context, in LearningsReviewInput) (
 	return callOperation[LearningsReviewOutput](s.client, ctx, "learnings.review", in)
 }
 
+// Query calls live.query.
+// Use WithInput to supply additional request fields.
+func (s LiveService) Query(ctx context.Context, opts ...Option[LiveQueryInput]) (*LiveQueryOutput, error) {
+	in := applyOptions(opts)
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[LiveQueryOutput](s.client, ctx, "live.query", in)
+}
+
+// SourceAdd calls live.source.add.
+// Use WithInput to supply additional request fields.
+func (s LiveService) SourceAdd(ctx context.Context, name string, opts ...Option[LiveSourceAddInput]) (*LiveSourceAddOutput, error) {
+	in := applyOptions(opts)
+	in.Name = name
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[LiveSourceAddOutput](s.client, ctx, "live.source.add", in)
+}
+
+// SourceApprove calls live.source.approve.
+func (s LiveService) SourceApprove(ctx context.Context, in LiveSourceApproveInput) (*LiveSourceApproveOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[LiveSourceApproveOutput](s.client, ctx, "live.source.approve", in)
+}
+
+// SourceCheck calls live.source.check.
+// Use WithInput to supply additional request fields.
+func (s LiveService) SourceCheck(ctx context.Context, name string, opts ...Option[LiveSourceCheckInput]) (*LiveSourceCheckOutput, error) {
+	in := applyOptions(opts)
+	in.Name = name
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[LiveSourceCheckOutput](s.client, ctx, "live.source.check", in)
+}
+
+// SourceList calls live.source.list.
+// Use WithInput to supply additional request fields.
+func (s LiveService) SourceList(ctx context.Context, opts ...Option[LiveSourceListInput]) (*LiveSourceListOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[LiveSourceListOutput](s.client, ctx, "live.source.list", in)
+}
+
+// SourceRemove calls live.source.remove.
+// Use WithInput to supply additional request fields.
+func (s LiveService) SourceRemove(ctx context.Context, name string, opts ...Option[LiveSourceRemoveInput]) (*LiveSourceRemoveOutput, error) {
+	in := applyOptions(opts)
+	in.Name = name
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[LiveSourceRemoveOutput](s.client, ctx, "live.source.remove", in)
+}
+
+// SourceRotate calls live.source.rotate.
+func (s LiveService) SourceRotate(ctx context.Context, in LiveSourceRotateInput) (*LiveSourceRotateOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[LiveSourceRotateOutput](s.client, ctx, "live.source.rotate", in)
+}
+
+// SourceSetSpec calls live.source.set_spec.
+func (s LiveService) SourceSetSpec(ctx context.Context, in LiveSourceSetSpecInput) (*LiveSourceSetSpecOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[LiveSourceSetSpecOutput](s.client, ctx, "live.source.set_spec", in)
+}
+
 // AgentsList calls memory.agents_list.
 // Use WithInput to supply additional request fields.
 func (s MemoryService) AgentsList(ctx context.Context, opts ...Option[MemoryAgentsListInput]) (*MemoryAgentsListOutput, error) {
@@ -6826,6 +11646,17 @@ func (s MemoryService) Aggregate(ctx context.Context, opts ...Option[MemoryAggre
 	return callOperation[MemoryAggregateOutput](s.client, ctx, "memory.aggregate", in)
 }
 
+// Amend calls memory.amend.
+func (s MemoryService) Amend(ctx context.Context, in MemoryAmendInput) (*MemoryAmendOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[MemoryAmendOutput](s.client, ctx, "memory.amend", in)
+}
+
 // AppendBatch calls memory.append_batch.
 func (s MemoryService) AppendBatch(ctx context.Context, in MemoryAppendBatchInput) (*MemoryAppendBatchOutput, error) {
 	if in.Agent == "" {
@@ -6854,13 +11685,29 @@ func (s MemoryService) Apply(ctx context.Context, in MemoryApplyInput) (*MemoryA
 	return callOperation[MemoryApplyOutput](s.client, ctx, "memory.apply", in)
 }
 
+// ApplyEverywhere calls memory.apply_everywhere.
+// Use WithInput to supply additional request fields.
+func (s MemoryService) ApplyEverywhere(ctx context.Context, opts ...Option[MemoryApplyEverywhereInput]) (*MemoryApplyEverywhereOutput, error) {
+	in := applyOptions(opts)
+	if in.Agent == nil && s.client.identity.Agent != "" {
+		in.Agent = Ptr(s.client.identity.Agent)
+	}
+	if in.Namespace == nil && s.client.identity.Namespace != "" {
+		in.Namespace = Ptr(s.client.identity.Namespace)
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[MemoryApplyEverywhereOutput](s.client, ctx, "memory.apply_everywhere", in)
+}
+
 // Ask calls memory.ask.
 // Use WithInput to supply additional request fields.
 func (s MemoryService) Ask(ctx context.Context, query string, opts ...Option[MemoryAskInput]) (*MemoryAskOutput, error) {
 	in := applyOptions(opts)
 	in.Query = query
-	if in.Agent == nil && s.client.identity.Agent != "" {
-		in.Agent = Ptr(s.client.identity.Agent)
+	if in.Agent == nil {
+		in.Agent = Ptr("*")
 	}
 	if in.Namespace == "" {
 		in.Namespace = s.client.identity.Namespace
@@ -6957,6 +11804,74 @@ func (s MemoryService) BulkSet(ctx context.Context, in MemoryBulkSetInput) (*Mem
 	return callOperation[MemoryBulkSetOutput](s.client, ctx, "memory.bulk_set", in)
 }
 
+// Chain calls memory.chain.
+// Use WithInput to supply additional request fields.
+func (s MemoryService) Chain(ctx context.Context, memoryKey string, opts ...Option[MemoryChainInput]) (*MemoryChainOutput, error) {
+	in := applyOptions(opts)
+	in.MemoryKey = memoryKey
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[MemoryChainOutput](s.client, ctx, "memory.chain", in)
+}
+
+// ChangeRequestDecide calls memory.change_request_decide.
+func (s MemoryService) ChangeRequestDecide(ctx context.Context, in MemoryChangeRequestDecideInput) (*MemoryChangeRequestDecideOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[MemoryChangeRequestDecideOutput](s.client, ctx, "memory.change_request_decide", in)
+}
+
+// ChangeRequests calls memory.change_requests.
+// Use WithInput to supply additional request fields.
+func (s MemoryService) ChangeRequests(ctx context.Context, opts ...Option[MemoryChangeRequestsInput]) (*MemoryChangeRequestsOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[MemoryChangeRequestsOutput](s.client, ctx, "memory.change_requests", in)
+}
+
+// Changes calls memory.changes.
+// Use WithInput to supply additional request fields.
+func (s MemoryService) Changes(ctx context.Context, since string, opts ...Option[MemoryChangesInput]) (*MemoryChangesOutput, error) {
+	in := applyOptions(opts)
+	in.Since = since
+	if len(in.Agent) == 0 && s.client.identity.Agent != "" {
+		in.Agent = Some(s.client.identity.Agent)
+	}
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[MemoryChangesOutput](s.client, ctx, "memory.changes", in)
+}
+
+// CleanUp calls memory.clean_up.
+// Use WithInput to supply additional request fields.
+func (s MemoryService) CleanUp(ctx context.Context, opts ...Option[MemoryCleanUpInput]) (*MemoryCleanUpOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[MemoryCleanUpOutput](s.client, ctx, "memory.clean_up", in)
+}
+
 // Clear calls memory.clear.
 // Use WithInput to supply additional request fields.
 func (s MemoryService) Clear(ctx context.Context, confirmSubject string, opts ...Option[MemoryClearInput]) (*MemoryClearOutput, error) {
@@ -6985,6 +11900,20 @@ func (s MemoryService) Consolidate(ctx context.Context, opts ...Option[MemoryCon
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[MemoryConsolidateOutput](s.client, ctx, "memory.consolidate", in)
+}
+
+// ConsolidateApply calls memory.consolidate_apply.
+func (s MemoryService) ConsolidateApply(ctx context.Context, in MemoryConsolidateApplyInput) (*MemoryConsolidateApplyOutput, error) {
+	if in.Agent == "" {
+		in.Agent = s.client.identity.Agent
+	}
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[MemoryConsolidateApplyOutput](s.client, ctx, "memory.consolidate_apply", in)
 }
 
 // CopyRuleDelete calls memory.copy_rule.delete.
@@ -7148,8 +12077,8 @@ func (s MemoryService) DeleteVersion(ctx context.Context, in MemoryDeleteVersion
 func (s MemoryService) Demonstrate(ctx context.Context, query string, opts ...Option[MemoryDemonstrateInput]) (*MemoryDemonstrateOutput, error) {
 	in := applyOptions(opts)
 	in.Query = query
-	if in.Agent == nil && s.client.identity.Agent != "" {
-		in.Agent = Ptr(s.client.identity.Agent)
+	if in.Agent == nil {
+		in.Agent = Ptr("*")
 	}
 	if in.Namespace == "" {
 		in.Namespace = s.client.identity.Namespace
@@ -7248,8 +12177,8 @@ func (s MemoryService) ExtractionRetryMine(ctx context.Context, in MemoryExtract
 // Use WithInput to supply additional request fields.
 func (s MemoryService) ExtractionStatus(ctx context.Context, opts ...Option[MemoryExtractionStatusInput]) (*MemoryExtractionStatusOutput, error) {
 	in := applyOptions(opts)
-	if in.Agent == nil && s.client.identity.Agent != "" {
-		in.Agent = Ptr(s.client.identity.Agent)
+	if in.Agent == nil {
+		in.Agent = Ptr("*")
 	}
 	if in.Namespace == "" {
 		in.Namespace = s.client.identity.Namespace
@@ -7290,8 +12219,8 @@ func (s MemoryService) ForFile(ctx context.Context, path string, opts ...Option[
 func (s MemoryService) Get(ctx context.Context, memoryKey string, opts ...Option[MemoryGetInput]) (*MemoryGetOutput, error) {
 	in := applyOptions(opts)
 	in.MemoryKey = memoryKey
-	if in.Agent == "" {
-		in.Agent = s.client.identity.Agent
+	if in.Agent == nil && s.client.identity.Agent != "" {
+		in.Agent = Ptr(s.client.identity.Agent)
 	}
 	if in.Namespace == "" {
 		in.Namespace = s.client.identity.Namespace
@@ -7401,6 +12330,28 @@ func (s MemoryService) Inspect(ctx context.Context, in MemoryInspectInput) (*Mem
 	return callOperation[MemoryInspectOutput](s.client, ctx, "memory.inspect", in)
 }
 
+// InstructionsPlan calls memory.instructions_plan.
+// Use WithInput to supply additional request fields.
+func (s MemoryService) InstructionsPlan(ctx context.Context, repo string, opts ...Option[MemoryInstructionsPlanInput]) (*MemoryInstructionsPlanOutput, error) {
+	in := applyOptions(opts)
+	in.Repo = repo
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[MemoryInstructionsPlanOutput](s.client, ctx, "memory.instructions_plan", in)
+}
+
+// InstructionsSync calls memory.instructions_sync.
+// Use WithInput to supply additional request fields.
+func (s MemoryService) InstructionsSync(ctx context.Context, repo string, opts ...Option[MemoryInstructionsSyncInput]) (*MemoryInstructionsSyncOutput, error) {
+	in := applyOptions(opts)
+	in.Repo = repo
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[MemoryInstructionsSyncOutput](s.client, ctx, "memory.instructions_sync", in)
+}
+
 // Keys calls memory.keys.
 // Use WithInput to supply additional request fields.
 func (s MemoryService) Keys(ctx context.Context, opts ...Option[MemoryKeysInput]) (*MemoryKeysOutput, error) {
@@ -7484,6 +12435,20 @@ func (s MemoryService) Move(ctx context.Context, in MemoryMoveInput) (*MemoryMov
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[MemoryMoveOutput](s.client, ctx, "memory.move", in)
+}
+
+// MoveToTeam calls memory.move_to_team.
+// Use WithInput to supply additional request fields.
+func (s MemoryService) MoveToTeam(ctx context.Context, memoryKey string, opts ...Option[MemoryMoveToTeamInput]) (*MemoryMoveToTeamOutput, error) {
+	in := applyOptions(opts)
+	in.MemoryKey = memoryKey
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[MemoryMoveToTeamOutput](s.client, ctx, "memory.move_to_team", in)
 }
 
 // Outcome calls memory.outcome.
@@ -7779,8 +12744,8 @@ func (s MemoryService) Restore(ctx context.Context, memoryKey string, opts ...Op
 func (s MemoryService) Search(ctx context.Context, query string, opts ...Option[MemorySearchInput]) (*MemorySearchOutput, error) {
 	in := applyOptions(opts)
 	in.Query = query
-	if in.Agent == nil && s.client.identity.Agent != "" {
-		in.Agent = Ptr(s.client.identity.Agent)
+	if in.Agent == nil {
+		in.Agent = Ptr("*")
 	}
 	if in.Namespace == "" {
 		in.Namespace = s.client.identity.Namespace
@@ -7796,8 +12761,8 @@ func (s MemoryService) Search(ctx context.Context, query string, opts ...Option[
 func (s MemoryService) SearchTrace(ctx context.Context, query string, opts ...Option[MemorySearchTraceInput]) (*MemorySearchTraceOutput, error) {
 	in := applyOptions(opts)
 	in.Query = query
-	if in.Agent == nil && s.client.identity.Agent != "" {
-		in.Agent = Ptr(s.client.identity.Agent)
+	if in.Agent == nil {
+		in.Agent = Ptr("*")
 	}
 	if in.Namespace == "" {
 		in.Namespace = s.client.identity.Namespace
@@ -7836,6 +12801,23 @@ func (s MemoryService) Set(ctx context.Context, in MemorySetInput) (*MemorySetOu
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[MemorySetOutput](s.client, ctx, "memory.set", in)
+}
+
+// SetAside calls memory.set_aside.
+// Use WithInput to supply additional request fields.
+func (s MemoryService) SetAside(ctx context.Context, memoryKey string, opts ...Option[MemorySetAsideInput]) (*MemorySetAsideOutput, error) {
+	in := applyOptions(opts)
+	in.MemoryKey = memoryKey
+	if in.Agent == "" {
+		in.Agent = s.client.identity.Agent
+	}
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[MemorySetAsideOutput](s.client, ctx, "memory.set_aside", in)
 }
 
 // SetFromMessages calls memory.set_from_messages.
@@ -7877,6 +12859,46 @@ func (s MemoryService) Statuses(ctx context.Context, in MemoryStatusesInput) (*M
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[MemoryStatusesOutput](s.client, ctx, "memory.statuses", in)
+}
+
+// SuggestChange calls memory.suggest_change.
+// Use WithInput to supply additional request fields.
+func (s MemoryService) SuggestChange(ctx context.Context, opts ...Option[MemorySuggestChangeInput]) (*MemorySuggestChangeOutput, error) {
+	in := applyOptions(opts)
+	if in.Agent == nil && s.client.identity.Agent != "" {
+		in.Agent = Ptr(s.client.identity.Agent)
+	}
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[MemorySuggestChangeOutput](s.client, ctx, "memory.suggest_change", in)
+}
+
+// SuggestionDecide calls memory.suggestion_decide.
+func (s MemoryService) SuggestionDecide(ctx context.Context, in MemorySuggestionDecideInput) (*MemorySuggestionDecideOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[MemorySuggestionDecideOutput](s.client, ctx, "memory.suggestion_decide", in)
+}
+
+// Suggestions calls memory.suggestions.
+// Use WithInput to supply additional request fields.
+func (s MemoryService) Suggestions(ctx context.Context, opts ...Option[MemorySuggestionsInput]) (*MemorySuggestionsOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[MemorySuggestionsOutput](s.client, ctx, "memory.suggestions", in)
 }
 
 // SweepExpired calls memory.sweep_expired.
@@ -7981,6 +13003,77 @@ func (s MemoryService) UpdateByID(ctx context.Context, memoryID string, opts ...
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[MemoryUpdateByIDOutput](s.client, ctx, "memory.update_by_id", in)
+}
+
+// UserCorrectionsAccept calls memory.user_corrections.accept.
+// Use WithInput to supply additional request fields.
+func (s MemoryService) UserCorrectionsAccept(ctx context.Context, offerID string, opts ...Option[MemoryUserCorrectionsAcceptInput]) (*MemoryUserCorrectionsAcceptOutput, error) {
+	in := applyOptions(opts)
+	in.OfferID = offerID
+	if in.Agent == "" {
+		in.Agent = s.client.identity.Agent
+	}
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[MemoryUserCorrectionsAcceptOutput](s.client, ctx, "memory.user_corrections.accept", in)
+}
+
+// UserCorrectionsDecline calls memory.user_corrections.decline.
+// Use WithInput to supply additional request fields.
+func (s MemoryService) UserCorrectionsDecline(ctx context.Context, offerID string, opts ...Option[MemoryUserCorrectionsDeclineInput]) (*MemoryUserCorrectionsDeclineOutput, error) {
+	in := applyOptions(opts)
+	in.OfferID = offerID
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[MemoryUserCorrectionsDeclineOutput](s.client, ctx, "memory.user_corrections.decline", in)
+}
+
+// UserCorrectionsDismiss calls memory.user_corrections.dismiss.
+// Use WithInput to supply additional request fields.
+func (s MemoryService) UserCorrectionsDismiss(ctx context.Context, opts ...Option[MemoryUserCorrectionsDismissInput]) (*MemoryUserCorrectionsDismissOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[MemoryUserCorrectionsDismissOutput](s.client, ctx, "memory.user_corrections.dismiss", in)
+}
+
+// UserCorrectionsList calls memory.user_corrections.list.
+// Use WithInput to supply additional request fields.
+func (s MemoryService) UserCorrectionsList(ctx context.Context, opts ...Option[MemoryUserCorrectionsListInput]) (*MemoryUserCorrectionsListOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[MemoryUserCorrectionsListOutput](s.client, ctx, "memory.user_corrections.list", in)
+}
+
+// UserCorrectionsUndecline calls memory.user_corrections.undecline.
+// Use WithInput to supply additional request fields.
+func (s MemoryService) UserCorrectionsUndecline(ctx context.Context, subject string, opts ...Option[MemoryUserCorrectionsUndeclineInput]) (*MemoryUserCorrectionsUndeclineOutput, error) {
+	in := applyOptions(opts)
+	in.Subject = subject
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[MemoryUserCorrectionsUndeclineOutput](s.client, ctx, "memory.user_corrections.undecline", in)
 }
 
 // Verify calls memory.verify.
@@ -8101,12 +13194,24 @@ func (s NamespaceService) CancelRequest(ctx context.Context, namespace string, o
 	in := applyOptions(opts)
 	in.Namespace = namespace
 	if err := requireNamedNamespace("namespace.cancel_request", in.Namespace); err != nil {
+		responseCapture(ctx).store(nil)
 		return nil, err
 	}
 	if in.Org == "" {
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[NamespaceCancelRequestOutput](s.client, ctx, "namespace.cancel_request", in)
+}
+
+// ConfirmOntology calls namespace.confirm_ontology.
+func (s NamespaceService) ConfirmOntology(ctx context.Context, in NamespaceConfirmOntologyInput) (*NamespaceConfirmOntologyOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[NamespaceConfirmOntologyOutput](s.client, ctx, "namespace.confirm_ontology", in)
 }
 
 // Delete calls namespace.delete.
@@ -8116,12 +13221,26 @@ func (s NamespaceService) Delete(ctx context.Context, namespace string, opts ...
 	in := applyOptions(opts)
 	in.Namespace = namespace
 	if err := requireNamedNamespace("namespace.delete", in.Namespace); err != nil {
+		responseCapture(ctx).store(nil)
 		return nil, err
 	}
 	if in.Org == "" {
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[NamespaceDeleteOutput](s.client, ctx, "namespace.delete", in)
+}
+
+// FindingsHistory calls namespace.findings_history.
+// Use WithInput to supply additional request fields.
+func (s NamespaceService) FindingsHistory(ctx context.Context, opts ...Option[NamespaceFindingsHistoryInput]) (*NamespaceFindingsHistoryOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[NamespaceFindingsHistoryOutput](s.client, ctx, "namespace.findings_history", in)
 }
 
 // Get calls namespace.get.
@@ -8174,6 +13293,19 @@ func (s NamespaceService) GuideSet(ctx context.Context, in NamespaceGuideSetInpu
 	return callOperation[NamespaceGuideSetOutput](s.client, ctx, "namespace.guide_set", in)
 }
 
+// HistoryCoverage calls namespace.history_coverage.
+// Use WithInput to supply additional request fields.
+func (s NamespaceService) HistoryCoverage(ctx context.Context, opts ...Option[NamespaceHistoryCoverageInput]) (*NamespaceHistoryCoverageOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[NamespaceHistoryCoverageOutput](s.client, ctx, "namespace.history_coverage", in)
+}
+
 // Inventory calls namespace.inventory.
 // Use WithInput to supply additional request fields.
 func (s NamespaceService) Inventory(ctx context.Context, opts ...Option[NamespaceInventoryInput]) (*NamespaceInventoryOutput, error) {
@@ -8194,6 +13326,7 @@ func (s NamespaceService) Join(ctx context.Context, namespace string, opts ...Op
 	in := applyOptions(opts)
 	in.Namespace = namespace
 	if err := requireNamedNamespace("namespace.join", in.Namespace); err != nil {
+		responseCapture(ctx).store(nil)
 		return nil, err
 	}
 	if in.Org == "" {
@@ -8209,6 +13342,7 @@ func (s NamespaceService) Leave(ctx context.Context, namespace string, opts ...O
 	in := applyOptions(opts)
 	in.Namespace = namespace
 	if err := requireNamedNamespace("namespace.leave", in.Namespace); err != nil {
+		responseCapture(ctx).store(nil)
 		return nil, err
 	}
 	if in.Org == "" {
@@ -8225,6 +13359,16 @@ func (s NamespaceService) List(ctx context.Context, opts ...Option[NamespaceList
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[NamespaceListOutput](s.client, ctx, "namespace.list", in)
+}
+
+// ListAccessible calls namespace.list_accessible.
+// Use WithInput to supply additional request fields.
+func (s NamespaceService) ListAccessible(ctx context.Context, opts ...Option[NamespaceListAccessibleInput]) (*NamespaceListAccessibleOutput, error) {
+	in := applyOptions(opts)
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[NamespaceListAccessibleOutput](s.client, ctx, "namespace.list_accessible", in)
 }
 
 // ListCategories calls namespace.list_categories.
@@ -8270,6 +13414,7 @@ func (s NamespaceService) MarkSeen(ctx context.Context, namespace string, opts .
 	in := applyOptions(opts)
 	in.Namespace = namespace
 	if err := requireNamedNamespace("namespace.mark_seen", in.Namespace); err != nil {
+		responseCapture(ctx).store(nil)
 		return nil, err
 	}
 	if in.Org == "" {
@@ -8282,6 +13427,7 @@ func (s NamespaceService) MarkSeen(ctx context.Context, namespace string, opts .
 // The namespace must be named explicitly.
 func (s NamespaceService) Register(ctx context.Context, in NamespaceRegisterInput) (*NamespaceRegisterOutput, error) {
 	if err := requireNamedNamespace("namespace.register", in.Namespace); err != nil {
+		responseCapture(ctx).store(nil)
 		return nil, err
 	}
 	if in.Org == "" {
@@ -8331,6 +13477,7 @@ func (s NamespaceService) Rollback(ctx context.Context, asOf string, opts ...Opt
 	in.AsOf = asOf
 	if in.DryRun != nil && !*in.DryRun {
 		if err := requireNamedNamespace("namespace.rollback", in.Namespace); err != nil {
+			responseCapture(ctx).store(nil)
 			return nil, err
 		}
 	}
@@ -8396,6 +13543,19 @@ func (s NamespaceService) Taxonomy(ctx context.Context, opts ...Option[Namespace
 	return callOperation[NamespaceTaxonomyOutput](s.client, ctx, "namespace.taxonomy", in)
 }
 
+// TryOntology calls namespace.try_ontology.
+// Use WithInput to supply additional request fields.
+func (s NamespaceService) TryOntology(ctx context.Context, opts ...Option[NamespaceTryOntologyInput]) (*NamespaceTryOntologyOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[NamespaceTryOntologyOutput](s.client, ctx, "namespace.try_ontology", in)
+}
+
 // Tune calls namespace.tune.
 // Use WithInput to supply additional request fields.
 func (s NamespaceService) Tune(ctx context.Context, opts ...Option[NamespaceTuneInput]) (*NamespaceTuneOutput, error) {
@@ -8407,6 +13567,17 @@ func (s NamespaceService) Tune(ctx context.Context, opts ...Option[NamespaceTune
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[NamespaceTuneOutput](s.client, ctx, "namespace.tune", in)
+}
+
+// TuneApply calls namespace.tune_apply.
+func (s NamespaceService) TuneApply(ctx context.Context, in NamespaceTuneApplyInput) (*NamespaceTuneApplyOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[NamespaceTuneApplyOutput](s.client, ctx, "namespace.tune_apply", in)
 }
 
 // Validate calls namespace.validate.
@@ -8535,6 +13706,134 @@ func (s OpsService) ProjectionFailuresRetry(ctx context.Context, opts ...Option[
 	return callOperation[OpsProjectionFailuresRetryOutput](s.client, ctx, "ops.projection_failures.retry", in)
 }
 
+// AdminAdd calls org.admin.add.
+// Use WithInput to supply additional request fields.
+func (s OrgService) AdminAdd(ctx context.Context, subject string, opts ...Option[OrgAdminAddInput]) (*OrgAdminAddOutput, error) {
+	in := applyOptions(opts)
+	in.Subject = subject
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[OrgAdminAddOutput](s.client, ctx, "org.admin.add", in)
+}
+
+// AdminRemove calls org.admin.remove.
+// Use WithInput to supply additional request fields.
+func (s OrgService) AdminRemove(ctx context.Context, subject string, opts ...Option[OrgAdminRemoveInput]) (*OrgAdminRemoveOutput, error) {
+	in := applyOptions(opts)
+	in.Subject = subject
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[OrgAdminRemoveOutput](s.client, ctx, "org.admin.remove", in)
+}
+
+// Create calls org.create.
+// Use WithInput to supply additional request fields.
+func (s OrgService) Create(ctx context.Context, name string, opts ...Option[OrgCreateInput]) (*OrgCreateOutput, error) {
+	in := applyOptions(opts)
+	in.Name = name
+	return callOperation[OrgCreateOutput](s.client, ctx, "org.create", in)
+}
+
+// Delete calls org.delete.
+// Use WithInput to supply additional request fields.
+func (s OrgService) Delete(ctx context.Context, name string, opts ...Option[OrgDeleteInput]) (*OrgDeleteOutput, error) {
+	in := applyOptions(opts)
+	in.Name = name
+	return callOperation[OrgDeleteOutput](s.client, ctx, "org.delete", in)
+}
+
+// DomainAdd calls org.domain.add.
+// Use WithInput to supply additional request fields.
+func (s OrgService) DomainAdd(ctx context.Context, domain string, opts ...Option[OrgDomainAddInput]) (*OrgDomainAddOutput, error) {
+	in := applyOptions(opts)
+	in.Domain = domain
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[OrgDomainAddOutput](s.client, ctx, "org.domain.add", in)
+}
+
+// DomainList calls org.domain.list.
+// Use WithInput to supply additional request fields.
+func (s OrgService) DomainList(ctx context.Context, opts ...Option[OrgDomainListInput]) (*OrgDomainListOutput, error) {
+	in := applyOptions(opts)
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[OrgDomainListOutput](s.client, ctx, "org.domain.list", in)
+}
+
+// DomainRemove calls org.domain.remove.
+// Use WithInput to supply additional request fields.
+func (s OrgService) DomainRemove(ctx context.Context, domain string, opts ...Option[OrgDomainRemoveInput]) (*OrgDomainRemoveOutput, error) {
+	in := applyOptions(opts)
+	in.Domain = domain
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[OrgDomainRemoveOutput](s.client, ctx, "org.domain.remove", in)
+}
+
+// DomainVerify calls org.domain.verify.
+// Use WithInput to supply additional request fields.
+func (s OrgService) DomainVerify(ctx context.Context, domain string, opts ...Option[OrgDomainVerifyInput]) (*OrgDomainVerifyOutput, error) {
+	in := applyOptions(opts)
+	in.Domain = domain
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[OrgDomainVerifyOutput](s.client, ctx, "org.domain.verify", in)
+}
+
+// Get calls org.get.
+// Use WithInput to supply additional request fields.
+func (s OrgService) Get(ctx context.Context, name string, opts ...Option[OrgGetInput]) (*OrgGetOutput, error) {
+	in := applyOptions(opts)
+	in.Name = name
+	return callOperation[OrgGetOutput](s.client, ctx, "org.get", in)
+}
+
+// IssuersDelete calls org.issuers.delete.
+// Use WithInput to supply additional request fields.
+func (s OrgService) IssuersDelete(ctx context.Context, issuer string, opts ...Option[OrgIssuersDeleteInput]) (*OrgIssuersDeleteOutput, error) {
+	in := applyOptions(opts)
+	in.Issuer = issuer
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[OrgIssuersDeleteOutput](s.client, ctx, "org.issuers.delete", in)
+}
+
+// IssuersGet calls org.issuers.get.
+// Use WithInput to supply additional request fields.
+func (s OrgService) IssuersGet(ctx context.Context, opts ...Option[OrgIssuersGetInput]) (*OrgIssuersGetOutput, error) {
+	in := applyOptions(opts)
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[OrgIssuersGetOutput](s.client, ctx, "org.issuers.get", in)
+}
+
+// IssuersSet calls org.issuers.set.
+// Use WithInput to supply additional request fields.
+func (s OrgService) IssuersSet(ctx context.Context, issuer string, opts ...Option[OrgIssuersSetInput]) (*OrgIssuersSetOutput, error) {
+	in := applyOptions(opts)
+	in.Issuer = issuer
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[OrgIssuersSetOutput](s.client, ctx, "org.issuers.set", in)
+}
+
+// List calls org.list.
+// Use WithInput to supply additional request fields.
+func (s OrgService) List(ctx context.Context, opts ...Option[OrgListInput]) (*OrgListOutput, error) {
+	in := applyOptions(opts)
+	return callOperation[OrgListOutput](s.client, ctx, "org.list", in)
+}
+
 // ModelCalls calls org.model_calls.
 // Use WithInput to supply additional request fields.
 func (s OrgService) ModelCalls(ctx context.Context, opts ...Option[OrgModelCallsInput]) (*OrgModelCallsOutput, error) {
@@ -8543,6 +13842,36 @@ func (s OrgService) ModelCalls(ctx context.Context, opts ...Option[OrgModelCalls
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[OrgModelCallsOutput](s.client, ctx, "org.model_calls", in)
+}
+
+// Retention calls org.retention.
+// Use WithInput to supply additional request fields.
+func (s OrgService) Retention(ctx context.Context, opts ...Option[OrgRetentionInput]) (*OrgRetentionOutput, error) {
+	in := applyOptions(opts)
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[OrgRetentionOutput](s.client, ctx, "org.retention", in)
+}
+
+// ScimIssue calls org.scim.issue.
+// Use WithInput to supply additional request fields.
+func (s OrgService) ScimIssue(ctx context.Context, opts ...Option[OrgScimIssueInput]) (*OrgScimIssueOutput, error) {
+	in := applyOptions(opts)
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[OrgScimIssueOutput](s.client, ctx, "org.scim.issue", in)
+}
+
+// ScimRevoke calls org.scim.revoke.
+// Use WithInput to supply additional request fields.
+func (s OrgService) ScimRevoke(ctx context.Context, opts ...Option[OrgScimRevokeInput]) (*OrgScimRevokeOutput, error) {
+	in := applyOptions(opts)
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[OrgScimRevokeOutput](s.client, ctx, "org.scim.revoke", in)
 }
 
 // SetModelCalls calls org.set_model_calls.
@@ -8554,6 +13883,80 @@ func (s OrgService) SetModelCalls(ctx context.Context, enabled bool, opts ...Opt
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[OrgSetModelCallsOutput](s.client, ctx, "org.set_model_calls", in)
+}
+
+// SetRetention calls org.set_retention.
+// Use WithInput to supply additional request fields.
+func (s OrgService) SetRetention(ctx context.Context, retentionDays int64, opts ...Option[OrgSetRetentionInput]) (*OrgSetRetentionOutput, error) {
+	in := applyOptions(opts)
+	in.RetentionDays = retentionDays
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[OrgSetRetentionOutput](s.client, ctx, "org.set_retention", in)
+}
+
+// SsoDelete calls org.sso.delete.
+// Use WithInput to supply additional request fields.
+func (s OrgService) SsoDelete(ctx context.Context, connectionID string, opts ...Option[OrgSsoDeleteInput]) (*OrgSsoDeleteOutput, error) {
+	in := applyOptions(opts)
+	in.ConnectionID = connectionID
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[OrgSsoDeleteOutput](s.client, ctx, "org.sso.delete", in)
+}
+
+// SsoGet calls org.sso.get.
+// Use WithInput to supply additional request fields.
+func (s OrgService) SsoGet(ctx context.Context, opts ...Option[OrgSsoGetInput]) (*OrgSsoGetOutput, error) {
+	in := applyOptions(opts)
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[OrgSsoGetOutput](s.client, ctx, "org.sso.get", in)
+}
+
+// SsoSet calls org.sso.set.
+// Use WithInput to supply additional request fields.
+func (s OrgService) SsoSet(ctx context.Context, opts ...Option[OrgSsoSetInput]) (*OrgSsoSetOutput, error) {
+	in := applyOptions(opts)
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[OrgSsoSetOutput](s.client, ctx, "org.sso.set", in)
+}
+
+// Update calls org.update.
+func (s OrgService) Update(ctx context.Context, in OrgUpdateInput) (*OrgUpdateOutput, error) {
+	return callOperation[OrgUpdateOutput](s.client, ctx, "org.update", in)
+}
+
+// AliasAdd calls person.alias_add.
+func (s PersonService) AliasAdd(ctx context.Context, in PersonAliasAddInput) (*PersonAliasAddOutput, error) {
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[PersonAliasAddOutput](s.client, ctx, "person.alias_add", in)
+}
+
+// AliasConfirm calls person.alias_confirm.
+// Use WithInput to supply additional request fields.
+func (s PersonService) AliasConfirm(ctx context.Context, aliasID string, opts ...Option[PersonAliasConfirmInput]) (*PersonAliasConfirmOutput, error) {
+	in := applyOptions(opts)
+	in.AliasID = aliasID
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[PersonAliasConfirmOutput](s.client, ctx, "person.alias_confirm", in)
+}
+
+// AliasRemove calls person.alias_remove.
+func (s PersonService) AliasRemove(ctx context.Context, in PersonAliasRemoveInput) (*PersonAliasRemoveOutput, error) {
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[PersonAliasRemoveOutput](s.client, ctx, "person.alias_remove", in)
 }
 
 // Check calls policy.check.
@@ -8673,8 +14076,8 @@ func (s ProcedureService) Fork(ctx context.Context, in ProcedureForkInput) (*Pro
 // Use WithInput to supply additional request fields.
 func (s ProcedureService) List(ctx context.Context, opts ...Option[ProcedureListInput]) (*ProcedureListOutput, error) {
 	in := applyOptions(opts)
-	if in.Agent == nil && s.client.identity.Agent != "" {
-		in.Agent = Ptr(s.client.identity.Agent)
+	if in.Agent == nil {
+		in.Agent = Ptr("*")
 	}
 	if in.Namespace == "" {
 		in.Namespace = s.client.identity.Namespace
@@ -8707,8 +14110,8 @@ func (s ProcedureService) Locate(ctx context.Context, memoryKey string, opts ...
 func (s ProcedureService) Match(ctx context.Context, situation string, opts ...Option[ProcedureMatchInput]) (*ProcedureMatchOutput, error) {
 	in := applyOptions(opts)
 	in.Situation = situation
-	if in.Agent == nil && s.client.identity.Agent != "" {
-		in.Agent = Ptr(s.client.identity.Agent)
+	if in.Agent == nil {
+		in.Agent = Ptr("*")
 	}
 	if in.Namespace == "" {
 		in.Namespace = s.client.identity.Namespace
@@ -8877,6 +14280,63 @@ func (s ProfileSchemaService) Set(ctx context.Context, in ProfileSchemaSetInput)
 	return callOperation[ProfileSchemaSetOutput](s.client, ctx, "profile_schema.set", in)
 }
 
+// Answer calls question.answer.
+func (s QuestionService) Answer(ctx context.Context, in QuestionAnswerInput) (*QuestionAnswerOutput, error) {
+	if in.Agent == nil && s.client.identity.Agent != "" {
+		in.Agent = Ptr(s.client.identity.Agent)
+	}
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[QuestionAnswerOutput](s.client, ctx, "question.answer", in)
+}
+
+// Ask calls question.ask.
+// Use WithInput to supply additional request fields.
+func (s QuestionService) Ask(ctx context.Context, opts ...Option[QuestionAskInput]) (*QuestionAskOutput, error) {
+	in := applyOptions(opts)
+	if in.Agent == nil && s.client.identity.Agent != "" {
+		in.Agent = Ptr(s.client.identity.Agent)
+	}
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[QuestionAskOutput](s.client, ctx, "question.ask", in)
+}
+
+// Record calls requirement.record.
+func (s RequirementService) Record(ctx context.Context, in RequirementRecordInput) (*RequirementRecordOutput, error) {
+	if in.Agent == "" {
+		in.Agent = s.client.identity.Agent
+	}
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[RequirementRecordOutput](s.client, ctx, "requirement.record", in)
+}
+
+// Active calls run.active.
+// Use WithInput to supply additional request fields.
+func (s RunService) Active(ctx context.Context, opts ...Option[RunActiveInput]) (*RunActiveOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[RunActiveOutput](s.client, ctx, "run.active", in)
+}
+
 // Begin calls run.begin.
 // Use WithInput to supply additional request fields.
 func (s RunService) Begin(ctx context.Context, goal string, opts ...Option[RunBeginInput]) (*RunBeginOutput, error) {
@@ -8892,6 +14352,17 @@ func (s RunService) Begin(ctx context.Context, goal string, opts ...Option[RunBe
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[RunBeginOutput](s.client, ctx, "run.begin", in)
+}
+
+// CompareRevisions calls run.compare_revisions.
+func (s RunService) CompareRevisions(ctx context.Context, in RunCompareRevisionsInput) (*RunCompareRevisionsOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[RunCompareRevisionsOutput](s.client, ctx, "run.compare_revisions", in)
 }
 
 // Complete calls run.complete.
@@ -8933,6 +14404,22 @@ func (s RunService) Grade(ctx context.Context, grade string, opts ...Option[RunG
 	return callOperation[RunGradeOutput](s.client, ctx, "run.grade", in)
 }
 
+// Intent calls run.intent.
+// Use WithInput to supply additional request fields.
+func (s RunService) Intent(ctx context.Context, opts ...Option[RunIntentInput]) (*RunIntentOutput, error) {
+	in := applyOptions(opts)
+	if in.Agent == nil && s.client.identity.Agent != "" {
+		in.Agent = Ptr(s.client.identity.Agent)
+	}
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[RunIntentOutput](s.client, ctx, "run.intent", in)
+}
+
 // List calls run.list.
 // Use WithInput to supply additional request fields.
 func (s RunService) List(ctx context.Context, opts ...Option[RunListInput]) (*RunListOutput, error) {
@@ -8949,11 +14436,24 @@ func (s RunService) List(ctx context.Context, opts ...Option[RunListInput]) (*Ru
 	return callOperation[RunListOutput](s.client, ctx, "run.list", in)
 }
 
-// Reliance calls run.reliance.
+// Progress calls run.progress.
 // Use WithInput to supply additional request fields.
-func (s RunService) Reliance(ctx context.Context, runID string, opts ...Option[RunRelianceInput]) (*RunRelianceOutput, error) {
+func (s RunService) Progress(ctx context.Context, runID string, opts ...Option[RunProgressInput]) (*RunProgressOutput, error) {
 	in := applyOptions(opts)
 	in.RunID = runID
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[RunProgressOutput](s.client, ctx, "run.progress", in)
+}
+
+// Reliance calls run.reliance.
+// Use WithInput to supply additional request fields.
+func (s RunService) Reliance(ctx context.Context, opts ...Option[RunRelianceInput]) (*RunRelianceOutput, error) {
+	in := applyOptions(opts)
 	if in.Namespace == "" {
 		in.Namespace = s.client.identity.Namespace
 	}
@@ -8976,6 +14476,19 @@ func (s RunService) RetractCredit(ctx context.Context, opts ...Option[RunRetract
 	return callOperation[RunRetractCreditOutput](s.client, ctx, "run.retract_credit", in)
 }
 
+// RevisionRuns calls run.revision_runs.
+// Use WithInput to supply additional request fields.
+func (s RunService) RevisionRuns(ctx context.Context, opts ...Option[RunRevisionRunsInput]) (*RunRevisionRunsOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[RunRevisionRunsOutput](s.client, ctx, "run.revision_runs", in)
+}
+
 // Query calls search.query.
 // Use WithInput to supply additional request fields.
 func (s LoomSearchService) Query(ctx context.Context, query string, opts ...Option[SearchQueryInput]) (*SearchQueryOutput, error) {
@@ -8991,6 +14504,20 @@ func (s LoomSearchService) Query(ctx context.Context, query string, opts ...Opti
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[SearchQueryOutput](s.client, ctx, "search.query", in)
+}
+
+// BriefClose calls session.brief_close.
+func (s SessionService) BriefClose(ctx context.Context, in SessionBriefCloseInput) (*SessionBriefCloseOutput, error) {
+	if in.Agent == "" {
+		in.Agent = s.client.identity.Agent
+	}
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[SessionBriefCloseOutput](s.client, ctx, "session.brief_close", in)
 }
 
 // BriefDelete calls session.brief_delete.
@@ -9058,6 +14585,29 @@ func (s SessionService) BriefSave(ctx context.Context, opts ...Option[SessionBri
 	return callOperation[SessionBriefSaveOutput](s.client, ctx, "session.brief_save", in)
 }
 
+// List calls session.list.
+// Use WithInput to supply additional request fields.
+func (s SessionService) List(ctx context.Context, opts ...Option[SessionListInput]) (*SessionListOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == nil && s.client.identity.Namespace != "" {
+		in.Namespace = Ptr(s.client.identity.Namespace)
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[SessionListOutput](s.client, ctx, "session.list", in)
+}
+
+// Receipt calls session.receipt.
+// Use WithInput to supply additional request fields.
+func (s SessionService) Receipt(ctx context.Context, opts ...Option[SessionReceiptInput]) (*SessionReceiptOutput, error) {
+	in := applyOptions(opts)
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[SessionReceiptOutput](s.client, ctx, "session.receipt", in)
+}
+
 // Check calls skill.check.
 func (s SkillService) Check(ctx context.Context, in SkillCheckInput) (*SkillCheckOutput, error) {
 	if in.Namespace == "" {
@@ -9092,6 +14642,17 @@ func (s SkillService) Delete(ctx context.Context, name string, opts ...Option[Sk
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[SkillDeleteOutput](s.client, ctx, "skill.delete", in)
+}
+
+// Fork calls skill.fork.
+func (s SkillService) Fork(ctx context.Context, in SkillForkInput) (*SkillForkOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[SkillForkOutput](s.client, ctx, "skill.fork", in)
 }
 
 // Get calls skill.get.
@@ -9130,6 +14691,19 @@ func (s SkillService) Save(ctx context.Context, in SkillSaveInput) (*SkillSaveOu
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[SkillSaveOutput](s.client, ctx, "skill.save", in)
+}
+
+// Usage calls skill.usage.
+// Use WithInput to supply additional request fields.
+func (s SkillService) Usage(ctx context.Context, opts ...Option[SkillUsageInput]) (*SkillUsageOutput, error) {
+	in := applyOptions(opts)
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[SkillUsageOutput](s.client, ctx, "skill.usage", in)
 }
 
 // Assign calls stewardship.assign.
@@ -9711,6 +15285,20 @@ func (s TrackerService) SourceRotate(ctx context.Context, in TrackerSourceRotate
 	return callOperation[TrackerSourceRotateOutput](s.client, ctx, "tracker.source.rotate", in)
 }
 
+// SourceSetAudience calls tracker.source.set_audience.
+// Use WithInput to supply additional request fields.
+func (s TrackerService) SourceSetAudience(ctx context.Context, name string, opts ...Option[TrackerSourceSetAudienceInput]) (*TrackerSourceSetAudienceOutput, error) {
+	in := applyOptions(opts)
+	in.Name = name
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[TrackerSourceSetAudienceOutput](s.client, ctx, "tracker.source.set_audience", in)
+}
+
 // SourceSetMapping calls tracker.source.set_mapping.
 // Use WithInput to supply additional request fields.
 func (s TrackerService) SourceSetMapping(ctx context.Context, name string, opts ...Option[TrackerSourceSetMappingInput]) (*TrackerSourceSetMappingOutput, error) {
@@ -9751,6 +15339,14 @@ func (s UIService) Vitals(ctx context.Context, route string, opts ...Option[UIVi
 		in.Org = s.client.identity.Org
 	}
 	return callOperation[UIVitalsOutput](s.client, ctx, "ui.vitals", in)
+}
+
+// Month calls usage.month.
+// Use WithInput to supply additional request fields.
+func (s UsageService) Month(ctx context.Context, month string, opts ...Option[UsageMonthInput]) (*UsageMonthOutput, error) {
+	in := applyOptions(opts)
+	in.Month = month
+	return callOperation[UsageMonthOutput](s.client, ctx, "usage.month", in)
 }
 
 // Deliveries calls webhook.deliveries.
@@ -9914,4 +15510,1049 @@ func (s WorkingMemoryService) Set(ctx context.Context, content string, opts ...O
 // WithWorkingMemorySetBlockKey sets block_key on working_memory.set.
 func WithWorkingMemorySetBlockKey(value string) Option[WorkingMemorySetInput] {
 	return func(in *WorkingMemorySetInput) { in.BlockKey = Ptr(value) }
+}
+
+// Read-only operations, and those that declare replays false, bypass the server
+// replay cache.
+var operationPolicies = map[string]operationPolicy{
+	"admin.users":                            {idempotent: true, readOnly: false, replays: false},
+	"agents.connected":                       {idempotent: true, readOnly: true, replays: true},
+	"assistant.ask":                          {idempotent: false, readOnly: false, replays: false},
+	"audit.list":                             {idempotent: true, readOnly: true, replays: true},
+	"audit.reads":                            {idempotent: true, readOnly: true, replays: true},
+	"blacklist.add":                          {idempotent: true, readOnly: false, replays: true},
+	"blacklist.list":                         {idempotent: true, readOnly: true, replays: true},
+	"blacklist.remove":                       {idempotent: true, readOnly: false, replays: true},
+	"blacklist.sweep":                        {idempotent: true, readOnly: false, replays: true},
+	"calibration.get":                        {idempotent: true, readOnly: true, replays: true},
+	"code.agent_sessions":                    {idempotent: true, readOnly: true, replays: true},
+	"code.agent_use":                         {idempotent: true, readOnly: true, replays: true},
+	"code.ask":                               {idempotent: true, readOnly: true, replays: true},
+	"code.backport_gap":                      {idempotent: true, readOnly: true, replays: true},
+	"code.backport_gaps":                     {idempotent: true, readOnly: true, replays: true},
+	"code.bisect_candidates":                 {idempotent: true, readOnly: true, replays: true},
+	"code.blame_range":                       {idempotent: true, readOnly: true, replays: true},
+	"code.branch.diff":                       {idempotent: true, readOnly: true, replays: true},
+	"code.calibrate":                         {idempotent: false, readOnly: false, replays: true},
+	"code.callees":                           {idempotent: true, readOnly: true, replays: true},
+	"code.callers":                           {idempotent: true, readOnly: true, replays: true},
+	"code.catch_up":                          {idempotent: true, readOnly: true, replays: true},
+	"code.changed_paths":                     {idempotent: true, readOnly: true, replays: true},
+	"code.context_pack":                      {idempotent: true, readOnly: true, replays: true},
+	"code.context_packs":                     {idempotent: true, readOnly: true, replays: true},
+	"code.conventions":                       {idempotent: true, readOnly: true, replays: true},
+	"code.coverage":                          {idempotent: true, readOnly: true, replays: true},
+	"code.coverage.unwatch":                  {idempotent: true, readOnly: false, replays: true},
+	"code.coverage.watch":                    {idempotent: true, readOnly: false, replays: true},
+	"code.coverage_claim":                    {idempotent: true, readOnly: true, replays: true},
+	"code.diagram":                           {idempotent: true, readOnly: true, replays: true},
+	"code.draft_doc":                         {idempotent: false, readOnly: false, replays: true},
+	"code.draft_targets":                     {idempotent: true, readOnly: true, replays: true},
+	"code.edit_context":                      {idempotent: true, readOnly: true, replays: true},
+	"code.enclosing":                         {idempotent: true, readOnly: true, replays: true},
+	"code.examples":                          {idempotent: true, readOnly: true, replays: true},
+	"code.files":                             {idempotent: true, readOnly: true, replays: true},
+	"code.first_build":                       {idempotent: true, readOnly: true, replays: true},
+	"code.grep":                              {idempotent: true, readOnly: true, replays: true},
+	"code.history":                           {idempotent: true, readOnly: true, replays: true},
+	"code.hook_events":                       {idempotent: true, readOnly: false, replays: true},
+	"code.impact":                            {idempotent: true, readOnly: true, replays: true},
+	"code.index_errors":                      {idempotent: true, readOnly: true, replays: true},
+	"code.index_status":                      {idempotent: true, readOnly: true, replays: true},
+	"code.map":                               {idempotent: true, readOnly: true, replays: true},
+	"code.outcome":                           {idempotent: true, readOnly: false, replays: true},
+	"code.outline":                           {idempotent: true, readOnly: true, replays: true},
+	"code.path_guards":                       {idempotent: true, readOnly: true, replays: true},
+	"code.paths_ingest":                      {idempotent: true, readOnly: false, replays: true},
+	"code.paths_status":                      {idempotent: true, readOnly: true, replays: true},
+	"code.pr_check":                          {idempotent: true, readOnly: true, replays: true},
+	"code.read":                              {idempotent: true, readOnly: true, replays: true},
+	"code.recent_commits":                    {idempotent: true, readOnly: true, replays: true},
+	"code.refresh":                           {idempotent: false, readOnly: false, replays: true},
+	"code.reindex":                           {idempotent: false, readOnly: false, replays: true},
+	"code.rename_plan":                       {idempotent: true, readOnly: true, replays: true},
+	"code.repo.add":                          {idempotent: false, readOnly: false, replays: true},
+	"code.repo.add_branch":                   {idempotent: false, readOnly: false, replays: true},
+	"code.repo.remote_branches":              {idempotent: true, readOnly: true, replays: true},
+	"code.repo.remove":                       {idempotent: true, readOnly: false, replays: true},
+	"code.repo.remove_all":                   {idempotent: true, readOnly: false, replays: true},
+	"code.repo.set_access":                   {idempotent: true, readOnly: false, replays: true},
+	"code.repo.set_documents":                {idempotent: true, readOnly: false, replays: true},
+	"code.repo.set_pr_decisions":             {idempotent: true, readOnly: false, replays: true},
+	"code.repo.set_source":                   {idempotent: true, readOnly: false, replays: true},
+	"code.repo_group.delete":                 {idempotent: true, readOnly: false, replays: true},
+	"code.repo_group.list":                   {idempotent: true, readOnly: true, replays: true},
+	"code.repo_group.set":                    {idempotent: true, readOnly: false, replays: true},
+	"code.repos":                             {idempotent: true, readOnly: true, replays: true},
+	"code.review_brief":                      {idempotent: true, readOnly: true, replays: true},
+	"code.scip_ingest":                       {idempotent: true, readOnly: false, replays: true},
+	"code.scip_status":                       {idempotent: true, readOnly: true, replays: true},
+	"code.search":                            {idempotent: true, readOnly: true, replays: true},
+	"code.session_timeline":                  {idempotent: true, readOnly: true, replays: true},
+	"code.setting_facts":                     {idempotent: true, readOnly: true, replays: true},
+	"code.symbol":                            {idempotent: true, readOnly: true, replays: true},
+	"code.symbol_history":                    {idempotent: true, readOnly: true, replays: true},
+	"code.test_gate":                         {idempotent: true, readOnly: true, replays: true},
+	"code.test_home":                         {idempotent: true, readOnly: true, replays: true},
+	"code.tests_for":                         {idempotent: true, readOnly: true, replays: true},
+	"code.trace":                             {idempotent: true, readOnly: true, replays: true},
+	"code.verify":                            {idempotent: true, readOnly: true, replays: true},
+	"code.verify_citations":                  {idempotent: true, readOnly: true, replays: true},
+	"code.why":                               {idempotent: true, readOnly: true, replays: true},
+	"collection.budget_set":                  {idempotent: true, readOnly: false, replays: true},
+	"collection.create":                      {idempotent: true, readOnly: false, replays: true},
+	"collection.delete":                      {idempotent: true, readOnly: false, replays: true},
+	"collection.document_rules_set":          {idempotent: true, readOnly: false, replays: true},
+	"collection.list":                        {idempotent: true, readOnly: true, replays: true},
+	"collection.move":                        {idempotent: true, readOnly: false, replays: true},
+	"collection.settings_set":                {idempotent: true, readOnly: false, replays: true},
+	"compliance.export":                      {idempotent: true, readOnly: false, replays: false},
+	"conflicts.allowlist_list":               {idempotent: true, readOnly: true, replays: true},
+	"conflicts.allowlist_remove":             {idempotent: true, readOnly: false, replays: true},
+	"conflicts.bulk_accept":                  {idempotent: true, readOnly: false, replays: true},
+	"conflicts.list":                         {idempotent: true, readOnly: true, replays: true},
+	"conflicts.propose_revision":             {idempotent: true, readOnly: true, replays: true},
+	"conflicts.resolve":                      {idempotent: true, readOnly: false, replays: true},
+	"connection.disconnect":                  {idempotent: true, readOnly: false, replays: true},
+	"connection.list":                        {idempotent: true, readOnly: true, replays: true},
+	"consolidations.list":                    {idempotent: true, readOnly: true, replays: true},
+	"context.fetch":                          {idempotent: true, readOnly: true, replays: true},
+	"context.offload":                        {idempotent: true, readOnly: false, replays: true},
+	"context.pack":                           {idempotent: true, readOnly: true, replays: true},
+	"conversation.append":                    {idempotent: true, readOnly: false, replays: true},
+	"conversation.compact":                   {idempotent: true, readOnly: false, replays: true},
+	"conversation.create":                    {idempotent: true, readOnly: false, replays: true},
+	"conversation.delete":                    {idempotent: true, readOnly: false, replays: true},
+	"conversation.get":                       {idempotent: true, readOnly: true, replays: true},
+	"conversation.import":                    {idempotent: true, readOnly: false, replays: true},
+	"conversation.list":                      {idempotent: true, readOnly: true, replays: true},
+	"conversation.list_saved_messages":       {idempotent: true, readOnly: true, replays: true},
+	"conversation.save_message":              {idempotent: true, readOnly: false, replays: true},
+	"conversation.saved_status":              {idempotent: true, readOnly: true, replays: true},
+	"conversation.search":                    {idempotent: true, readOnly: true, replays: true},
+	"conversation.search_saved_messages":     {idempotent: true, readOnly: true, replays: true},
+	"conversation.set_logging":               {idempotent: true, readOnly: false, replays: true},
+	"conversation.threads":                   {idempotent: true, readOnly: true, replays: true},
+	"conversation.undo_import":               {idempotent: true, readOnly: false, replays: true},
+	"conversation.unsave_message":            {idempotent: true, readOnly: false, replays: true},
+	"conversation.update":                    {idempotent: true, readOnly: false, replays: true},
+	"cost.agent_summary":                     {idempotent: true, readOnly: true, replays: true},
+	"cost.budget_status":                     {idempotent: true, readOnly: true, replays: true},
+	"cost.record_turns":                      {idempotent: true, readOnly: false, replays: true},
+	"cost.summary":                           {idempotent: true, readOnly: true, replays: true},
+	"credentials.list":                       {idempotent: true, readOnly: false, replays: false},
+	"curator.opinions_request":               {idempotent: true, readOnly: false, replays: true},
+	"curator.status":                         {idempotent: true, readOnly: false, replays: true},
+	"decision.outcome":                       {idempotent: false, readOnly: false, replays: true},
+	"decision.pr_block":                      {idempotent: true, readOnly: true, replays: true},
+	"decision.precedents":                    {idempotent: true, readOnly: true, replays: true},
+	"decision.record":                        {idempotent: true, readOnly: false, replays: true},
+	"decision.review":                        {idempotent: true, readOnly: false, replays: true},
+	"decision.review_queue":                  {idempotent: true, readOnly: true, replays: true},
+	"delegation.admin_consent.list":          {idempotent: true, readOnly: false, replays: true},
+	"delegation.admin_consent.revoke":        {idempotent: true, readOnly: false, replays: true},
+	"delegation.admin_consent.set":           {idempotent: true, readOnly: false, replays: true},
+	"delegation.consent_link":                {idempotent: true, readOnly: false, replays: false},
+	"delegation.grant":                       {idempotent: false, readOnly: false, replays: false},
+	"delegation.list":                        {idempotent: true, readOnly: true, replays: true},
+	"delegation.revoke":                      {idempotent: true, readOnly: false, replays: false},
+	"entity.decide":                          {idempotent: true, readOnly: false, replays: false},
+	"entity.history":                         {idempotent: true, readOnly: true, replays: true},
+	"entity.suggestions":                     {idempotent: true, readOnly: false, replays: false},
+	"erasure.export":                         {idempotent: true, readOnly: false, replays: true},
+	"erasure.list":                           {idempotent: true, readOnly: true, replays: true},
+	"erasure.request":                        {idempotent: true, readOnly: false, replays: true},
+	"erasure.speaker_preview":                {idempotent: true, readOnly: false, replays: false},
+	"erasure.status":                         {idempotent: true, readOnly: true, replays: true},
+	"erasure.suppressions_list":              {idempotent: true, readOnly: false, replays: true},
+	"erasure.suppressions_remove":            {idempotent: true, readOnly: false, replays: true},
+	"experiment.record":                      {idempotent: true, readOnly: false, replays: true},
+	"extraction_policy.clear":                {idempotent: true, readOnly: false, replays: true},
+	"extraction_policy.get":                  {idempotent: true, readOnly: true, replays: true},
+	"extraction_policy.set":                  {idempotent: true, readOnly: false, replays: true},
+	"facts.expire_by_adapter":                {idempotent: false, readOnly: false, replays: true},
+	"facts.list":                             {idempotent: true, readOnly: true, replays: true},
+	"facts.path":                             {idempotent: true, readOnly: true, replays: true},
+	"facts.related":                          {idempotent: true, readOnly: true, replays: true},
+	"facts.traverse":                         {idempotent: true, readOnly: true, replays: true},
+	"grants.accept_invite":                   {idempotent: false, readOnly: false, replays: false},
+	"grants.approve":                         {idempotent: true, readOnly: false, replays: true},
+	"grants.cancel_invite":                   {idempotent: true, readOnly: false, replays: true},
+	"grants.create":                          {idempotent: true, readOnly: false, replays: true},
+	"grants.invite":                          {idempotent: false, readOnly: false, replays: false},
+	"grants.list":                            {idempotent: true, readOnly: true, replays: true},
+	"grants.list_invites":                    {idempotent: true, readOnly: false, replays: true},
+	"grants.pending_for_me":                  {idempotent: true, readOnly: true, replays: true},
+	"grants.resolve":                         {idempotent: true, readOnly: false, replays: false},
+	"grants.revoke":                          {idempotent: true, readOnly: false, replays: true},
+	"grants.share_agent":                     {idempotent: true, readOnly: false, replays: true},
+	"grants.unshare_agent":                   {idempotent: true, readOnly: false, replays: true},
+	"help.get":                               {idempotent: true, readOnly: true, replays: true},
+	"help.search":                            {idempotent: true, readOnly: true, replays: true},
+	"hypothesis.record":                      {idempotent: true, readOnly: false, replays: true},
+	"identity.members_in":                    {idempotent: true, readOnly: true, replays: true},
+	"inbox.list":                             {idempotent: true, readOnly: true, replays: true},
+	"inbox.policy_list":                      {idempotent: true, readOnly: true, replays: true},
+	"inbox.policy_set":                       {idempotent: true, readOnly: false, replays: true},
+	"inbox.principals":                       {idempotent: true, readOnly: false, replays: true},
+	"inbox.register":                         {idempotent: true, readOnly: false, replays: true},
+	"insights.catalog":                       {idempotent: true, readOnly: true, replays: true},
+	"insights.query":                         {idempotent: true, readOnly: true, replays: true},
+	"insights.sql_access":                    {idempotent: true, readOnly: true, replays: true},
+	"instance.bundle.get_part":               {idempotent: true, readOnly: false, replays: false},
+	"instance.bundle.put_part":               {idempotent: true, readOnly: false, replays: false},
+	"instance.export":                        {idempotent: false, readOnly: false, replays: false},
+	"instance.import":                        {idempotent: false, readOnly: false, replays: false},
+	"instance.transfer.delete":               {idempotent: true, readOnly: false, replays: false},
+	"instance.transfer.get":                  {idempotent: true, readOnly: false, replays: false},
+	"instance.transfer.list":                 {idempotent: true, readOnly: false, replays: false},
+	"knowledge.access.explain":               {idempotent: true, readOnly: false, replays: false},
+	"knowledge.add":                          {idempotent: true, readOnly: false, replays: true},
+	"knowledge.bulk_add":                     {idempotent: true, readOnly: false, replays: true},
+	"knowledge.bulk_delete":                  {idempotent: true, readOnly: false, replays: true},
+	"knowledge.catalog":                      {idempotent: true, readOnly: true, replays: true},
+	"knowledge.citations.check":              {idempotent: true, readOnly: true, replays: true},
+	"knowledge.composite.approve":            {idempotent: true, readOnly: false, replays: true},
+	"knowledge.composite.list":               {idempotent: true, readOnly: true, replays: true},
+	"knowledge.composite.remove":             {idempotent: false, readOnly: false, replays: true},
+	"knowledge.composite.set":                {idempotent: true, readOnly: false, replays: true},
+	"knowledge.corrections.apply":            {idempotent: true, readOnly: false, replays: true},
+	"knowledge.corrections.cancel":           {idempotent: true, readOnly: false, replays: true},
+	"knowledge.corrections.checkpoint":       {idempotent: true, readOnly: false, replays: true},
+	"knowledge.corrections.close":            {idempotent: true, readOnly: false, replays: true},
+	"knowledge.corrections.get":              {idempotent: true, readOnly: false, replays: true},
+	"knowledge.corrections.list":             {idempotent: true, readOnly: false, replays: true},
+	"knowledge.corrections.open":             {idempotent: true, readOnly: false, replays: true},
+	"knowledge.covering":                     {idempotent: true, readOnly: true, replays: true},
+	"knowledge.dataset_approve":              {idempotent: false, readOnly: false, replays: true},
+	"knowledge.dataset_get":                  {idempotent: true, readOnly: true, replays: true},
+	"knowledge.dedup_list":                   {idempotent: true, readOnly: false, replays: true},
+	"knowledge.dedup_resolve":                {idempotent: true, readOnly: false, replays: true},
+	"knowledge.delete":                       {idempotent: true, readOnly: false, replays: true},
+	"knowledge.draft_decide":                 {idempotent: true, readOnly: false, replays: true},
+	"knowledge.formats":                      {idempotent: true, readOnly: true, replays: true},
+	"knowledge.gaps.draft":                   {idempotent: true, readOnly: false, replays: true},
+	"knowledge.gaps.list":                    {idempotent: true, readOnly: false, replays: true},
+	"knowledge.get":                          {idempotent: true, readOnly: true, replays: true},
+	"knowledge.grep":                         {idempotent: true, readOnly: true, replays: true},
+	"knowledge.ingest":                       {idempotent: false, readOnly: false, replays: true},
+	"knowledge.ingest_cancel":                {idempotent: true, readOnly: false, replays: true},
+	"knowledge.ingest_retry":                 {idempotent: true, readOnly: false, replays: true},
+	"knowledge.ingest_status":                {idempotent: true, readOnly: true, replays: true},
+	"knowledge.inspect":                      {idempotent: true, readOnly: true, replays: true},
+	"knowledge.legal_hold.get":               {idempotent: true, readOnly: false, replays: true},
+	"knowledge.legal_hold.list":              {idempotent: true, readOnly: false, replays: true},
+	"knowledge.legal_hold.place":             {idempotent: false, readOnly: false, replays: true},
+	"knowledge.legal_hold.release":           {idempotent: false, readOnly: false, replays: true},
+	"knowledge.legal_hold.update":            {idempotent: false, readOnly: false, replays: true},
+	"knowledge.links.audit":                  {idempotent: false, readOnly: false, replays: true},
+	"knowledge.links.confirm":                {idempotent: true, readOnly: false, replays: true},
+	"knowledge.list":                         {idempotent: true, readOnly: true, replays: true},
+	"knowledge.move":                         {idempotent: true, readOnly: false, replays: true},
+	"knowledge.outline":                      {idempotent: true, readOnly: true, replays: true},
+	"knowledge.query":                        {idempotent: true, readOnly: true, replays: true},
+	"knowledge.query_history.add":            {idempotent: false, readOnly: false, replays: true},
+	"knowledge.query_history.list":           {idempotent: true, readOnly: false, replays: true},
+	"knowledge.query_history.remove":         {idempotent: true, readOnly: false, replays: true},
+	"knowledge.reads":                        {idempotent: true, readOnly: true, replays: true},
+	"knowledge.reports.evidence":             {idempotent: false, readOnly: false, replays: true},
+	"knowledge.reports.get":                  {idempotent: true, readOnly: true, replays: true},
+	"knowledge.reports.list":                 {idempotent: true, readOnly: true, replays: false},
+	"knowledge.reports.request_removal":      {idempotent: true, readOnly: false, replays: true},
+	"knowledge.reports.submit":               {idempotent: true, readOnly: false, replays: true},
+	"knowledge.reports.update":               {idempotent: false, readOnly: false, replays: true},
+	"knowledge.restore":                      {idempotent: true, readOnly: false, replays: true},
+	"knowledge.schema_checks.get":            {idempotent: true, readOnly: true, replays: true},
+	"knowledge.schema_checks.list":           {idempotent: true, readOnly: true, replays: true},
+	"knowledge.schema_checks.run":            {idempotent: false, readOnly: false, replays: true},
+	"knowledge.schema_checks.set":            {idempotent: true, readOnly: false, replays: true},
+	"knowledge.search":                       {idempotent: true, readOnly: true, replays: true},
+	"knowledge.source.add":                   {idempotent: false, readOnly: false, replays: true},
+	"knowledge.source.check":                 {idempotent: true, readOnly: false, replays: true},
+	"knowledge.source.exclude":               {idempotent: false, readOnly: false, replays: true},
+	"knowledge.source.held":                  {idempotent: false, readOnly: false, replays: true},
+	"knowledge.source.import_archive":        {idempotent: false, readOnly: false, replays: true},
+	"knowledge.source.inspect":               {idempotent: true, readOnly: true, replays: true},
+	"knowledge.source.list":                  {idempotent: true, readOnly: true, replays: true},
+	"knowledge.source.list_org":              {idempotent: true, readOnly: false, replays: false},
+	"knowledge.source.live":                  {idempotent: true, readOnly: true, replays: true},
+	"knowledge.source.parse_links":           {idempotent: true, readOnly: true, replays: true},
+	"knowledge.source.push_configure":        {idempotent: false, readOnly: false, replays: false},
+	"knowledge.source.push_confirm":          {idempotent: false, readOnly: false, replays: false},
+	"knowledge.source.push_status":           {idempotent: true, readOnly: false, replays: false},
+	"knowledge.source.remove":                {idempotent: false, readOnly: false, replays: true},
+	"knowledge.source.rotate":                {idempotent: false, readOnly: false, replays: true},
+	"knowledge.source.set_retention":         {idempotent: false, readOnly: false, replays: true},
+	"knowledge.source.set_rules":             {idempotent: false, readOnly: false, replays: true},
+	"knowledge.source.sync_now":              {idempotent: true, readOnly: false, replays: true},
+	"knowledge.source.update":                {idempotent: false, readOnly: false, replays: true},
+	"knowledge.source.worker.claim":          {idempotent: false, readOnly: false, replays: false},
+	"knowledge.source.worker.commit":         {idempotent: false, readOnly: false, replays: true},
+	"knowledge.source.worker.put":            {idempotent: false, readOnly: false, replays: false},
+	"knowledge.source.worker.renew":          {idempotent: false, readOnly: false, replays: false},
+	"knowledge.source.worker.stored":         {idempotent: true, readOnly: false, replays: true},
+	"knowledge.source.worker_accounts":       {idempotent: true, readOnly: true, replays: true},
+	"knowledge.source.worker_approve":        {idempotent: false, readOnly: false, replays: true},
+	"knowledge.source.worker_assign":         {idempotent: false, readOnly: false, replays: true},
+	"knowledge.source.worker_assign_preview": {idempotent: true, readOnly: false, replays: false},
+	"knowledge.source.worker_capabilities":   {idempotent: true, readOnly: true, replays: true},
+	"knowledge.source.worker_disconnect":     {idempotent: true, readOnly: false, replays: true},
+	"knowledge.source.worker_enroll":         {idempotent: false, readOnly: false, replays: false},
+	"knowledge.source.worker_link":           {idempotent: false, readOnly: false, replays: false},
+	"knowledge.source.worker_preview":        {idempotent: false, readOnly: false, replays: false},
+	"knowledge.source.worker_profiles":       {idempotent: true, readOnly: false, replays: true},
+	"knowledge.source.worker_register":       {idempotent: false, readOnly: false, replays: false},
+	"knowledge.source.worker_resources":      {idempotent: true, readOnly: false, replays: false},
+	"knowledge.source.worker_unlink":         {idempotent: true, readOnly: false, replays: true},
+	"knowledge.suites.add_draft":             {idempotent: true, readOnly: false, replays: true},
+	"knowledge.suites.dismiss_drafts":        {idempotent: true, readOnly: false, replays: true},
+	"knowledge.suites.get":                   {idempotent: true, readOnly: false, replays: true},
+	"knowledge.suites.list":                  {idempotent: true, readOnly: false, replays: true},
+	"knowledge.suites.publish":               {idempotent: true, readOnly: false, replays: true},
+	"knowledge.suites.results":               {idempotent: true, readOnly: false, replays: true},
+	"knowledge.suites.submit_results":        {idempotent: true, readOnly: false, replays: true},
+	"knowledge.synthesize":                   {idempotent: true, readOnly: false, replays: true},
+	"knowledge.update_metadata":              {idempotent: true, readOnly: false, replays: true},
+	"knowledge.upsert":                       {idempotent: true, readOnly: false, replays: true},
+	"knowledge.vector_search_set":            {idempotent: true, readOnly: false, replays: true},
+	"knowledge.vector_search_status":         {idempotent: true, readOnly: true, replays: true},
+	"learnings.list":                         {idempotent: true, readOnly: true, replays: true},
+	"learnings.quality":                      {idempotent: true, readOnly: true, replays: true},
+	"learnings.review":                       {idempotent: true, readOnly: false, replays: true},
+	"live.query":                             {idempotent: true, readOnly: true, replays: true},
+	"live.source.add":                        {idempotent: false, readOnly: false, replays: true},
+	"live.source.approve":                    {idempotent: false, readOnly: false, replays: true},
+	"live.source.check":                      {idempotent: false, readOnly: false, replays: true},
+	"live.source.list":                       {idempotent: true, readOnly: true, replays: true},
+	"live.source.remove":                     {idempotent: false, readOnly: false, replays: true},
+	"live.source.rotate":                     {idempotent: false, readOnly: false, replays: true},
+	"live.source.set_spec":                   {idempotent: true, readOnly: false, replays: true},
+	"memory.agents_list":                     {idempotent: true, readOnly: true, replays: true},
+	"memory.aggregate":                       {idempotent: true, readOnly: true, replays: true},
+	"memory.amend":                           {idempotent: false, readOnly: false, replays: true},
+	"memory.append_batch":                    {idempotent: true, readOnly: false, replays: true},
+	"memory.apply":                           {idempotent: true, readOnly: false, replays: true},
+	"memory.apply_everywhere":                {idempotent: true, readOnly: false, replays: true},
+	"memory.ask":                             {idempotent: true, readOnly: true, replays: true},
+	"memory.assign_category":                 {idempotent: true, readOnly: false, replays: true},
+	"memory.auto_retirements":                {idempotent: true, readOnly: true, replays: true},
+	"memory.backlinks":                       {idempotent: true, readOnly: true, replays: true},
+	"memory.brief":                           {idempotent: true, readOnly: true, replays: true},
+	"memory.bulk_get":                        {idempotent: true, readOnly: true, replays: true},
+	"memory.bulk_set":                        {idempotent: true, readOnly: false, replays: true},
+	"memory.chain":                           {idempotent: true, readOnly: true, replays: true},
+	"memory.change_request_decide":           {idempotent: true, readOnly: false, replays: true},
+	"memory.change_requests":                 {idempotent: true, readOnly: true, replays: true},
+	"memory.changes":                         {idempotent: true, readOnly: true, replays: true},
+	"memory.clean_up":                        {idempotent: true, readOnly: true, replays: true},
+	"memory.clear":                           {idempotent: true, readOnly: false, replays: true},
+	"memory.consolidate":                     {idempotent: false, readOnly: false, replays: true},
+	"memory.consolidate_apply":               {idempotent: true, readOnly: false, replays: true},
+	"memory.copy_rule.delete":                {idempotent: true, readOnly: false, replays: true},
+	"memory.copy_rule.list":                  {idempotent: true, readOnly: true, replays: true},
+	"memory.copy_rule.run":                   {idempotent: false, readOnly: false, replays: true},
+	"memory.copy_rule.set":                   {idempotent: true, readOnly: false, replays: true},
+	"memory.copy_to":                         {idempotent: false, readOnly: false, replays: true},
+	"memory.cross_promote":                   {idempotent: false, readOnly: false, replays: true},
+	"memory.dedup_collapse":                  {idempotent: true, readOnly: false, replays: true},
+	"memory.dedup_list":                      {idempotent: true, readOnly: false, replays: true},
+	"memory.dedup_resolve":                   {idempotent: true, readOnly: false, replays: true},
+	"memory.definitions.disputes":            {idempotent: true, readOnly: true, replays: true},
+	"memory.definitions.list":                {idempotent: true, readOnly: false, replays: true},
+	"memory.delete":                          {idempotent: true, readOnly: false, replays: true},
+	"memory.delete_version":                  {idempotent: true, readOnly: false, replays: true},
+	"memory.demonstrate":                     {idempotent: true, readOnly: true, replays: true},
+	"memory.demote":                          {idempotent: true, readOnly: false, replays: true},
+	"memory.digests":                         {idempotent: true, readOnly: true, replays: true},
+	"memory.evidence":                        {idempotent: true, readOnly: true, replays: true},
+	"memory.export_evidence":                 {idempotent: true, readOnly: true, replays: true},
+	"memory.exposure_summary":                {idempotent: true, readOnly: false, replays: true},
+	"memory.extraction_retry_mine":           {idempotent: true, readOnly: false, replays: true},
+	"memory.extraction_status":               {idempotent: true, readOnly: true, replays: true},
+	"memory.extraction_status_mine":          {idempotent: true, readOnly: true, replays: true},
+	"memory.for_file":                        {idempotent: true, readOnly: true, replays: true},
+	"memory.get":                             {idempotent: true, readOnly: true, replays: true},
+	"memory.get_by_id":                       {idempotent: true, readOnly: true, replays: true},
+	"memory.health":                          {idempotent: true, readOnly: true, replays: true},
+	"memory.history":                         {idempotent: true, readOnly: true, replays: true},
+	"memory.import":                          {idempotent: true, readOnly: false, replays: true},
+	"memory.import_curated":                  {idempotent: false, readOnly: false, replays: true},
+	"memory.import_evidence":                 {idempotent: false, readOnly: false, replays: true},
+	"memory.inspect":                         {idempotent: true, readOnly: true, replays: true},
+	"memory.instructions_plan":               {idempotent: true, readOnly: true, replays: true},
+	"memory.instructions_sync":               {idempotent: true, readOnly: false, replays: false},
+	"memory.keys":                            {idempotent: true, readOnly: true, replays: true},
+	"memory.lineage":                         {idempotent: true, readOnly: true, replays: true},
+	"memory.link":                            {idempotent: false, readOnly: false, replays: true},
+	"memory.list":                            {idempotent: true, readOnly: true, replays: true},
+	"memory.lock":                            {idempotent: false, readOnly: false, replays: true},
+	"memory.move":                            {idempotent: false, readOnly: false, replays: true},
+	"memory.move_to_team":                    {idempotent: true, readOnly: false, replays: true},
+	"memory.outcome":                         {idempotent: false, readOnly: false, replays: true},
+	"memory.outcome_run":                     {idempotent: false, readOnly: false, replays: true},
+	"memory.outline":                         {idempotent: true, readOnly: true, replays: true},
+	"memory.owner_report":                    {idempotent: true, readOnly: true, replays: true},
+	"memory.pin":                             {idempotent: true, readOnly: false, replays: true},
+	"memory.promote":                         {idempotent: false, readOnly: false, replays: true},
+	"memory.proposal_decide":                 {idempotent: true, readOnly: false, replays: true},
+	"memory.proposals":                       {idempotent: true, readOnly: true, replays: true},
+	"memory.provenance":                      {idempotent: true, readOnly: true, replays: true},
+	"memory.recall":                          {idempotent: true, readOnly: true, replays: true},
+	"memory.record.conflicts":                {idempotent: true, readOnly: true, replays: true},
+	"memory.record.history":                  {idempotent: true, readOnly: true, replays: true},
+	"memory.record.query":                    {idempotent: true, readOnly: true, replays: true},
+	"memory.record.write":                    {idempotent: false, readOnly: false, replays: true},
+	"memory.redact":                          {idempotent: true, readOnly: false, replays: true},
+	"memory.reindex":                         {idempotent: true, readOnly: false, replays: true},
+	"memory.reject":                          {idempotent: true, readOnly: false, replays: true},
+	"memory.related":                         {idempotent: true, readOnly: true, replays: true},
+	"memory.resolve_orphan_duplicates":       {idempotent: true, readOnly: false, replays: true},
+	"memory.restore":                         {idempotent: true, readOnly: false, replays: true},
+	"memory.search":                          {idempotent: true, readOnly: true, replays: true},
+	"memory.search_trace":                    {idempotent: true, readOnly: true, replays: true},
+	"memory.search_trace_log":                {idempotent: true, readOnly: true, replays: true},
+	"memory.set":                             {idempotent: true, readOnly: false, replays: true},
+	"memory.set_aside":                       {idempotent: true, readOnly: false, replays: true},
+	"memory.set_from_messages":               {idempotent: false, readOnly: false, replays: true},
+	"memory.stack":                           {idempotent: true, readOnly: true, replays: true},
+	"memory.statuses":                        {idempotent: true, readOnly: true, replays: true},
+	"memory.suggest_change":                  {idempotent: true, readOnly: false, replays: true},
+	"memory.suggestion_decide":               {idempotent: true, readOnly: false, replays: true},
+	"memory.suggestions":                     {idempotent: true, readOnly: true, replays: true},
+	"memory.sweep_expired":                   {idempotent: true, readOnly: false, replays: true},
+	"memory.timeline":                        {idempotent: true, readOnly: true, replays: true},
+	"memory.touch":                           {idempotent: false, readOnly: false, replays: true},
+	"memory.unlock":                          {idempotent: true, readOnly: false, replays: true},
+	"memory.unpin":                           {idempotent: true, readOnly: false, replays: true},
+	"memory.update":                          {idempotent: false, readOnly: false, replays: true},
+	"memory.update_by_id":                    {idempotent: true, readOnly: false, replays: true},
+	"memory.user_corrections.accept":         {idempotent: true, readOnly: false, replays: true},
+	"memory.user_corrections.decline":        {idempotent: true, readOnly: false, replays: true},
+	"memory.user_corrections.dismiss":        {idempotent: true, readOnly: false, replays: true},
+	"memory.user_corrections.list":           {idempotent: true, readOnly: true, replays: true},
+	"memory.user_corrections.undecline":      {idempotent: true, readOnly: false, replays: true},
+	"memory.verify":                          {idempotent: true, readOnly: false, replays: true},
+	"memory_schema.approve":                  {idempotent: false, readOnly: false, replays: true},
+	"memory_schema.list":                     {idempotent: true, readOnly: true, replays: true},
+	"memory_schema.propose":                  {idempotent: false, readOnly: false, replays: true},
+	"memory_schema.register":                 {idempotent: false, readOnly: false, replays: true},
+	"mentor.brief":                           {idempotent: true, readOnly: true, replays: true},
+	"mentor.guide":                           {idempotent: true, readOnly: true, replays: true},
+	"namespace.audit":                        {idempotent: true, readOnly: true, replays: true},
+	"namespace.browse":                       {idempotent: true, readOnly: true, replays: true},
+	"namespace.cancel_request":               {idempotent: true, readOnly: false, replays: true},
+	"namespace.confirm_ontology":             {idempotent: true, readOnly: false, replays: true},
+	"namespace.delete":                       {idempotent: true, readOnly: false, replays: true},
+	"namespace.findings_history":             {idempotent: true, readOnly: true, replays: true},
+	"namespace.get":                          {idempotent: true, readOnly: true, replays: true},
+	"namespace.guide_get":                    {idempotent: true, readOnly: true, replays: true},
+	"namespace.guide_history":                {idempotent: true, readOnly: true, replays: true},
+	"namespace.guide_set":                    {idempotent: true, readOnly: false, replays: true},
+	"namespace.history_coverage":             {idempotent: true, readOnly: true, replays: true},
+	"namespace.inventory":                    {idempotent: true, readOnly: true, replays: true},
+	"namespace.join":                         {idempotent: true, readOnly: false, replays: true},
+	"namespace.leave":                        {idempotent: true, readOnly: false, replays: true},
+	"namespace.list":                         {idempotent: true, readOnly: false, replays: false},
+	"namespace.list_accessible":              {idempotent: true, readOnly: true, replays: true},
+	"namespace.list_categories":              {idempotent: true, readOnly: true, replays: true},
+	"namespace.list_mine":                    {idempotent: true, readOnly: true, replays: true},
+	"namespace.list_ontology":                {idempotent: true, readOnly: true, replays: true},
+	"namespace.mark_seen":                    {idempotent: true, readOnly: false, replays: true},
+	"namespace.register":                     {idempotent: true, readOnly: false, replays: true},
+	"namespace.register_category":            {idempotent: false, readOnly: false, replays: true},
+	"namespace.register_ontology":            {idempotent: true, readOnly: false, replays: true},
+	"namespace.restore":                      {idempotent: true, readOnly: false, replays: true},
+	"namespace.rollback":                     {idempotent: false, readOnly: false, replays: true},
+	"namespace.search_categories":            {idempotent: true, readOnly: true, replays: true},
+	"namespace.snapshot":                     {idempotent: true, readOnly: false, replays: true},
+	"namespace.summary":                      {idempotent: true, readOnly: true, replays: true},
+	"namespace.taxonomy":                     {idempotent: true, readOnly: true, replays: true},
+	"namespace.try_ontology":                 {idempotent: true, readOnly: true, replays: true},
+	"namespace.tune":                         {idempotent: true, readOnly: true, replays: true},
+	"namespace.tune_apply":                   {idempotent: true, readOnly: false, replays: true},
+	"namespace.validate":                     {idempotent: true, readOnly: true, replays: true},
+	"namespace.worklist":                     {idempotent: true, readOnly: true, replays: true},
+	"observe.crystallize":                    {idempotent: true, readOnly: false, replays: true},
+	"observe.record":                         {idempotent: true, readOnly: false, replays: true},
+	"ops.capabilities":                       {idempotent: true, readOnly: true, replays: true},
+	"ops.health":                             {idempotent: true, readOnly: false, replays: true},
+	"ops.incidents":                          {idempotent: true, readOnly: true, replays: true},
+	"ops.projection_failures.list":           {idempotent: true, readOnly: false, replays: true},
+	"ops.projection_failures.resolve":        {idempotent: true, readOnly: false, replays: true},
+	"ops.projection_failures.retry":          {idempotent: true, readOnly: false, replays: true},
+	"org.admin.add":                          {idempotent: true, readOnly: false, replays: true},
+	"org.admin.remove":                       {idempotent: true, readOnly: false, replays: true},
+	"org.create":                             {idempotent: true, readOnly: false, replays: false},
+	"org.delete":                             {idempotent: true, readOnly: false, replays: false},
+	"org.domain.add":                         {idempotent: true, readOnly: false, replays: true},
+	"org.domain.list":                        {idempotent: true, readOnly: false, replays: true},
+	"org.domain.remove":                      {idempotent: true, readOnly: false, replays: true},
+	"org.domain.verify":                      {idempotent: true, readOnly: false, replays: true},
+	"org.get":                                {idempotent: true, readOnly: false, replays: true},
+	"org.issuers.delete":                     {idempotent: true, readOnly: false, replays: true},
+	"org.issuers.get":                        {idempotent: true, readOnly: false, replays: true},
+	"org.issuers.set":                        {idempotent: true, readOnly: false, replays: true},
+	"org.list":                               {idempotent: true, readOnly: false, replays: true},
+	"org.model_calls":                        {idempotent: true, readOnly: false, replays: true},
+	"org.retention":                          {idempotent: true, readOnly: false, replays: true},
+	"org.scim.issue":                         {idempotent: false, readOnly: false, replays: false},
+	"org.scim.revoke":                        {idempotent: true, readOnly: false, replays: true},
+	"org.set_model_calls":                    {idempotent: true, readOnly: false, replays: true},
+	"org.set_retention":                      {idempotent: true, readOnly: false, replays: true},
+	"org.sso.delete":                         {idempotent: true, readOnly: false, replays: true},
+	"org.sso.get":                            {idempotent: true, readOnly: false, replays: true},
+	"org.sso.set":                            {idempotent: true, readOnly: false, replays: false},
+	"org.update":                             {idempotent: true, readOnly: false, replays: false},
+	"person.alias_add":                       {idempotent: true, readOnly: false, replays: true},
+	"person.alias_confirm":                   {idempotent: true, readOnly: false, replays: false},
+	"person.alias_remove":                    {idempotent: true, readOnly: false, replays: true},
+	"policy.check":                           {idempotent: true, readOnly: true, replays: true},
+	"policy.decisions":                       {idempotent: true, readOnly: true, replays: true},
+	"policy.delete":                          {idempotent: true, readOnly: false, replays: true},
+	"policy.list":                            {idempotent: true, readOnly: true, replays: true},
+	"policy.set":                             {idempotent: true, readOnly: false, replays: true},
+	"procedure.add":                          {idempotent: false, readOnly: false, replays: true},
+	"procedure.evolve":                       {idempotent: false, readOnly: false, replays: true},
+	"procedure.fork":                         {idempotent: false, readOnly: false, replays: true},
+	"procedure.list":                         {idempotent: true, readOnly: true, replays: true},
+	"procedure.locate":                       {idempotent: true, readOnly: true, replays: true},
+	"procedure.match":                        {idempotent: true, readOnly: true, replays: true},
+	"procedure.record_run":                   {idempotent: false, readOnly: false, replays: true},
+	"procedure.revise":                       {idempotent: false, readOnly: false, replays: true},
+	"profile.activity":                       {idempotent: true, readOnly: true, replays: true},
+	"profile.append":                         {idempotent: false, readOnly: false, replays: true},
+	"profile.render":                         {idempotent: true, readOnly: true, replays: true},
+	"profile.replace":                        {idempotent: true, readOnly: false, replays: true},
+	"profile.set":                            {idempotent: true, readOnly: false, replays: true},
+	"profile.structured":                     {idempotent: true, readOnly: true, replays: true},
+	"profile_schema.clear":                   {idempotent: true, readOnly: false, replays: true},
+	"profile_schema.get":                     {idempotent: true, readOnly: true, replays: true},
+	"profile_schema.set":                     {idempotent: true, readOnly: false, replays: true},
+	"question.answer":                        {idempotent: false, readOnly: false, replays: true},
+	"question.ask":                           {idempotent: true, readOnly: false, replays: false},
+	"requirement.record":                     {idempotent: true, readOnly: false, replays: true},
+	"run.active":                             {idempotent: true, readOnly: true, replays: true},
+	"run.begin":                              {idempotent: true, readOnly: false, replays: true},
+	"run.compare_revisions":                  {idempotent: true, readOnly: true, replays: true},
+	"run.complete":                           {idempotent: false, readOnly: false, replays: true},
+	"run.get":                                {idempotent: true, readOnly: true, replays: true},
+	"run.grade":                              {idempotent: true, readOnly: false, replays: true},
+	"run.intent":                             {idempotent: true, readOnly: false, replays: true},
+	"run.list":                               {idempotent: true, readOnly: true, replays: true},
+	"run.progress":                           {idempotent: true, readOnly: false, replays: true},
+	"run.reliance":                           {idempotent: true, readOnly: true, replays: true},
+	"run.retract_credit":                     {idempotent: true, readOnly: false, replays: true},
+	"run.revision_runs":                      {idempotent: true, readOnly: true, replays: true},
+	"search.query":                           {idempotent: true, readOnly: true, replays: true},
+	"session.brief_close":                    {idempotent: true, readOnly: false, replays: true},
+	"session.brief_delete":                   {idempotent: true, readOnly: false, replays: true},
+	"session.brief_get":                      {idempotent: true, readOnly: true, replays: true},
+	"session.brief_list":                     {idempotent: true, readOnly: true, replays: true},
+	"session.brief_save":                     {idempotent: true, readOnly: false, replays: true},
+	"session.list":                           {idempotent: true, readOnly: true, replays: true},
+	"session.receipt":                        {idempotent: true, readOnly: true, replays: true},
+	"skill.check":                            {idempotent: true, readOnly: true, replays: true},
+	"skill.decide":                           {idempotent: true, readOnly: false, replays: true},
+	"skill.delete":                           {idempotent: true, readOnly: false, replays: true},
+	"skill.fork":                             {idempotent: true, readOnly: false, replays: true},
+	"skill.get":                              {idempotent: true, readOnly: true, replays: true},
+	"skill.list":                             {idempotent: true, readOnly: true, replays: true},
+	"skill.save":                             {idempotent: true, readOnly: false, replays: true},
+	"skill.usage":                            {idempotent: true, readOnly: true, replays: true},
+	"stewardship.assign":                     {idempotent: true, readOnly: false, replays: true},
+	"stewardship.get":                        {idempotent: true, readOnly: true, replays: true},
+	"stewardship.list":                       {idempotent: true, readOnly: true, replays: true},
+	"stewardship.review":                     {idempotent: true, readOnly: false, replays: true},
+	"task.accept":                            {idempotent: false, readOnly: false, replays: true},
+	"task.block":                             {idempotent: false, readOnly: false, replays: true},
+	"task.cancel":                            {idempotent: false, readOnly: false, replays: true},
+	"task.claim":                             {idempotent: false, readOnly: false, replays: true},
+	"task.complete":                          {idempotent: false, readOnly: false, replays: true},
+	"task.counts":                            {idempotent: true, readOnly: true, replays: true},
+	"task.create":                            {idempotent: true, readOnly: false, replays: true},
+	"task.defer":                             {idempotent: false, readOnly: false, replays: true},
+	"task.fail":                              {idempotent: false, readOnly: false, replays: true},
+	"task.get":                               {idempotent: true, readOnly: true, replays: true},
+	"task.heartbeat":                         {idempotent: true, readOnly: false, replays: true},
+	"task.history":                           {idempotent: true, readOnly: true, replays: true},
+	"task.list":                              {idempotent: true, readOnly: true, replays: true},
+	"task.progress":                          {idempotent: false, readOnly: false, replays: true},
+	"task.pull":                              {idempotent: false, readOnly: false, replays: true},
+	"task.reassign":                          {idempotent: false, readOnly: false, replays: true},
+	"task.reopen":                            {idempotent: false, readOnly: false, replays: true},
+	"task.resume":                            {idempotent: false, readOnly: false, replays: true},
+	"task.unblock":                           {idempotent: false, readOnly: false, replays: true},
+	"task.update":                            {idempotent: false, readOnly: false, replays: true},
+	"task.updates":                           {idempotent: true, readOnly: true, replays: true},
+	"task.wont_do":                           {idempotent: false, readOnly: false, replays: true},
+	"tracker.answer":                         {idempotent: true, readOnly: true, replays: true},
+	"tracker.binding":                        {idempotent: true, readOnly: true, replays: true},
+	"tracker.component":                      {idempotent: true, readOnly: true, replays: true},
+	"tracker.contract":                       {idempotent: true, readOnly: true, replays: true},
+	"tracker.duplicate_check":                {idempotent: true, readOnly: true, replays: true},
+	"tracker.flaky":                          {idempotent: true, readOnly: true, replays: true},
+	"tracker.item":                           {idempotent: true, readOnly: true, replays: true},
+	"tracker.links":                          {idempotent: true, readOnly: true, replays: true},
+	"tracker.release":                        {idempotent: true, readOnly: true, replays: true},
+	"tracker.similar":                        {idempotent: true, readOnly: true, replays: true},
+	"tracker.source.add":                     {idempotent: false, readOnly: false, replays: true},
+	"tracker.source.check":                   {idempotent: true, readOnly: true, replays: true},
+	"tracker.source.inspect":                 {idempotent: true, readOnly: true, replays: true},
+	"tracker.source.list":                    {idempotent: true, readOnly: true, replays: true},
+	"tracker.source.remove":                  {idempotent: true, readOnly: false, replays: true},
+	"tracker.source.rotate":                  {idempotent: false, readOnly: false, replays: true},
+	"tracker.source.set_audience":            {idempotent: true, readOnly: false, replays: true},
+	"tracker.source.set_mapping":             {idempotent: true, readOnly: false, replays: true},
+	"tracker.test_signal":                    {idempotent: true, readOnly: true, replays: true},
+	"ui.vitals":                              {idempotent: true, readOnly: false, replays: true},
+	"usage.month":                            {idempotent: true, readOnly: false, replays: false},
+	"webhook.deliveries":                     {idempotent: true, readOnly: false, replays: true},
+	"webhook.list":                           {idempotent: true, readOnly: false, replays: true},
+	"webhook.register":                       {idempotent: true, readOnly: false, replays: true},
+	"webhook.remove":                         {idempotent: true, readOnly: false, replays: true},
+	"working_memory.append":                  {idempotent: false, readOnly: false, replays: true},
+	"working_memory.delete":                  {idempotent: true, readOnly: false, replays: true},
+	"working_memory.get":                     {idempotent: true, readOnly: true, replays: true},
+	"working_memory.render":                  {idempotent: true, readOnly: true, replays: true},
+	"working_memory.replace":                 {idempotent: true, readOnly: false, replays: true},
+	"working_memory.set":                     {idempotent: true, readOnly: false, replays: true},
+}
+
+// Session-content operations: the client refuses to send one on its own once the
+// session protection store reads anything but clean.
+var sessionContentOperations = map[string]bool{
+	"code.diagram":              true,
+	"code.edit_context":         true,
+	"code.enclosing":            true,
+	"code.hook_events":          true,
+	"code.impact":               true,
+	"code.outcome":              true,
+	"code.outline":              true,
+	"code.read":                 true,
+	"code.rename_plan":          true,
+	"code.search":               true,
+	"code.symbol":               true,
+	"code.test_gate":            true,
+	"context.pack":              true,
+	"conversation.append":       true,
+	"conversation.create":       true,
+	"conversation.import":       true,
+	"conversation.save_message": true,
+	"conversation.update":       true,
+	"cost.record_turns":         true,
+	"decision.record":           true,
+	"experiment.record":         true,
+	"hypothesis.record":         true,
+	"knowledge.search":          true,
+	"memory.append_batch":       true,
+	"memory.bulk_set":           true,
+	"memory.for_file":           true,
+	"memory.instructions_plan":  true,
+	"memory.search":             true,
+	"memory.set":                true,
+	"memory.set_from_messages":  true,
+	"namespace.try_ontology":    true,
+	"namespace.validate":        true,
+	"observe.crystallize":       true,
+	"observe.record":            true,
+	"requirement.record":        true,
+	"run.begin":                 true,
+	"run.complete":              true,
+	"run.intent":                true,
+	"run.progress":              true,
+	"session.brief_save":        true,
+	"tracker.duplicate_check":   true,
+	"ui.vitals":                 true,
+	"working_memory.append":     true,
+	"working_memory.set":        true,
+}
+
+// Operations whose answer carries the coverage block: the request fields that ask
+// for another time, and the answer field that holds the block.
+var pastTimeOperations = map[string]pastTimeOperation{
+	"facts.list":                 {fields: []string{"as_of"}, block: "coverage"},
+	"facts.path":                 {fields: []string{"as_of"}, block: "coverage"},
+	"facts.related":              {fields: []string{"as_of"}, block: "coverage"},
+	"facts.traverse":             {fields: []string{"as_of"}, block: "coverage"},
+	"knowledge.get":              {fields: []string{"known_as_of", "revision"}, block: "history_coverage"},
+	"knowledge.search":           {fields: []string{"known_as_of"}, block: "coverage"},
+	"memory.ask":                 {fields: []string{"known_as_of", "as_of"}, block: "coverage"},
+	"memory.bulk_get":            {fields: []string{"known_as_of", "as_of"}, block: "coverage"},
+	"memory.definitions.list":    {fields: []string{"known_as_of"}, block: "coverage"},
+	"memory.get":                 {fields: []string{"known_as_of", "as_of", "version"}, block: "coverage"},
+	"memory.get_by_id":           {fields: []string{"known_as_of", "as_of"}, block: "coverage"},
+	"memory.list":                {fields: []string{"known_as_of", "as_of"}, block: "coverage"},
+	"memory.record.query":        {fields: []string{"known_as_of", "as_of"}, block: "coverage"},
+	"memory.search":              {fields: []string{"known_as_of", "as_of"}, block: "coverage"},
+	"namespace.guide_get":        {fields: []string{"known_as_of"}, block: "coverage"},
+	"namespace.history_coverage": {fields: []string{"known_as_of", "as_of"}, block: "coverage"},
+	"search.query":               {fields: []string{"known_as_of", "as_of"}, block: "coverage"},
+	"skill.get":                  {fields: []string{"known_as_of"}, block: "coverage"},
+}
+
+// Operations whose request fields a client checks were applied: per field, in the
+// order the server lists them, the answer field only a server that applied it sends
+// (empty when ignored_args alone tells). A field of each entries item is written
+// entries[].<name>.
+var appliedFieldOperations = map[string][]appliedField{
+	"audit.list":                             {{"document", ""}, {"document_day", ""}, {"document_source", ""}, {"mirror_purges", ""}, {"term_kind", ""}, {"term_name", ""}, {"reply_offset", ""}},
+	"code.bisect_candidates":                 {{"page", ""}, {"audience", "audience"}},
+	"code.context_pack":                      {{"page", ""}, {"reply_offset", ""}, {"audience", "audience"}},
+	"code.review_brief":                      {{"order", ""}, {"reply_offset", ""}, {"audience", "audience"}},
+	"code.repo.set_documents":                {{"auto_anchor_exclude", ""}, {"auto_anchors", ""}, {"body_marks", ""}, {"description", "card"}, {"item_descriptions", "card"}, {"tags", "card"}, {"audience", "audience"}},
+	"code.repo.set_pr_decisions":             {{"read_back", "read_back"}},
+	"collection.settings_set":                {{"attribution_opt_out_add", ""}, {"attribution_opt_out_remove", ""}, {"dry_run", ""}, {"facet_person_grouping", ""}},
+	"conversation.search":                    {{"page", ""}, {"audience", "audience"}},
+	"cost.summary":                           {{"measures", ""}, {"reply_offset", ""}},
+	"decision.precedents":                    {{"namespaces", ""}, {"page", ""}, {"audience", "audience"}},
+	"decision.record":                        {{"depends_on", ""}, {"supersedes", ""}, {"audience", "audience"}},
+	"delegation.consent_link":                {{"audiences", "audiences"}},
+	"erasure.list":                           {{"person_email", ""}, {"reply_offset", ""}},
+	"facts.traverse":                         {{"closure", ""}, {"reply_offset", ""}, {"audience", "audience"}},
+	"insights.query":                         {{"doc_sets", "doc_sets"}, {"audience", "audience"}},
+	"namespace.register":                     {{"archived_down_rank_factor", ""}, {"archived_on", ""}, {"attribution_opt_out_add", ""}, {"attribution_opt_out_remove", ""}, {"classification", "classification"}, {"clean_up_auto", ""}, {"document_auto_anchors", "document_rules"}, {"document_repo", "document_rules"}, {"document_review", "document_rules"}, {"dry_run", ""}, {"facet_person_grouping", ""}, {"link_suggestions", ""}, {"memory_protection", "memory_protection"}, {"preferred_namespaces", ""}, {"protected_prefixes", "document_rules"}},
+	"namespace.list_mine":                    {{"include_review_counts", ""}, {"reply_offset", ""}, {"audience", "audience"}},
+	"namespace.register_ontology":            {{"code_refs", ""}, {"if_match_sha256", ""}, {"transitive", ""}, {"usage_notes", ""}, {"audience", "audience"}},
+	"namespace.list_ontology":                {{"names", ""}, {"reply_offset", ""}, {"audience", "audience"}},
+	"namespace.tune":                         {{"code_repos", ""}, {"max_code_proposals", ""}, {"sources", ""}, {"audience", "audience"}},
+	"knowledge.source.add":                   {{"repo", ""}, {"members_notified", ""}, {"backfill_days", ""}, {"recording_links", ""}, {"archived_on", ""}, {"authority", "card"}, {"description", "card"}, {"item_descriptions", "card"}, {"item_tags", "card"}, {"kind_options", ""}, {"preferred_sources", ""}, {"tags", "card"}, {"discover_org_wide", ""}, {"profile", ""}, {"audience", "audience"}},
+	"knowledge.source.list":                  {{"unresolved", ""}, {"reply_offset", ""}, {"audience", "audience"}},
+	"knowledge.source.sync_now":              {{"qualify", ""}, {"profile_digest", ""}},
+	"knowledge.source.update":                {{"repo", ""}, {"config", ""}, {"members_notified", ""}, {"read_again", ""}, {"backfill_days", ""}, {"recording_links", ""}, {"confirm", ""}, {"optout_reaction", ""}, {"archived_on", ""}, {"authority", "card"}, {"description", "card"}, {"examples", ""}, {"item_descriptions", "card"}, {"item_tags", "card"}, {"kind_options", ""}, {"preferred_sources", ""}, {"tags", "card"}, {"discover_org_wide", ""}, {"modes", "contract"}, {"lag_bounds", "contract"}, {"terms", "contract"}, {"deletion_lag_action", "contract"}, {"reads_as", "reads_as"}, {"profile", ""}, {"dry_run", ""}, {"audience", "audience"}},
+	"knowledge.source.list_org":              {{"kinds", ""}, {"states", ""}},
+	"knowledge.add":                          {{"change_note", ""}, {"decisions", ""}, {"derived_from", ""}, {"expected_draft_sha256", ""}, {"expected_revision", "outcome"}, {"replaces", ""}, {"audience", "audience"}},
+	"knowledge.bulk_add":                     {{"entries[].derived_from", "sources_linked"}, {"entries[].expected_revision", "outcomes"}, {"entries[].replaces", "replaces_linked"}, {"audience", "audience"}},
+	"knowledge.delete":                       {{"expected_revision", "outcome"}, {"audience", "audience"}},
+	"knowledge.get":                          {{"chars", ""}, {"draft", ""}, {"draft_id", ""}, {"explain", ""}, {"fresh", ""}, {"include_hidden", ""}, {"include_turns", ""}, {"items", "items"}, {"lines", ""}, {"links", ""}, {"machine_authored", ""}, {"reply_unit", ""}, {"turns_cursor", ""}, {"reply_offset", ""}, {"audience", "audience"}},
+	"knowledge.catalog":                      {{"cursor", ""}, {"audience", "audience"}},
+	"knowledge.citations.check":              {{"include_turns", ""}, {"reply_offset", ""}, {"audience", "audience"}},
+	"knowledge.grep":                         {{"include_hidden", ""}, {"reply_offset", ""}, {"audience", "audience"}},
+	"knowledge.inspect":                      {{"check_texts", ""}, {"decisions_of", ""}, {"document_budget_bytes", ""}, {"finding", ""}, {"sample_cursor", ""}, {"section_budget_bytes", ""}, {"reply_offset", ""}, {"audience", "audience"}},
+	"knowledge.list":                         {{"cause", ""}, {"deleted_only", ""}, {"delimiter", ""}, {"exclude_replaced", ""}, {"has_open_draft", ""}, {"hidden_not_checked", ""}, {"holds_hidden_text", ""}, {"mine", ""}, {"my_drafts", ""}, {"property_equals", ""}, {"protected", ""}, {"repo", ""}, {"rests_on", ""}, {"stale", ""}, {"audience", "audience"}},
+	"knowledge.ingest":                       {{"recheck_hidden", ""}, {"transcription", ""}},
+	"knowledge.outline":                      {{"include_hidden", ""}, {"reply_offset", ""}, {"audience", "audience"}},
+	"knowledge.search":                       {{"collapse_documents", ""}, {"contains_whole", ""}, {"date", ""}, {"exclude", ""}, {"exclude_tags", ""}, {"expand", ""}, {"facet_counts", ""}, {"facet_values", ""}, {"facets", ""}, {"include_hidden", ""}, {"include_turns", ""}, {"kinds", ""}, {"lifecycle", ""}, {"linked_to", ""}, {"machine_authored", ""}, {"not_linked", ""}, {"page", ""}, {"recheck_permissions", ""}, {"reply_chars", ""}, {"sources", ""}, {"audience", "audience"}},
+	"knowledge.source.worker_assign":         {{"access", ""}, {"permission_lag_bound_s", ""}, {"discover_org_wide", ""}, {"modes", "contract"}, {"lag_bounds", "contract"}, {"terms", "contract"}, {"deletion_lag_action", "contract"}, {"audience", "audience"}},
+	"knowledge.source.worker_assign_preview": {{"access", ""}, {"permission_lag_bound_s", ""}, {"discover_org_wide", ""}, {"modes", ""}, {"lag_bounds", ""}, {"terms", ""}, {"deletion_lag_action", ""}},
+	"knowledge.synthesize":                   {{"include_hidden", ""}, {"include_turns", ""}, {"audience", "audience"}},
+	"knowledge.update_metadata":              {{"auto_anchors", ""}, {"check", ""}, {"confirm", "confirm_results"}, {"expected_revision", "outcome"}, {"hidden_visible", "hidden_visible"}, {"replaces", ""}, {"protected", "protected"}, {"audience", "audience"}},
+	"knowledge.upsert":                       {{"change_note", ""}, {"decisions", ""}, {"derived_from", ""}, {"derived_from_complete", "label_checked"}, {"derived_from_run", "label_checked"}, {"expected_draft_sha256", ""}, {"expected_revision", "outcome"}, {"labels", "label_checked"}, {"replaces", ""}, {"audience", "audience"}},
+	"knowledge.vector_search_set":            {{"scope", ""}, {"vector_class", ""}},
+	"knowledge.vector_search_status":         {{"vector_class", ""}, {"reply_offset", ""}},
+	"memory.export_evidence":                 {{"own", "own"}, {"reply_offset", ""}, {"audience", "audience"}},
+	"memory.demonstrate":                     {{"page", ""}, {"audience", "audience"}},
+	"memory.for_file":                        {{"include_documents", ""}, {"reply_offset", ""}, {"audience", "audience"}},
+	"memory.get":                             {{"include_embedding_models", ""}, {"reply_offset", ""}, {"audience", "audience"}},
+	"memory.import":                          {{"entries[].valid_to", "valid_to_written"}},
+	"memory.search":                          {{"exclude_tags", ""}, {"since", ""}, {"tags_every", ""}, {"until", ""}, {"audience", "audience"}},
+	"memory.search_trace":                    {{"exclude_tags", ""}, {"tags_every", ""}, {"reply_offset", ""}, {"audience", "audience"}},
+	"memory.link":                            {{"reaffirm", ""}, {"successor_key", ""}},
+	"memory.pin":                             {{"derived_from", "label_checked"}, {"derived_from_complete", "label_checked"}, {"derived_from_run", "label_checked"}, {"labels", "label_checked"}, {"only_for", ""}, {"private", ""}, {"stage", ""}, {"audience", "audience"}},
+	"memory.set":                             {{"derived_from", "label_checked"}, {"derived_from_complete", "label_checked"}, {"derived_from_run", "label_checked"}, {"labels", "label_checked"}, {"only_for", ""}, {"private", ""}, {"stage", ""}, {"audience", "audience"}},
+	"memory.set_from_messages":               {{"source_class", ""}, {"audience", "audience"}},
+	"namespace.worklist":                     {{"upstream_key", ""}, {"reply_offset", ""}, {"audience", "audience"}},
+	"ops.capabilities":                       {{"cursor", ""}},
+	"procedure.match":                        {{"page", ""}, {"audience", "audience"}},
+	"run.active":                             {{"my_repos", ""}, {"pr_number", ""}, {"reply_offset", ""}, {"audience", "audience"}},
+	"run.begin":                              {{"parent_run", "parent_run"}},
+	"search.query":                           {{"block_types", ""}, {"collapse_documents", ""}, {"contains", ""}, {"contains_whole", ""}, {"date", ""}, {"exclude", ""}, {"exclude_tags", ""}, {"expand", ""}, {"facet_counts", ""}, {"facet_values", ""}, {"facets", ""}, {"formats", ""}, {"include_turns", ""}, {"kinds", ""}, {"lifecycle", ""}, {"linked_to", ""}, {"live_deadline_ms", ""}, {"match", ""}, {"namespaces", ""}, {"not_linked", ""}, {"order", ""}, {"recheck_permissions", ""}, {"reply_chars", ""}, {"session_ids", ""}, {"since", ""}, {"source_classes", ""}, {"sources", ""}, {"tags_every", ""}, {"until", ""}, {"uri_prefix", ""}, {"audience", "audience"}},
+	"session.brief_list":                     {{"branch", ""}, {"key_prefixes", ""}, {"repo", ""}, {"saved_within_days", ""}, {"state", ""}, {"reply_offset", ""}, {"audience", "audience"}},
+	"skill.decide":                           {{"dry_run", "dry_run"}, {"audience", "audience"}},
+	"stewardship.assign":                     {{"dry_run", "dry_run"}, {"audience", "audience"}},
+	"task.counts":                            {{"question_namespaces", ""}, {"reply_offset", ""}},
+	"task.history":                           {{"since_seq", ""}, {"reply_offset", ""}, {"audience", "audience"}},
+	"task.list":                              {{"for_me", ""}, {"reply_offset", ""}, {"audience", "audience"}},
+	"agents.connected":                       {{"reply_offset", ""}},
+	"assistant.ask":                          {{"audience", "audience"}},
+	"blacklist.list":                         {{"reply_offset", ""}, {"audience", "audience"}},
+	"calibration.get":                        {{"reply_offset", ""}},
+	"code.agent_sessions":                    {{"reply_offset", ""}},
+	"code.agent_use":                         {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.ask":                               {{"audience", "audience"}},
+	"code.backport_gap":                      {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.backport_gaps":                     {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.blame_range":                       {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.branch.diff":                       {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.callees":                           {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.callers":                           {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.catch_up":                          {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.changed_paths":                     {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.context_packs":                     {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.conventions":                       {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.coverage":                          {{"reply_offset", ""}},
+	"code.coverage.watch":                    {{"audience", "audience"}},
+	"code.coverage_claim":                    {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.diagram":                           {{"audience", "audience"}},
+	"code.draft_doc":                         {{"audience", "audience"}},
+	"code.draft_targets":                     {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.edit_context":                      {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.enclosing":                         {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.examples":                          {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.files":                             {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.first_build":                       {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.grep":                              {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.history":                           {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.impact":                            {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.index_errors":                      {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.index_status":                      {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.map":                               {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.outline":                           {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.path_guards":                       {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.paths_status":                      {{"reply_offset", ""}},
+	"code.pr_check":                          {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.read":                              {{"audience", "audience"}},
+	"code.recent_commits":                    {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.rename_plan":                       {{"audience", "audience"}},
+	"code.repo_group.list":                   {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.repo_group.set":                    {{"audience", "audience"}},
+	"code.repos":                             {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.scip_status":                       {{"reply_offset", ""}},
+	"code.search":                            {{"audience", "audience"}},
+	"code.session_timeline":                  {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.setting_facts":                     {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.symbol":                            {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.symbol_history":                    {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.test_gate":                         {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.test_home":                         {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.tests_for":                         {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.trace":                             {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.verify":                            {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.verify_citations":                  {{"reply_offset", ""}, {"audience", "audience"}},
+	"code.why":                               {{"reply_offset", ""}, {"audience", "audience"}},
+	"collection.list":                        {{"reply_offset", ""}, {"audience", "audience"}},
+	"conflicts.allowlist_list":               {{"reply_offset", ""}, {"audience", "audience"}},
+	"conflicts.list":                         {{"reply_offset", ""}, {"audience", "audience"}},
+	"conflicts.propose_revision":             {{"reply_offset", ""}, {"audience", "audience"}},
+	"connection.list":                        {{"reply_offset", ""}},
+	"consolidations.list":                    {{"reply_offset", ""}},
+	"context.fetch":                          {{"audience", "audience"}},
+	"context.offload":                        {{"audience", "audience"}},
+	"context.pack":                           {{"audience", "audience"}},
+	"conversation.get":                       {{"reply_offset", ""}, {"audience", "audience"}},
+	"conversation.list":                      {{"reply_offset", ""}, {"audience", "audience"}},
+	"conversation.list_saved_messages":       {{"reply_offset", ""}, {"audience", "audience"}},
+	"conversation.saved_status":              {{"reply_offset", ""}},
+	"conversation.search_saved_messages":     {{"reply_offset", ""}, {"audience", "audience"}},
+	"conversation.threads":                   {{"reply_offset", ""}, {"audience", "audience"}},
+	"cost.agent_summary":                     {{"reply_offset", ""}},
+	"cost.budget_status":                     {{"reply_offset", ""}},
+	"curator.status":                         {{"audience", "audience"}},
+	"decision.outcome":                       {{"audience", "audience"}},
+	"decision.pr_block":                      {{"reply_offset", ""}, {"audience", "audience"}},
+	"decision.review_queue":                  {{"reply_offset", ""}, {"audience", "audience"}},
+	"delegation.list":                        {{"reply_offset", ""}},
+	"entity.decide":                          {{"audience", "audience"}},
+	"entity.history":                         {{"reply_offset", ""}, {"audience", "audience"}},
+	"entity.suggestions":                     {{"audience", "audience"}},
+	"erasure.export":                         {{"audience", "audience"}},
+	"erasure.speaker_preview":                {{"audience", "audience"}},
+	"erasure.status":                         {{"reply_offset", ""}},
+	"experiment.record":                      {{"audience", "audience"}},
+	"extraction_policy.get":                  {{"reply_offset", ""}},
+	"facts.list":                             {{"reply_offset", ""}, {"audience", "audience"}},
+	"facts.path":                             {{"reply_offset", ""}, {"audience", "audience"}},
+	"facts.related":                          {{"reply_offset", ""}, {"audience", "audience"}},
+	"grants.list":                            {{"reply_offset", ""}},
+	"grants.pending_for_me":                  {{"reply_offset", ""}},
+	"help.get":                               {{"reply_offset", ""}},
+	"help.search":                            {{"reply_offset", ""}},
+	"hypothesis.record":                      {{"audience", "audience"}},
+	"identity.members_in":                    {{"reply_offset", ""}},
+	"inbox.list":                             {{"reply_offset", ""}, {"audience", "audience"}},
+	"inbox.policy_list":                      {{"reply_offset", ""}},
+	"inbox.register":                         {{"audience", "audience"}},
+	"insights.catalog":                       {{"reply_offset", ""}},
+	"insights.sql_access":                    {{"reply_offset", ""}},
+	"instance.bundle.get_part":               {{"audience", "audience"}},
+	"knowledge.composite.list":               {{"reply_offset", ""}},
+	"knowledge.corrections.apply":            {{"audience", "audience"}},
+	"knowledge.corrections.cancel":           {{"audience", "audience"}},
+	"knowledge.corrections.checkpoint":       {{"audience", "audience"}},
+	"knowledge.corrections.close":            {{"audience", "audience"}},
+	"knowledge.corrections.get":              {{"audience", "audience"}},
+	"knowledge.corrections.list":             {{"audience", "audience"}},
+	"knowledge.corrections.open":             {{"audience", "audience"}},
+	"knowledge.covering":                     {{"reply_offset", ""}, {"audience", "audience"}},
+	"knowledge.dataset_approve":              {{"audience", "audience"}},
+	"knowledge.dataset_get":                  {{"reply_offset", ""}, {"audience", "audience"}},
+	"knowledge.dedup_list":                   {{"audience", "audience"}},
+	"knowledge.draft_decide":                 {{"audience", "audience"}},
+	"knowledge.formats":                      {{"reply_offset", ""}},
+	"knowledge.gaps.list":                    {{"audience", "audience"}},
+	"knowledge.ingest_status":                {{"reply_offset", ""}, {"audience", "audience"}},
+	"knowledge.legal_hold.get":               {{"audience", "audience"}},
+	"knowledge.legal_hold.list":              {{"audience", "audience"}},
+	"knowledge.legal_hold.place":             {{"audience", "audience"}},
+	"knowledge.legal_hold.release":           {{"audience", "audience"}},
+	"knowledge.legal_hold.update":            {{"audience", "audience"}},
+	"knowledge.links.audit":                  {{"audience", "audience"}},
+	"knowledge.query":                        {{"reply_offset", ""}, {"audience", "audience"}},
+	"knowledge.reads":                        {{"reply_offset", ""}},
+	"knowledge.reports.get":                  {{"reply_offset", ""}, {"audience", "audience"}},
+	"knowledge.reports.list":                 {{"reply_offset", ""}, {"audience", "audience"}},
+	"knowledge.schema_checks.get":            {{"reply_offset", ""}},
+	"knowledge.schema_checks.list":           {{"reply_offset", ""}},
+	"knowledge.source.check":                 {{"audience", "audience"}},
+	"knowledge.source.held":                  {{"audience", "audience"}},
+	"knowledge.source.inspect":               {{"reply_offset", ""}, {"audience", "audience"}},
+	"knowledge.source.live":                  {{"reply_offset", ""}, {"audience", "audience"}},
+	"knowledge.source.parse_links":           {{"reply_offset", ""}},
+	"knowledge.source.rotate":                {{"audience", "audience"}},
+	"knowledge.source.set_rules":             {{"audience", "audience"}},
+	"knowledge.source.worker_accounts":       {{"reply_offset", ""}},
+	"knowledge.source.worker_capabilities":   {{"reply_offset", ""}},
+	"knowledge.source.worker_resources":      {{"audience", "audience"}},
+	"knowledge.suites.get":                   {{"audience", "audience"}},
+	"learnings.list":                         {{"reply_offset", ""}, {"audience", "audience"}},
+	"learnings.quality":                      {{"reply_offset", ""}},
+	"live.query":                             {{"audience", "audience"}},
+	"live.source.add":                        {{"audience", "audience"}},
+	"live.source.approve":                    {{"audience", "audience"}},
+	"live.source.check":                      {{"audience", "audience"}},
+	"live.source.list":                       {{"reply_offset", ""}, {"audience", "audience"}},
+	"live.source.rotate":                     {{"audience", "audience"}},
+	"memory.agents_list":                     {{"reply_offset", ""}},
+	"memory.aggregate":                       {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.append_batch":                    {{"audience", "audience"}},
+	"memory.ask":                             {{"audience", "audience"}},
+	"memory.auto_retirements":                {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.backlinks":                       {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.brief":                           {{"audience", "audience"}},
+	"memory.bulk_get":                        {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.bulk_set":                        {{"audience", "audience"}},
+	"memory.chain":                           {{"audience", "audience"}},
+	"memory.change_requests":                 {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.changes":                         {{"reply_offset", ""}},
+	"memory.clean_up":                        {{"reply_offset", ""}},
+	"memory.consolidate":                     {{"audience", "audience"}},
+	"memory.copy_rule.list":                  {{"reply_offset", ""}},
+	"memory.definitions.disputes":            {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.definitions.list":                {{"audience", "audience"}},
+	"memory.digests":                         {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.evidence":                        {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.extraction_status":               {{"reply_offset", ""}},
+	"memory.extraction_status_mine":          {{"reply_offset", ""}},
+	"memory.get_by_id":                       {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.health":                          {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.history":                         {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.import_curated":                  {{"audience", "audience"}},
+	"memory.inspect":                         {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.instructions_plan":               {{"audience", "audience"}},
+	"memory.keys":                            {{"reply_offset", ""}},
+	"memory.lineage":                         {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.list":                            {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.move":                            {{"audience", "audience"}},
+	"memory.outline":                         {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.owner_report":                    {{"reply_offset", ""}},
+	"memory.proposals":                       {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.provenance":                      {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.recall":                          {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.record.conflicts":                {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.record.history":                  {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.record.query":                    {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.record.write":                    {{"audience", "audience"}},
+	"memory.related":                         {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.search_trace_log":                {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.set_aside":                       {{"audience", "audience"}},
+	"memory.stack":                           {{"audience", "audience"}},
+	"memory.statuses":                        {{"reply_offset", ""}},
+	"memory.suggestions":                     {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.timeline":                        {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory.user_corrections.list":           {{"reply_offset", ""}, {"audience", "audience"}},
+	"memory_schema.list":                     {{"reply_offset", ""}, {"audience", "audience"}},
+	"mentor.brief":                           {{"reply_offset", ""}},
+	"mentor.guide":                           {{"reply_offset", ""}},
+	"namespace.audit":                        {{"reply_offset", ""}},
+	"namespace.browse":                       {{"reply_offset", ""}, {"audience", "audience"}},
+	"namespace.confirm_ontology":             {{"audience", "audience"}},
+	"namespace.findings_history":             {{"reply_offset", ""}},
+	"namespace.get":                          {{"reply_offset", ""}, {"audience", "audience"}},
+	"namespace.guide_get":                    {{"reply_offset", ""}, {"audience", "audience"}},
+	"namespace.guide_history":                {{"reply_offset", ""}, {"audience", "audience"}},
+	"namespace.guide_set":                    {{"audience", "audience"}},
+	"namespace.history_coverage":             {{"reply_offset", ""}},
+	"namespace.inventory":                    {{"reply_offset", ""}},
+	"namespace.list":                         {{"audience", "audience"}},
+	"namespace.list_accessible":              {{"reply_offset", ""}},
+	"namespace.list_categories":              {{"reply_offset", ""}, {"audience", "audience"}},
+	"namespace.search_categories":            {{"reply_offset", ""}, {"audience", "audience"}},
+	"namespace.snapshot":                     {{"audience", "audience"}},
+	"namespace.summary":                      {{"reply_offset", ""}, {"audience", "audience"}},
+	"namespace.taxonomy":                     {{"reply_offset", ""}, {"audience", "audience"}},
+	"namespace.try_ontology":                 {{"reply_offset", ""}, {"audience", "audience"}},
+	"namespace.validate":                     {{"reply_offset", ""}, {"audience", "audience"}},
+	"observe.record":                         {{"audience", "audience"}},
+	"ops.incidents":                          {{"reply_offset", ""}},
+	"ops.projection_failures.list":           {{"audience", "audience"}},
+	"org.model_calls":                        {{"audience", "audience"}},
+	"org.set_model_calls":                    {{"audience", "audience"}},
+	"policy.check":                           {{"reply_offset", ""}},
+	"policy.decisions":                       {{"reply_offset", ""}},
+	"policy.list":                            {{"reply_offset", ""}, {"audience", "audience"}},
+	"policy.set":                             {{"audience", "audience"}},
+	"procedure.evolve":                       {{"audience", "audience"}},
+	"procedure.fork":                         {{"audience", "audience"}},
+	"procedure.list":                         {{"reply_offset", ""}, {"audience", "audience"}},
+	"procedure.locate":                       {{"reply_offset", ""}, {"audience", "audience"}},
+	"procedure.revise":                       {{"audience", "audience"}},
+	"profile.activity":                       {{"reply_offset", ""}},
+	"profile.render":                         {{"reply_offset", ""}, {"audience", "audience"}},
+	"profile.structured":                     {{"reply_offset", ""}, {"audience", "audience"}},
+	"profile_schema.get":                     {{"reply_offset", ""}},
+	"question.answer":                        {{"audience", "audience"}},
+	"question.ask":                           {{"audience", "audience"}},
+	"requirement.record":                     {{"audience", "audience"}},
+	"run.compare_revisions":                  {{"reply_offset", ""}},
+	"run.get":                                {{"reply_offset", ""}, {"audience", "audience"}},
+	"run.intent":                             {{"audience", "audience"}},
+	"run.list":                               {{"reply_offset", ""}, {"audience", "audience"}},
+	"run.reliance":                           {{"reply_offset", ""}, {"audience", "audience"}},
+	"run.revision_runs":                      {{"reply_offset", ""}},
+	"session.brief_get":                      {{"reply_offset", ""}, {"audience", "audience"}},
+	"session.brief_save":                     {{"audience", "audience"}},
+	"session.list":                           {{"reply_offset", ""}},
+	"session.receipt":                        {{"reply_offset", ""}, {"audience", "audience"}},
+	"skill.check":                            {{"audience", "audience"}},
+	"skill.fork":                             {{"audience", "audience"}},
+	"skill.get":                              {{"reply_offset", ""}, {"audience", "audience"}},
+	"skill.list":                             {{"reply_offset", ""}, {"audience", "audience"}},
+	"skill.save":                             {{"audience", "audience"}},
+	"skill.usage":                            {{"reply_offset", ""}},
+	"stewardship.get":                        {{"reply_offset", ""}, {"audience", "audience"}},
+	"stewardship.list":                       {{"reply_offset", ""}, {"audience", "audience"}},
+	"stewardship.review":                     {{"audience", "audience"}},
+	"task.accept":                            {{"audience", "audience"}},
+	"task.block":                             {{"audience", "audience"}},
+	"task.cancel":                            {{"audience", "audience"}},
+	"task.claim":                             {{"audience", "audience"}},
+	"task.complete":                          {{"audience", "audience"}},
+	"task.create":                            {{"audience", "audience"}},
+	"task.defer":                             {{"audience", "audience"}},
+	"task.fail":                              {{"audience", "audience"}},
+	"task.get":                               {{"reply_offset", ""}, {"audience", "audience"}},
+	"task.heartbeat":                         {{"audience", "audience"}},
+	"task.progress":                          {{"audience", "audience"}},
+	"task.pull":                              {{"audience", "audience"}},
+	"task.reassign":                          {{"audience", "audience"}},
+	"task.reopen":                            {{"audience", "audience"}},
+	"task.resume":                            {{"audience", "audience"}},
+	"task.unblock":                           {{"audience", "audience"}},
+	"task.update":                            {{"audience", "audience"}},
+	"task.updates":                           {{"reply_offset", ""}, {"audience", "audience"}},
+	"task.wont_do":                           {{"audience", "audience"}},
+	"tracker.answer":                         {{"reply_offset", ""}, {"audience", "audience"}},
+	"tracker.binding":                        {{"reply_offset", ""}},
+	"tracker.component":                      {{"reply_offset", ""}, {"audience", "audience"}},
+	"tracker.contract":                       {{"reply_offset", ""}, {"audience", "audience"}},
+	"tracker.duplicate_check":                {{"audience", "audience"}},
+	"tracker.flaky":                          {{"reply_offset", ""}, {"audience", "audience"}},
+	"tracker.item":                           {{"reply_offset", ""}, {"audience", "audience"}},
+	"tracker.links":                          {{"reply_offset", ""}, {"audience", "audience"}},
+	"tracker.release":                        {{"reply_offset", ""}, {"audience", "audience"}},
+	"tracker.similar":                        {{"reply_offset", ""}, {"audience", "audience"}},
+	"tracker.source.check":                   {{"reply_offset", ""}},
+	"tracker.source.list":                    {{"reply_offset", ""}},
+	"tracker.test_signal":                    {{"reply_offset", ""}, {"audience", "audience"}},
+	"working_memory.get":                     {{"reply_offset", ""}, {"audience", "audience"}},
+	"working_memory.render":                  {{"reply_offset", ""}, {"audience", "audience"}},
 }

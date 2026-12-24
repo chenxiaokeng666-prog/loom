@@ -17,9 +17,9 @@ sys.path.insert(0, str(ROOT / "sdk" / "python"))
 sys.path.insert(0, str(ROOT))
 
 from server.core.hashing import sha256_document_text  # noqa: E402
-from server.knowledge.app.writes import _chunk_text  # noqa: E402
-from server.knowledge.domain.chunking import chunk_context, embedding_text  # noqa: E402
-from server.knowledge.domain.live_chunks import LIVE_CHUNK_SQL  # noqa: E402
+from server.knowledge.app.writes import chunk_text  # noqa: E402
+from server.knowledge.domain.chunking import TextShape, embedding_text  # noqa: E402
+from server.knowledge.domain.live_chunks import live_chunk_sql  # noqa: E402
 from tests.integration._resources import unique_org  # noqa: E402
 
 ORG = unique_org("noise")
@@ -57,7 +57,7 @@ async def test_a_notes_section_is_stored_and_served_as_noise(control_plane_url, 
         "SELECT chunk_idx, content, context, tags, doc_metadata, chunk_metadata, agent, "
         "user_id, session_id, source_class, keys FROM loom.chunks WHERE org = {org:String} "
         "AND namespace = {ns:String} AND source_uri = {su:String} AND "
-        + LIVE_CHUNK_SQL
+        + live_chunk_sql(namespace="ns")
         + " ORDER BY chunk_idx",
         parameters={"org": ORG, "ns": ns, "su": src},
     ).result_rows
@@ -65,12 +65,13 @@ async def test_a_notes_section_is_stored_and_served_as_noise(control_plane_url, 
     # metadata and provenance, and the chunker's section metadata with the first revision,
     # the format and the label on the attendee list alone.
     labels = [{"noise": True}, {}]
-    chunks = _chunk_text(NOTES)
+    # Cut as the server cut them: the title in each window's context, the source_uri its name.
+    chunks = chunk_text(NOTES, shape=TextShape(title=TITLE, name=src))
     expected = [
         (
             c.idx,
             c.text,
-            chunk_context(TITLE, "", c.breadcrumb),
+            c.context,
             [],
             "{}",
             {**c.meta, "revision": 1, "format": "", **label},
@@ -89,17 +90,18 @@ async def test_a_notes_section_is_stored_and_served_as_noise(control_plane_url, 
         "SELECT doc_version, embedding_model, embedding_dim, length(embedding), "
         "content_sha256, embed_input_sha256, ingested_at, created_at, doc_superseded_at "
         "FROM loom.chunks WHERE org = {org:String} AND namespace = {ns:String} "
-        "AND source_uri = {su:String} AND " + LIVE_CHUNK_SQL + " ORDER BY chunk_idx",
+        "AND source_uri = {su:String} AND "
+        + live_chunk_sql(namespace="ns")
+        + " ORDER BY chunk_idx",
         parameters={"org": ORG, "ns": ns, "su": src},
     ).result_rows
     assert len({(r[0], r[1], r[6]) for r in derived}) == 1
     for c, (version, model, dim, width, content_sha, input_sha, at, created, gone) in zip(
         chunks, derived, strict=True
     ):
-        context = chunk_context(TITLE, "", c.breadcrumb)
         assert version > 0 and model and dim == width > 0
         assert content_sha == sha256_document_text(c.text)
-        assert input_sha == hashlib.sha256(embedding_text(context, c.text).encode()).hexdigest()
+        assert input_sha == hashlib.sha256(embedding_text(c.context, c.text).encode()).hexdigest()
         assert (created, gone) == (at, None)
 
     hits = {h.section_path: h for h in out}
@@ -137,7 +139,8 @@ async def test_knowledge_add_and_bulk_add_label_by_their_document_title(
 
     rows = ch_client.query(
         "SELECT source_uri, JSONExtractBool(chunk_metadata, 'noise') FROM loom.chunks "
-        "WHERE org = {org:String} AND namespace = {ns:String} AND " + LIVE_CHUNK_SQL,
+        "WHERE org = {org:String} AND namespace = {ns:String} AND "
+        + live_chunk_sql(namespace="ns"),
         parameters={"org": ORG, "ns": ns},
     ).result_rows
     labels = dict(rows)

@@ -4,26 +4,26 @@ A decision is a typed record (schema `decision`, built in and registered on
 first use per namespace) PLUS a searchable memory row under the same key
 (memory_type="decision") PLUS authored edges to what caused or influenced it.
 Nothing here is a new store: precedents are memory.search over the decision
-type, the chain is a walk over loom.operator_edges, the outcome is a record
-revision that also credits the memories the deciding run relied on.
+type, the outcome is a record revision that also credits the memories the
+deciding run relied on.
 
-Pure helpers (key, field shaping, chain BFS over an edge fetcher) are kept
-free of ClickHouse so they are unit-testable; the handlers own the I/O.
+Pure helpers (key, field shaping) are kept free of ClickHouse so they are
+unit-testable; the handlers own the I/O.
 """
 
 from __future__ import annotations
 
 import json
 import unicodedata
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import Sequence
 from typing import Any
 
 from server.memory.domain.decision_schema import SCHEMA_FIELDS, SCHEMA_NAME, Stage
 from server.memory.domain.decision_statement import alternatives, collapse_ws
+from server.memory.domain.entity_sentinels import public_entities
 from server.memory.domain.files import detect_value_files
+from server.memory.domain.triples_follow_rows import named_in
 
-CHAIN_RELATIONS: tuple[str, ...] = ("caused", "influenced", "derived_from")
 MAX_ALTERNATIVES = 10
 ALTERNATIVE_CHARS = 300
 # What a cut alternative ends in, so a reader and a re-extraction know it was cut.
@@ -31,7 +31,6 @@ CUT_MARK = "…"
 # What a cut drops before the mark: spaces, ASCII and full-width clause punctuation, the
 # ideographic space, and the dashes and slashes a cut may leave.
 _CUT_ENDINGS = " .,;:。，、；：\u3000—-/"
-MAX_CHAIN_NODES = 200
 
 
 def decision_key(category: str, scenario: str) -> str:
@@ -150,6 +149,17 @@ def decision_files(payload: dict[str, Any]) -> list[str] | None:
     return detect_value_files("\n".join(texts)) or None
 
 
+def kept_names(stored: Sequence[str], before: Sequence[str], after: Sequence[str]) -> list[str]:
+    """The names on a decision's row (`stored`) that a rewrite of its texts from `before` to
+    `after` keeps: each one except those `before` writes and `after` no longer does, by the
+    name test a revision keeps a row's entities by (`named_in`). A name neither side
+    writes stays: one a quote the rewrite leaves alone writes, or one the entity extractor
+    read into the text."""
+    names = public_entities(stored)
+    gone = set(named_in("\n".join(before), names)) - set(named_in("\n".join(after), names))
+    return [n for n in names if n not in gone]
+
+
 def has_outcome(record: dict[str, Any]) -> bool:
     """decision.outcome recorded what happened: the decision was acted on, and a re-record
     or a delete would lose the outcome."""
@@ -168,51 +178,3 @@ def parse_record_json(raw: Any) -> dict[str, Any]:
     except (TypeError, ValueError):
         return {}
     return v if isinstance(v, dict) else {}
-
-
-@dataclass
-class ChainNode:
-    memory_key: str
-    hop: int
-    relation: str
-    direction: str  # "upstream" (this caused the seed) | "downstream" (the seed caused this)
-    via: str  # the node this one was reached from
-
-
-EdgeFetcher = Callable[[list[str], str], Awaitable[list[tuple[str, str, str]]]]
-"""(frontier keys, direction) -> [(from_key, to_key, relation)] for edges
-touching the frontier on the side the direction asks for."""
-
-
-async def walk_chain(
-    seed: str,
-    *,
-    fetch: EdgeFetcher,
-    direction: str = "both",
-    max_hops: int = 3,
-    max_nodes: int = MAX_CHAIN_NODES,
-) -> list[ChainNode]:
-    """BFS over causal edges. upstream follows edges INTO the frontier
-    (what caused it); downstream follows edges OUT of it (what it caused).
-    Each key appears once, at its shortest hop; bounded by max_nodes."""
-    dirs = ["upstream", "downstream"] if direction == "both" else [direction]
-    out: list[ChainNode] = []
-    for d in dirs:
-        seen: set[str] = {seed}
-        frontier = [seed]
-        for hop in range(1, max_hops + 1):
-            if not frontier or len(out) >= max_nodes:
-                break
-            edges = await fetch(frontier, d)
-            nxt: list[str] = []
-            for from_key, to_key, rel in edges:
-                via, node = (to_key, from_key) if d == "upstream" else (from_key, to_key)
-                if node in seen or via not in seen:
-                    continue
-                seen.add(node)
-                out.append(ChainNode(memory_key=node, hop=hop, relation=rel, direction=d, via=via))
-                nxt.append(node)
-                if len(out) >= max_nodes:
-                    break
-            frontier = nxt
-    return out

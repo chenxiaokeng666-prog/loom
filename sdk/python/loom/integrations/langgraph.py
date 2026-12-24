@@ -8,7 +8,7 @@ every ``BaseStore`` implementation is one class with two abstract methods,
 ``batch`` and ``abatch``, that execute a list of typed operations. This
 adapter is that class over a loom ``Agent``: a LangGraph namespace becomes a
 key prefix plus tags, a ``put`` is ``memory.set`` (dedup on write, conflict
-detection, TTL, bitemporal validity), a ``search`` with a query is
+detection, TTL, validity dates), a ``search`` with a query is
 ``memory.search`` (hybrid ranking, calibrated abstention) and without one is
 ``memory.list``, and the tenant boundary is loom's namespace authorisation —
 the graph never sees a partition key.
@@ -507,8 +507,14 @@ class LoomStore(BaseStore):
         tags = [tag] if tag else None
         want = int(op.offset) + int(op.limit)
         if op.query:
+            # Rank the rows bulk_get reads: the bound agent's, in this namespace.
             res = await self._agent.memory.search(
-                op.query, tags=tags, top_k=min(want * 2, self._cap), include_tags=False
+                op.query,
+                tags=tags,
+                top_k=min(want * 2, self._cap),
+                include_tags=False,
+                agent_id=self._agent.agent,
+                namespace_scope="this",
             )
             ranked = [(h.memory_key, h.similarity) for h in res if parse_memory_key(h.memory_key)]
             return (await self._items(ranked, prefix, op.filter))[int(op.offset) : want]

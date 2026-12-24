@@ -1,10 +1,17 @@
 import { renderHook } from "../test/rtl";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { CompletableEntry, MineRows } from "../api";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readPlace } from "./place";
+import { closeEntryThread } from "../views/conversationsEntry";
 import {
+  loadHref,
+  loadPath,
+  missingPage,
   navigationHref,
   pathnameView,
   pathToView,
+  savePick,
+  setViewParam,
   useIdentity,
   useStore,
   viewHref,
@@ -28,8 +35,15 @@ describe("navigationHref keeps only the query keys the target view owns", () => 
 
   it("a view that owns no key gets a bare URL", () => {
     expect(navigationHref("memories")).toBe("/memories");
-    expect(navigationHref("admin:health")).toBe("/admin/health");
+    expect(navigationHref("admin:guardrails")).toBe("/admin/guardrails");
     expect(navigationHref("browse")).toBe("/spaces");
+  });
+
+  // Fails when a link to a part of Health loses it as the page boots.
+  it("Health keeps its tab, or the section it names", () => {
+    setLocation("/admin/health?tab=projections&seed=alpha");
+    expect(navigationHref("admin:health")).toBe("/admin/health?tab=projections");
+    expect(navigationHref("memories")).toBe("/memories");
   });
 
   it("carries nothing when the owned key is absent", () => {
@@ -44,6 +58,12 @@ describe("navigationHref keeps only the query keys the target view owns", () => 
     expect(navigationHref("memories")).toBe("/memories");
   });
 
+  it("Graph keeps the Identity section a link opens, other views drop it", () => {
+    setLocation("/graph?seed=k8s&panel=identity");
+    expect(navigationHref("graph")).toBe("/graph?seed=k8s&panel=identity");
+    expect(navigationHref("memories")).toBe("/memories");
+  });
+
   it("re-encodes the value it keeps", () => {
     setLocation("/graph?seed=a%20b");
     expect(navigationHref("graph")).toBe("/graph?seed=a+b");
@@ -55,6 +75,93 @@ describe("navigationHref keeps only the query keys the target view owns", () => 
     expect(navigationHref("memories")).toBe("/memories");
   });
 
+  // Fails when a link to the Meetings and chat tab loses the meeting or the decision it is
+  // filtered to.
+  it("the Review queue keeps the Meetings and chat tab's meeting and decision", () => {
+    setLocation("/admin/review_queue?tab=meetings_chat&source_uri=x&seed=alpha");
+    expect(navigationHref("admin:review_queue")).toBe("/admin/review_queue?tab=meetings_chat&source_uri=x");
+    setLocation("/admin/review_queue?tab=meetings_chat&key=k&seed=alpha");
+    expect(navigationHref("admin:review_queue")).toBe("/admin/review_queue?tab=meetings_chat&key=k");
+    expect(navigationHref("memories")).toBe("/memories");
+  });
+
+  // Fails when a reload of an open report lands on the list (boot rebuilds the address from
+  // the view's own keys), or the report rides into another page's address.
+  it("keeps the report key on the review queue's address", () => {
+    setLocation("/admin/review_queue?tab=reports&report=rep-1&key=refund-window&seed=alpha");
+    expect(navigationHref("admin:review_queue")).toBe("/admin/review_queue?tab=reports&key=refund-window&report=rep-1");
+    expect(navigationHref("memories")).toBe("/memories");
+  });
+
+  // Fails when a reload of an open correction lands on the list, the link another view
+  // makes to a correction drops it, or the correction rides into another page's address.
+  it("keeps the correction key on the review queue's address", () => {
+    setLocation("/admin/review_queue?tab=corrections&correction=cor-1&seed=alpha");
+    expect(navigationHref("admin:review_queue")).toBe("/admin/review_queue?tab=corrections&correction=cor-1");
+    expect(navigationHref("admin:review_queue", { tab: "corrections", correction: "cor-2" })).toBe(
+      "/admin/review_queue?tab=corrections&correction=cor-2",
+    );
+    expect(navigationHref("memories")).toBe("/memories");
+  });
+
+  // Fails when a reload of a link to one item under stewardship loses the item (boot
+  // rebuilds the address from the view's own keys), or the item rides into another page.
+  it("keeps the stewardship item's keys on the review queue's address", () => {
+    setLocation(
+      "/admin/review_queue?tab=stewardship&target_kind=memory&target_key=refund-window&target_agent=billing&seed=alpha",
+    );
+    const kept = new URLSearchParams(navigationHref("admin:review_queue").split("?")[1]);
+    expect(Object.fromEntries(kept)).toEqual({
+      tab: "stewardship",
+      target_kind: "memory",
+      target_key: "refund-window",
+      target_agent: "billing",
+    });
+    expect(navigationHref("memories")).toBe("/memories");
+  });
+
+  // Fails when a reload of a link to one disputed name loses the name (boot rebuilds the
+  // address from the view's own keys), the link another view makes to it drops it, or the
+  // name rides into another page's address.
+  it("the review queue keeps term in its address", () => {
+    setLocation("/admin/review_queue?tab=definitions&term=active+user&seed=alpha");
+    expect(navigationHref("admin:review_queue")).toBe("/admin/review_queue?tab=definitions&term=active+user");
+    expect(navigationHref("admin:review_queue", { tab: "definitions", term: "churn" })).toBe(
+      "/admin/review_queue?tab=definitions&term=churn",
+    );
+    expect(navigationHref("memories")).toBe("/memories");
+  });
+
+  // Fails when a worklist link to a possibly stale term loses its filter or term as the
+  // page boots, or the term rides into another page's address.
+  it("Settings keeps the vocabulary's filter and the term a link opens at", () => {
+    setLocation("/settings?tab=structure&filter=stale&term=entity_type%2FCustomer&seed=alpha");
+    expect(navigationHref("setup")).toBe("/settings?tab=structure&filter=stale&term=entity_type%2FCustomer");
+    expect(navigationHref("memories")).toBe("/memories");
+  });
+
+  // Fails when a reload of the Schema checks tab loses the states it is filtered to (boot
+  // rebuilds the address from the view's own keys), a link to the filtered tab drops them,
+  // or they ride into another page's address.
+  it("the review queue keeps check_state in its address", () => {
+    setLocation("/admin/review_queue?tab=schema_checks&check_state=drift%2Cunable&seed=alpha");
+    expect(navigationHref("admin:review_queue")).toBe(
+      "/admin/review_queue?tab=schema_checks&check_state=drift%2Cunable",
+    );
+    expect(navigationHref("admin:review_queue", { tab: "schema_checks", check_state: "missing" })).toBe(
+      "/admin/review_queue?tab=schema_checks&check_state=missing",
+    );
+    expect(navigationHref("memories")).toBe("/memories");
+  });
+
+  // Fails when a reload or Back leaves the Upstream changes tab's one-upstream view for the
+  // spread across upstreams, or the upstream rides into another page's address.
+  it("the review queue keeps the upstream shown alone in its address", () => {
+    setLocation("/admin/review_queue?tab=upstream&upstream=assumption%2Fpg&seed=alpha");
+    expect(navigationHref("admin:review_queue")).toBe("/admin/review_queue?tab=upstream&upstream=assumption%2Fpg");
+    expect(navigationHref("memories")).toBe("/memories");
+  });
+
   // Fails if a reload of an open suite lands on the list, or the suite's name rides into
   // another page's address.
   it("Regression suites lives at /admin/suites and keeps its open suite", () => {
@@ -62,6 +169,28 @@ describe("navigationHref keeps only the query keys the target view owns", () => 
     expect(pathnameView()).toBe("admin:suites");
     expect(navigationHref("admin:suites")).toBe("/admin/suites?suite=finance");
     expect(navigationHref("admin:review_queue")).toBe("/admin/review_queue?tab=proposals");
+  });
+
+  // Fails if a reload or a copied link of a past revision lands on the current one, or a
+  // key of another page rides into the suite's address.
+  it("Regression suites owns ?revision=: boot keeps it beside the suite", () => {
+    setLocation("/admin/suites?suite=finance&revision=2&run=r");
+    useStore.getState().bootView("admin:suites");
+    expect(window.location.pathname + window.location.search).toBe("/admin/suites?suite=finance&revision=2");
+  });
+
+  // Fails if a reload, a copied link or a navigation on the page drops the collection whose
+  // suites it reads, or the key rides into the Library's address, which names its own
+  // collection under another key.
+  it("Regression suites keeps the collection it reads, and the Library does not take it", () => {
+    setLocation("/admin/suites?suites_of=col-handbook&suite=finance&collection=col-other");
+    expect(navigationHref("admin:suites")).toBe("/admin/suites?suite=finance&suites_of=col-handbook");
+    expect(navigationHref("admin:suites", { suites_of: "col-handbook" })).toBe("/admin/suites?suites_of=col-handbook");
+    expect(navigationHref("knowledge")).toBe("/documents?collection=col-other");
+    useStore.getState().bootView("admin:suites");
+    expect(window.location.pathname + window.location.search).toBe(
+      "/admin/suites?suite=finance&suites_of=col-handbook",
+    );
   });
 
   it("shortens links to the default Settings tab", () => {
@@ -78,7 +207,7 @@ describe("view ↔ path", () => {
   });
 
   it("a page's path reads like its label, and only that path resolves", () => {
-    expect(viewHref("knowledge")).toBe("/library");
+    expect(viewHref("knowledge")).toBe("/documents");
     expect(viewHref("sessions")).toBe("/conversations");
     expect(viewHref("sharing")).toBe("/flow");
     expect(viewHref("setup")).toBe("/settings");
@@ -86,9 +215,69 @@ describe("view ↔ path", () => {
     window.history.replaceState(null, "", "/settings?tab=memory&repo=x");
     expect(navigationHref("setup")).toBe("/settings?tab=memory");
     window.history.replaceState(null, "", "/settings");
-    for (const old of ["knowledge", "sessions", "sharing", "setup", "discover", "browse", "code"]) {
+    for (const old of ["knowledge", "library", "sessions", "sharing", "setup", "discover", "browse", "code"]) {
       expect(pathToView(old), `old path /${old}`).toBeNull();
     }
+  });
+
+  // Fails when a /library link (every link the server builds) stops opening Documents,
+  // keeps the address it came with, adds a history entry, or loses its query or hash.
+  it("a /library link opens Documents at /documents with its query and hash, in its history entry", () => {
+    for (const path of ["/library", "/library/"]) {
+      setLocation(`${path}?collection=col-x&doc=a.md#s`);
+      const entries = window.history.length;
+      expect(pathnameView(), path).toBe("knowledge");
+      expect(window.history.length, path).toBe(entries);
+      expect(window.location.pathname + window.location.search + window.location.hash).toBe(
+        "/documents?collection=col-x&doc=a.md#s",
+      );
+    }
+    setLocation("/library/x");
+    expect(pathnameView()).toBeNull();
+  });
+
+  // Fails when an address no page answers opens a view silently, or when the root, the
+  // sign-in landing or the assistant's address reads as a missing page.
+  it("names a missing page by its address alone", () => {
+    for (const path of ["/sharing", "/admin/nonexistent", "/admin/legal_holds", "/memories/m-1", "/me/tokens"]) {
+      setLocation(path);
+      expect(missingPage(pathnameView()), path).toBe(true);
+    }
+    for (const path of [
+      "/",
+      "/?view=admin/health",
+      "/me",
+      "/me?n=x",
+      "/assistant",
+      "/assistant/",
+      "/flow",
+      "/library",
+    ]) {
+      setLocation(path);
+      expect(missingPage(pathnameView()), path).toBe(false);
+    }
+  });
+
+  // Fails when the boot rewrites a missing page's address to the landing view's, so a
+  // reload opens that view and the typo is gone, or when a navigation leaves the page
+  // marked missing.
+  it("a missing page keeps its address at boot, and a navigation leaves it", () => {
+    setLocation("/sharing?x=1");
+    useStore.setState({ pageMissing: true });
+    useStore.getState().bootView("memories");
+    expect(window.location.pathname + window.location.search).toBe("/sharing?x=1");
+    useStore.getState().setView("memories");
+    expect(useStore.getState().pageMissing).toBe(false);
+    expect(window.location.pathname).toBe("/memories");
+  });
+
+  // Fails when a link the browser may load names /documents, which the earlier build's
+  // router answers with a 404, or names another page by anything but its path.
+  it("a link the browser may load gives Documents as /library, and every other page its path", () => {
+    expect(loadPath("knowledge")).toBe("/library");
+    expect(loadPath("sessions")).toBe("/conversations");
+    expect(loadHref("knowledge", { doc: "a.md" }, "team")).toBe("/library?namespace=team&doc=a.md");
+    expect(loadHref("memories", { memory: "k" }, "team")).toBe("/memories?namespace=team&memory=k");
   });
 
   it("maps browse to /spaces and admin views to a slash", () => {
@@ -149,6 +338,13 @@ describe("navigating actions mirror the view into the URL", () => {
     expect(window.location.pathname).toBe("/conversations");
   });
 
+  it("a link that names a conversation thread opens it", () => {
+    useStore.setState({ pendingConversationThread: null });
+    useStore.getState().navigate("sessions", { query: { thread: "t-1" } });
+    expect(useStore.getState().pendingConversationThread).toEqual({ threadId: "t-1" });
+    expect(window.location.pathname + window.location.search).toBe("/conversations?thread=t-1");
+  });
+
   it("editing a profile section lands on /profile, and clearing the request pushes nothing", () => {
     useStore.getState().requestEditProfile("role");
     expect(window.location.pathname).toBe("/profile");
@@ -193,9 +389,21 @@ describe("the object a page shows is in its URL", () => {
   it("Memories, Library and Conversations own ?memory=, ?doc= and ?thread=", () => {
     setLocation("/memories?memory=a%2Fb&doc=x&thread=t");
     expect(navigationHref("memories")).toBe("/memories?namespace=team&memory=a%2Fb");
-    expect(navigationHref("knowledge")).toBe("/library?namespace=team&doc=x");
+    expect(navigationHref("knowledge")).toBe("/documents?namespace=team&doc=x");
     expect(navigationHref("sessions")).toBe("/conversations?namespace=team&thread=t");
     expect(navigationHref("graph")).toBe("/graph?namespace=team");
+  });
+
+  // Fails when the Library does not own the key: a navigation back to it, a reload or a
+  // copied link would search without the facet filters its address names.
+  it("the Library owns ?passage_facets=: boot and a navigation to it keep it, and no other view carries it", () => {
+    const picks = "component:A,component:B,severity:S1";
+    setLocation(`/library?passage_facets=${encodeURIComponent(picks)}&stray=1`);
+    expect(new URLSearchParams(navigationHref("knowledge").split("?")[1]).get("passage_facets")).toBe(picks);
+    expect(navigationHref("memories")).toBe("/memories?namespace=team");
+    useStore.getState().bootView("knowledge");
+    expect(new URLSearchParams(window.location.search).get("passage_facets")).toBe(picks);
+    expect(new URLSearchParams(window.location.search).get("stray")).toBeNull();
   });
 
   // Fails when Runs does not own the key: boot rewrites the address it arrived at with the
@@ -206,6 +414,52 @@ describe("the object a page shows is in its URL", () => {
     expect(navigationHref("memories")).toBe("/memories?namespace=team&memory=k");
     useStore.getState().bootView("runs");
     expect(window.location.pathname + window.location.search).toBe("/runs?namespace=team&run=run-7");
+  });
+
+  // Fails when Runs does not own the keys (boot would drop a link's request, or read a
+  // document's key as a memory's), or a switch leaves them: a request id and a served key
+  // are one namespace's.
+  it("Runs owns ?request= and ?served_kind=: boot keeps them, no other view carries them, and a namespace switch drops them", () => {
+    setLocation("/runs?request=req-7&served_key=docs%3A%2F%2Fa&served_kind=document");
+    expect(navigationHref("memories")).toBe("/memories?namespace=team");
+    useStore.getState().bootView("runs");
+    expect(window.location.pathname + window.location.search).toBe(
+      "/runs?namespace=team&served_key=docs%3A%2F%2Fa&served_kind=document&request=req-7",
+    );
+    useStore.getState().setIdentity({ ...identity, namespace: "other" });
+    expect(window.location.pathname + window.location.search).toBe("/runs?namespace=other");
+  });
+
+  // Fails when the Audit log does not own the keys: boot would drop the filters a reload or
+  // a copied link names, and the page would open on seven days of every actor.
+  it("the Audit log owns ?period=, ?actor=, ?event= and ?term=: boot keeps them, and no other view carries them", () => {
+    setLocation("/admin/activity?period=30&actor=alice&event=memory.set&term=entity_type%2Fcustomer&run=r");
+    useStore.getState().bootView("admin:activity");
+    expect(window.location.pathname + window.location.search).toBe(
+      "/admin/activity?namespace=team&period=30&actor=alice&event=memory.set&term=entity_type%2Fcustomer",
+    );
+    expect(navigationHref("runs")).toBe("/runs?namespace=team");
+  });
+
+  // Fails when Repositories does not own the key: boot would drop the tab or the session a
+  // link or a reload names, and the repository would open on Health, the timeline not at all.
+  it("Repositories owns ?repo=, ?tab= and a session's keys: boot keeps them, and no other view carries them", () => {
+    setLocation("/repositories?repo=code-app&tab=agent-use&session=s&compare=t&hours=48&show=memory&run=r");
+    useStore.getState().bootView("code");
+    expect(window.location.pathname + window.location.search).toBe(
+      "/repositories?namespace=team&repo=code-app&tab=agent-use&session=s&compare=t&hours=48&show=memory",
+    );
+    expect(navigationHref("runs")).toBe("/runs?namespace=team");
+  });
+
+  // Fails when boot drops the two times: a reload of a read of the past would show today.
+  it("boot keeps the times of a read of the past, and a navigation starts on today", () => {
+    setLocation("/memories?known_as_of=2030-03-01T10%3A00%3A00Z&as_of=2030-02-25&other=1");
+    useStore.getState().bootView("memories");
+    expect(window.location.pathname + window.location.search).toBe(
+      "/memories?namespace=team&known_as_of=2030-03-01T10%3A00%3A00Z&as_of=2030-02-25",
+    );
+    expect(navigationHref("knowledge")).toBe("/documents?namespace=team");
   });
 
   it("inspecting on Memories writes ?memory= into the entry, without a new one; closing drops it", () => {
@@ -234,7 +488,7 @@ describe("the object a page shows is in its URL", () => {
     // No remembered writer: every agent's row, as Runs opens a key it knows by name.
     expect(useStore.getState()).toMatchObject({ inspectedMemoryKey: "api/rate-limit", inspectedAgent: "*" });
     expect(window.location.search).toBe("?namespace=team&memory=api%2Frate-limit");
-    setLocation("/library?doc=docs%2Fa.md");
+    setLocation("/documents?doc=docs%2Fa.md");
     useStore.getState().bootView("knowledge");
     expect(useStore.getState().pendingDocSourceUri).toBe("docs/a.md");
     setLocation("/conversations?thread=t-1");
@@ -284,9 +538,107 @@ describe("the object a page shows is in its URL", () => {
   it("opening a document or a thread from elsewhere pushes its URL", () => {
     setLocation("/memories");
     useStore.getState().openDocument("docs/a.md");
-    expect(window.location.pathname + window.location.search).toBe("/library?namespace=team&doc=docs%2Fa.md");
+    expect(window.location.pathname + window.location.search).toBe("/documents?namespace=team&doc=docs%2Fa.md");
     useStore.getState().openConversationThread("t-1");
     expect(window.location.pathname + window.location.search).toBe("/conversations?namespace=team&thread=t-1");
+  });
+});
+
+/** One step through the history, then what App's popstate handler does for a view change. */
+async function step(direction: "back" | "forward", view: View): Promise<void> {
+  await new Promise((resolve) => {
+    window.addEventListener("popstate", resolve, { once: true });
+    history[direction]();
+  });
+  useStore.getState().arriveFromHistory(view, readPlace(history.state));
+}
+
+// A memory read in another namespace opens its source conversation there: the entry names
+// the thread and its namespace, and the page keeps the namespace its header shows.
+describe("a thread opened in another namespace", () => {
+  const identity = { org: "acme", namespace: "team", agent: "loom-ui" };
+  const address = () => window.location.pathname + window.location.search;
+  beforeEach(() => {
+    history.replaceState({ loomNamespace: "team" }, "", "/memories?namespace=team");
+    useStore.setState({ identity, deniedNamespace: null, view: "memories", pendingConversationThread: null });
+  });
+
+  it("names the thread and its namespace in the address, and the page keeps its own", () => {
+    useStore.getState().openConversationThread("t-1", "other");
+    expect(address()).toBe("/conversations?namespace=other&thread=t-1");
+    expect(useStore.getState().pendingConversationThread).toEqual({ threadId: "t-1", namespace: "other" });
+    expect(useStore.getState().identity?.namespace).toBe("team");
+  });
+
+  it("reopens in that namespace after Back and Forward, the page still on its own", async () => {
+    useStore.getState().openConversationThread("t-1", "other");
+    // Conversations took the thread.
+    useStore.getState().clearPendingConversationThread();
+    await step("back", "memories");
+    expect(address()).toBe("/memories?namespace=team");
+    await step("forward", "sessions");
+    expect(useStore.getState().pendingConversationThread).toEqual({ threadId: "t-1", namespace: "other" });
+    expect(address()).toBe("/conversations?namespace=other&thread=t-1");
+    expect(useStore.getState().identity?.namespace).toBe("team");
+    // And again: the entry stays the thread's.
+    useStore.getState().clearPendingConversationThread();
+    await step("back", "memories");
+    await step("forward", "sessions");
+    expect(useStore.getState().pendingConversationThread).toEqual({ threadId: "t-1", namespace: "other" });
+    expect(address()).toBe("/conversations?namespace=other&thread=t-1");
+  });
+
+  it("reopens under a third namespace the page moved to, read in the thread's", async () => {
+    useStore.getState().openConversationThread("t-1", "other");
+    useStore.getState().clearPendingConversationThread();
+    await step("back", "memories");
+    useStore.getState().setIdentity({ ...identity, namespace: "third" });
+    await step("forward", "sessions");
+    expect(useStore.getState().pendingConversationThread).toEqual({ threadId: "t-1", namespace: "other" });
+    expect(address()).toBe("/conversations?namespace=other&thread=t-1");
+    expect(useStore.getState().identity?.namespace).toBe("third");
+  });
+
+  it("a namespace switch on its entry drops the thread for good", async () => {
+    useStore.getState().openConversationThread("t-1", "other");
+    useStore.getState().setIdentity({ ...identity, namespace: "third" });
+    expect(address()).toBe("/conversations?namespace=third");
+    expect(useStore.getState().pendingConversationThread).toBeNull();
+    await step("back", "memories");
+    await step("forward", "sessions");
+    expect(useStore.getState().pendingConversationThread).toBeNull();
+    expect(address()).toBe("/conversations?namespace=third");
+  });
+
+  it("the entry becomes the page's once the thread is closed on it", async () => {
+    useStore.getState().openConversationThread("t-1", "other");
+    useStore.getState().clearPendingConversationThread();
+    // Conversations closes the replay: the thread leaves the address.
+    closeEntryThread();
+    expect(address()).toBe("/conversations?namespace=team");
+    expect(history.state).toMatchObject({ loomNamespace: "team", loomThread: null });
+    // A thread of the page's own opened on the entry is not read in the other namespace.
+    setViewParam("thread", "t-2");
+    await step("back", "memories");
+    await step("forward", "sessions");
+    expect(useStore.getState().pendingConversationThread).toEqual({ threadId: "t-2" });
+    expect(address()).toBe("/conversations?namespace=team&thread=t-2");
+  });
+
+  it("an entry another namespace made for its own thread still reopens nothing", () => {
+    history.replaceState({ loomNamespace: "other" }, "", "/conversations?namespace=other&thread=t-1");
+    useStore.getState().arriveFromHistory("sessions", null);
+    expect(useStore.getState().pendingConversationThread).toBeNull();
+    expect(address()).toBe("/conversations?namespace=team");
+  });
+
+  it("a thread of the page's own namespace is a plain entry", async () => {
+    useStore.getState().openConversationThread("t-1", "team");
+    expect(address()).toBe("/conversations?namespace=team&thread=t-1");
+    useStore.getState().clearPendingConversationThread();
+    await step("back", "memories");
+    await step("forward", "sessions");
+    expect(useStore.getState().pendingConversationThread).toEqual({ threadId: "t-1" });
   });
 });
 
@@ -295,7 +647,13 @@ describe("a navigation leaves a place for Back to restore", () => {
   beforeEach(() => {
     document.body.innerHTML = '<main id="main"><button data-focus-key="memory:k">k</button></main>';
     setLocation("/memories?memory=k");
-    useStore.setState({ identity, view: "memories", inspectedMemoryKey: "k", inspectedAgent: "bot" });
+    useStore.setState({
+      identity,
+      view: "memories",
+      inspectedMemoryKey: "k",
+      inspectedAgent: "bot",
+      inspectedFrom: "session",
+    });
   });
 
   it("the entry being left remembers the open memory and the focused key; the new one counts", () => {
@@ -312,7 +670,14 @@ describe("a navigation leaves a place for Back to restore", () => {
     useStore.getState().navigate("graph", { query: { seed: "x" }, back: "memory k", note: "Graph, walked from x" });
     spy.mockRestore();
     expect(left).toMatchObject({
-      loomPlace: { scrollTop: 420, focusKey: "memory:k", inspected: "k", inspectedAgent: "bot", inspectedOwner: null },
+      loomPlace: {
+        scrollTop: 420,
+        focusKey: "memory:k",
+        inspected: "k",
+        inspectedAgent: "bot",
+        inspectedOwner: null,
+        inspectedFrom: "session",
+      },
     });
     expect(history.state).toMatchObject({ loomBack: "memory k" });
     expect(window.location.pathname + window.location.search).toBe("/graph?namespace=team&seed=x");
@@ -328,6 +693,7 @@ describe("a navigation leaves a place for Back to restore", () => {
     useStore.setState({
       view: "graph",
       inspectedMemoryKey: null,
+      inspectedFrom: undefined,
       identity: { org: "dev", namespace: "team", agent: "loom-ui" },
     });
     history.replaceState({ loomNamespace: "team" }, "", "/memories");
@@ -338,11 +704,13 @@ describe("a navigation leaves a place for Back to restore", () => {
       inspected: "k",
       inspectedAgent: "bot",
       inspectedOwner: null,
+      inspectedFrom: "session",
     });
     expect(useStore.getState()).toMatchObject({
       view: "memories",
       inspectedMemoryKey: "k",
       inspectedAgent: "bot",
+      inspectedFrom: "session",
       navSeq: seq,
     });
   });
@@ -412,6 +780,130 @@ describe("a navigation leaves a place for Back to restore", () => {
     expect(window.location.search).toBe("?namespace=other");
   });
 
+  // Fails when another namespace's page keeps the report of the namespace left: an id that
+  // is not this namespace's would read as a report that does not exist.
+  it("a switch takes a report out of the URL", () => {
+    useStore.setState({
+      view: "admin:review_queue",
+      identity: { org: "dev", namespace: "team", agent: "loom-ui" },
+    });
+    history.replaceState(null, "", "/admin/review_queue?tab=reports&report=rep-1");
+    useStore.getState().setIdentity({ org: "dev", namespace: "other", agent: "loom-ui" });
+    expect(new URLSearchParams(window.location.search).get("report")).toBeNull();
+    expect(new URLSearchParams(window.location.search).get("namespace")).toBe("other");
+  });
+
+  // Fails when another namespace's page keeps the item of the namespace left: the tab
+  // would say of the other namespace's item that it is not under stewardship any more.
+  it("a switch takes a stewardship item out of the URL", () => {
+    useStore.setState({
+      view: "admin:review_queue",
+      identity: { org: "dev", namespace: "team", agent: "loom-ui" },
+    });
+    history.replaceState(
+      null,
+      "",
+      "/admin/review_queue?tab=stewardship&target_kind=memory&target_key=refund-window&target_agent=billing",
+    );
+    useStore.getState().setIdentity({ org: "dev", namespace: "other", agent: "loom-ui" });
+    const left = new URLSearchParams(window.location.search);
+    for (const key of ["target_kind", "target_key", "target_agent"]) expect(left.get(key)).toBeNull();
+    expect(left.get("namespace")).toBe("other");
+  });
+
+  // Fails when another namespace's Definitions tab stays filtered to a name of the
+  // namespace left: it would say of the other namespace that no definitions of it differ.
+  it("a switch takes a disputed name out of the URL", () => {
+    useStore.setState({
+      view: "admin:review_queue",
+      identity: { org: "dev", namespace: "team", agent: "loom-ui" },
+    });
+    history.replaceState(null, "", "/admin/review_queue?tab=definitions&term=active+user");
+    useStore.getState().setIdentity({ org: "dev", namespace: "other", agent: "loom-ui" });
+    const left = new URLSearchParams(window.location.search);
+    expect(left.get("term")).toBeNull();
+    expect(left.get("tab")).toBe("definitions");
+    expect(left.get("namespace")).toBe("other");
+  });
+
+  // Fails when a namespace switch closes the Library's Sources panel or leaves its tab:
+  // the panel lists the new namespace's sources, on the tab that was open.
+  it("a namespace switch keeps the Sources panel and its tab", () => {
+    useStore.setState({ view: "knowledge", identity: { org: "dev", namespace: "team", agent: "loom-ui" } });
+    history.replaceState(null, "", "/library?sources=open&sources_tab=live");
+    // The Library owns both keys: a navigation to it keeps them, and one elsewhere drops them.
+    const carried = (href: string) => {
+      const params = new URL(href, window.location.origin).searchParams;
+      return [params.get("sources"), params.get("sources_tab")];
+    };
+    expect(carried(navigationHref("knowledge"))).toEqual(["open", "live"]);
+    expect(carried(navigationHref("memories"))).toEqual([null, null]);
+    useStore.getState().setIdentity({ org: "dev", namespace: "other", agent: "loom-ui" });
+    expect(window.location.search).toBe("?namespace=other&sources=open&sources_tab=live");
+  });
+
+  // Fails when a change of the Library's own keys drops another key it owns, keeps a key
+  // another view owns, or leaves a key set to null in the address.
+  it("a navigation's changes apply over the keys its view owns", () => {
+    useStore.setState({ view: "knowledge", identity: { org: "dev", namespace: "team", agent: "loom-ui" } });
+    history.replaceState(null, "", "/documents?namespace=team&doc=d1&sources=open&sources_tab=live&run=r1");
+    const query = (href: string) => Object.fromEntries(new URL(href, window.location.origin).searchParams);
+    expect(query(navigationHref("knowledge", undefined, undefined, [], { sources_tab: "catalogue" }))).toEqual({
+      doc: "d1",
+      sources: "open",
+      sources_tab: "catalogue",
+      namespace: "team",
+    });
+    expect(query(navigationHref("knowledge", undefined, undefined, [], { sources: null, sources_tab: null }))).toEqual({
+      doc: "d1",
+      namespace: "team",
+    });
+  });
+
+  // Fails when a page that changes its own keys opens its document again: the Library
+  // reads a pending document and resets its preview.
+  it("a navigation with changes keeps the open document and pends none", () => {
+    useStore.setState({
+      view: "knowledge",
+      identity: { org: "dev", namespace: "team", agent: "loom-ui" },
+      pendingDocSourceUri: null,
+    });
+    history.replaceState(null, "", "/documents?namespace=team&doc=d1");
+    useStore.getState().navigate("knowledge", { changes: { sources: "open" } });
+    expect(window.location.search).toBe("?namespace=team&doc=d1&sources=open");
+    expect(useStore.getState().pendingDocSourceUri).toBeNull();
+  });
+
+  // Fails when a page that changes its own keys drops a read of the past: the Library's
+  // Sources toggle would show today's list and offer writes again.
+  it("a navigation with changes keeps the times of a read of the past", () => {
+    useStore.setState({ view: "knowledge", identity: { org: "dev", namespace: "team", agent: "loom-ui" } });
+    history.replaceState(null, "", "/library?namespace=team&known_as_of=2026-01-01T00%3A00%3A00Z&as_of=2025-12-01");
+    useStore.getState().navigate("knowledge", { changes: { sources: "open" } });
+    expect(window.location.search).toBe(
+      "?namespace=team&known_as_of=2026-01-01T00%3A00%3A00Z&as_of=2025-12-01&sources=open",
+    );
+    useStore.getState().navigate("knowledge", { changes: { sources: null } });
+    expect(window.location.search).toBe("?namespace=team&known_as_of=2026-01-01T00%3A00%3A00Z&as_of=2025-12-01");
+    // From another page, the same navigation starts on today.
+    useStore.setState({ view: "memories" });
+    history.replaceState(null, "", "/memories?namespace=team&known_as_of=2026-01-01T00%3A00%3A00Z");
+    useStore.getState().navigate("knowledge", { changes: { sources: null } });
+    expect(window.location.pathname + window.location.search).toBe("/documents?namespace=team");
+  });
+
+  // Fails when the Sources section of another namespace says how a connection in the
+  // namespace left ended: the word stays in the address while no Sources list is drawn
+  // (All documents, a namespace the link's reader cannot open) and the next list reads it.
+  it("a namespace switch drops how a worker account's connection ended", () => {
+    useStore.setState({ view: "knowledge", identity: { org: "dev", namespace: "team", agent: "loom-ui" } });
+    history.replaceState(null, "", "/documents?place=all&worker_account=connected");
+    useStore.getState().setIdentity({ org: "dev", namespace: "other", agent: "loom-ui" });
+    const left = new URLSearchParams(window.location.search);
+    expect(left.get("worker_account")).toBeNull();
+    expect(left.get("namespace")).toBe("other");
+  });
+
   it("a switch takes a run out of the URL, and Back to another namespace's entry does too", () => {
     useStore.setState({ view: "runs", identity: { org: "dev", namespace: "team", agent: "loom-ui" } });
     history.replaceState(null, "", "/runs?run=run-7");
@@ -448,5 +940,133 @@ describe("a navigation leaves a place for Back to restore", () => {
     useStore.getState().bootIdentity({ org: "dev", namespace: "joined", agent: "loom-ui" });
     useStore.getState().bootView("memories");
     expect(useStore.getState()).toMatchObject({ inspectedMemoryKey: "k", inspectedAgent: "bot" });
+  });
+});
+
+describe("savePick: a pick only platform reach opens stays in the browser", () => {
+  const row = (namespace: string, status = "active", role = "writer") => ({ namespace, role, status, kind: "memory" });
+  const as = (roles: string[]) => ({
+    authenticated: true,
+    subject: "ada",
+    org: "dev",
+    namespaces: ["own", "outlived"],
+    roles,
+  });
+  // list_mine answers `listed` (or fails); each me/set-default-namespace body is recorded.
+  const serve = (listed: unknown[] | "failing") => {
+    const posted: string[] = [];
+    let reads = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("namespace.list_mine")) {
+          reads++;
+          if (listed === "failing") return new Response("{}", { status: 500 });
+        }
+        if (url.includes("me/set-default-namespace")) posted.push(JSON.parse(String(init?.body)).namespace);
+        return new Response(JSON.stringify({ rows: listed }), { headers: { "Content-Type": "application/json" } });
+      }),
+    );
+    return { posted, reads: () => reads };
+  };
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+  const here = { org: "dev", namespace: "own", agent: "loom-ui" };
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    localStorage.clear();
+    useStore.setState({ whoami: null, identity: null, myNamespaces: null });
+  });
+
+  it("saves an account's pick server-side at once when it holds no platform admin role", async () => {
+    const seen = serve([]);
+    useStore.setState({ whoami: as(["ADMIN"]) as never, identity: here });
+    savePick("unlisted");
+    await settle();
+    expect([localStorage.getItem("loom_namespace_v1"), seen.posted, seen.reads()]).toEqual([
+      "unlisted",
+      ["unlisted"],
+      0,
+    ]);
+  });
+
+  it("saves a platform admin's pick server-side only where a fresh list_mine has an active row for it", async () => {
+    // "own" is a live claim (a token row); "outlived" a claim whose grant went, so list_mine omits it.
+    const seen = serve([row("own", "active", "jwt"), row("joined"), row("waiting", "pending")]);
+    useStore.setState({
+      whoami: as(["PLATFORM_ADMIN"]) as never,
+      identity: here,
+      // Read at boot: the grant on "left" has since been left or revoked.
+      myNamespaces: [row("left")] as never,
+    });
+    for (const ns of ["own", "joined", "waiting", "unlisted", "left", "outlived"]) {
+      savePick(ns);
+      await settle();
+      expect(localStorage.getItem("loom_namespace_v1")).toBe(ns);
+    }
+    expect(seen.posted).toEqual(["own", "joined"]);
+    // A later pick before list_mine answers: the earlier one is not posted.
+    savePick("joined");
+    savePick("unlisted");
+    await settle();
+    expect(seen.posted).toEqual(["own", "joined"]);
+  });
+
+  it("keeps the pick in this browser alone and asks nothing in auth-off mode, whose whoami holds the role", async () => {
+    const seen = serve([row("own", "active", "jwt")]);
+    window.__LOOM_AUTH_DISABLED = true;
+    vi.resetModules(); // api.ts reads the flag as it loads
+    try {
+      const fresh = await import("./state");
+      fresh.useStore.setState({ whoami: as(["PLATFORM_ADMIN"]) as never, identity: here });
+      fresh.savePick("own");
+      await settle();
+      expect([localStorage.getItem("loom_namespace_v1"), seen.posted, seen.reads()]).toEqual(["own", [], 0]);
+    } finally {
+      delete window.__LOOM_AUTH_DISABLED;
+      vi.resetModules();
+    }
+  });
+
+  it("keeps a platform admin's pick in the browser when list_mine fails", async () => {
+    const seen = serve("failing");
+    useStore.setState({ whoami: as(["PLATFORM_ADMIN"]) as never, identity: here });
+    savePick("own");
+    await settle();
+    expect([localStorage.getItem("loom_namespace_v1"), seen.posted, seen.reads()]).toEqual(["own", [], 1]);
+  });
+});
+
+describe("losing the platform admin role", () => {
+  afterEach(() => useStore.setState({ whoami: null, myNamespaces: null, reachedNamespaces: [] }));
+
+  it("drops only the reached rows, keeping a grant list_mine later named on the same namespace", () => {
+    const own = { namespace: "own", role: "admin", status: "active" } as never;
+    const grant = { namespace: "group-b", role: "writer", status: "active" } as never;
+    const reached = { namespace: "group-b", role: "jwt", kind: "memory" } as never;
+    const who = { authenticated: true, subject: "ada", org: "dev", namespaces: ["own"] };
+    useStore.setState({ whoami: { ...who, roles: ["PLATFORM_ADMIN"] }, myNamespaces: [own], reachedNamespaces: [] });
+    useStore.getState().addReachedNamespace(reached);
+    // A grant arrived since: list_mine now names group-b, so its own row stands.
+    useStore.getState().setMyNamespaces([own, grant]);
+    useStore.getState().setWhoami({ ...who, roles: ["ADMIN"] });
+    expect(useStore.getState()).toMatchObject({ myNamespaces: [own, grant], reachedNamespaces: [] });
+  });
+
+  it("keeps what list_mine said beside its rows when it drops the reached ones", () => {
+    const own = { namespace: "own", role: "admin", status: "active" } as never;
+    const reached = { namespace: "group-b", role: "jwt", kind: "memory" } as never;
+    const completes: CompletableEntry[] = [
+      { namespace: "invited", kind: "memory", visibility: "private", title: "", description: "" },
+    ];
+    const mine: MineRows = Object.assign([own], { token_roles_read: false, completes_registration: completes });
+    const who = { authenticated: true, subject: "ada", org: "dev", namespaces: ["own"] };
+    useStore.setState({ whoami: { ...who, roles: ["PLATFORM_ADMIN"] }, myNamespaces: mine, reachedNamespaces: [] });
+    useStore.getState().addReachedNamespace(reached);
+    expect(useStore.getState().myNamespaces).toContain(reached);
+    useStore.getState().setWhoami({ ...who, roles: ["ADMIN"] });
+    const after = useStore.getState().myNamespaces as MineRows | null;
+    const names = after?.map((r) => r.namespace);
+    expect([names, after?.token_roles_read, after?.completes_registration]).toEqual([["own"], false, completes]);
   });
 });

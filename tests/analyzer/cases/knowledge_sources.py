@@ -1,17 +1,30 @@
-"""Checked source metadata, discovery and exact-identity read statements."""
+"""Checked source metadata, discovery and exact-identity read statements, and the
+item link reads."""
 
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import date, datetime
 from typing import Any
 from unittest.mock import patch
 
+from server.auth.context import collections_where
 from server.core import pg
+from server.core.principals import COLLECTION_PREFIX
 from server.erasure.store import census
 from server.knowledge.app.search import HybridSearchQuery, _common_where
+from server.knowledge.domain.date_range import DateRange
+from server.knowledge.domain.item_links import AuthorityTerms, LinkPosition
 from server.knowledge.domain.serving import Serving
-from server.knowledge.store import source_access, source_candidates, source_documents, sources
+from server.knowledge.store import (
+    item_links,
+    slack_removals,
+    source_access,
+    source_candidates,
+    source_documents,
+    sources,
+)
 from tests.analyzer.cases._common import MODEL, NS, ORG, SMALL_VEC, rows_by_substring
 from tests.analyzer.corpus import Case, RecordingCH
 
@@ -20,6 +33,7 @@ _SOURCE = "00000000-0000-0000-0000-000000000001"
 _PUBLIC_URI = "doc://a"
 _URI = _PUBLIC_URI + "#" + _SOURCE
 _CHUNK = (_MIRROR, _URI, 0, 10, 1)
+_DATED = datetime(2026, 1, 1)
 
 
 async def _access(ch: RecordingCH, _c: dict[str, Any]) -> None:
@@ -27,6 +41,22 @@ async def _access(ch: RecordingCH, _c: dict[str, Any]) -> None:
     await source_access.listings(ORG, [(_MIRROR, _SOURCE)], ch=ch)
     await source_access.metadata(ORG, [(_MIRROR, _URI)], ch=ch)
     await source_access.group_members(ORG, [(_MIRROR, _SOURCE, "group")], ch=ch)
+    # The sources of the org's collections, which a user erasure's status examines.
+    await sources.collection_sources(ORG, hidden=[NS], limit=1001, ch=ch)
+    # The sources that map a bot's identity labels: by label alone, as the bots listing
+    # reads them, and with each whole mapping, as a reader takes it.
+    scope, scope_params = collections_where([COLLECTION_PREFIX + "research"])
+    for with_principals in (False, True):
+        await sources.reads_as_rows(
+            ORG,
+            ["support"],
+            hidden=[NS],
+            scope=scope,
+            scope_params=scope_params,
+            limit=1001,
+            with_principals=with_principals,
+            ch=ch,
+        )
 
 
 async def _chunks(ch: RecordingCH, c: dict[str, Any]) -> None:
@@ -43,14 +73,23 @@ async def _candidates(ch: RecordingCH, c: dict[str, Any]) -> None:
         top_k=10,
         tokens=["deploy"],
         keys=["deploy_window"],
+        # A search narrowed by every tag and by the document's date.
+        tags=["team"] if c["filtered"] else [],
+        tags_every=c["filtered"],
+        dated=DateRange(_DATED, _DATED) if c["filtered"] else None,
     )
-    where, params = _common_where(query)
+    where, params = await _common_where(query)
     where.append("hasAny(tags, {source_tags:Array(String)})")
     params.update(source_tags=["source-id:" + _SOURCE], toks=query.tokens, keys=query.keys)
-    sql, params = source_candidates.statement(
-        where, params, leg=c["leg"], access_keys=["owner:reader"] if c["coarse"] else None
-    )
-    await ch.query_all(sql, params)
+    coarse = ["owner:reader"] if c["coarse"] else None
+    sql, bound = source_candidates.statement(where, params, leg=c["leg"], access_keys=coarse)
+    await ch.query_all(sql, bound)
+    if c["leg"] == "recent":
+        # A later page of a search ordered by date continues from its cursor's position.
+        sql, bound = source_candidates.statement(
+            where, params, leg="recent", access_keys=coarse, after=(_DATED, NS, _PUBLIC_URI, 1)
+        )
+        await ch.query_all(sql, bound)
 
 
 async def _documents(_ch: RecordingCH, c: dict[str, Any]) -> None:
@@ -98,7 +137,11 @@ async def _chunk_count(_ch: RecordingCH, c: dict[str, Any]) -> None:
 
 async def _history(ch: RecordingCH, c: dict[str, Any]) -> None:
     kind = "notion"
-    await sources.worker_history_exists(ch=ch)
+    account = ["8f14e45f-ceea-467f-a0e6-2b1f3c9d0a11"]
+    await sources.worker_restore_inventory(ch=ch)
+    await sources.worker_account_sources(ORG, account, ch=ch)
+    await sources.erase_worker_accounts(ORG, NS, account, ch=ch)
+    await census.worker_account_residue(ORG, account, ch=ch)
     await sources.worker_history_owners(org=ORG, ch=ch)
     await sources.worker_history_owners(ch=ch)
     await sources.connected_history(ch=ch)
@@ -113,8 +156,48 @@ async def _history(ch: RecordingCH, c: dict[str, Any]) -> None:
     await census.connected_restore_residue(ch=ch)
 
 
+async def _slack_removals(ch: RecordingCH, c: dict[str, Any]) -> None:
+    # The retention-returns probe's days, from the start of a round and after its cursor.
+    for after in (("", date(1970, 1, 1)), ("C0123ABCD", date(2026, 11, 3))):
+        await slack_removals.retention_removed_days(ORG, NS, "eng-slack", after=after, ch=ch)
+
+
+async def _links(ch: RecordingCH, c: dict[str, Any]) -> None:
+    # A walk's end read: live now or as of a time, holding then or not, by relation or
+    # direction, from a key's start and past a position, under the downgrade rule.
+    at = _DATED if c["as_of"] else None
+    terms = AuthorityTerms(
+        "authority = 'strong' AND NOT (startsWith(asserter, 'extractor:') AND NOT "
+        "((namespace, asserter) IN {strong:Array(Tuple(String, String))}))",
+        "toString(authority)",
+        {"strong": [(NS, "extractor:a")]},
+    )
+    await item_links.end_rows(
+        ORG,
+        [1, 2],
+        [NS],
+        pairs=[("cites", "out")] if c["pairs"] else [],
+        direction="out",
+        terms=terms,
+        after={2: LinkPosition(0, 0, "cites", 1, 3)},
+        per_end=11,
+        at=at,
+        valid_at=at,
+        ch=ch,
+    )
+    await item_links.alias_rows(ORG, [1], [NS], ch=ch)
+    await item_links.owned_alias_addresses(ORG, {(NS, _PUBLIC_URI): [_PUBLIC_URI]}, ch=ch)
+
+
 def cases() -> list[Case]:
     return [
+        Case(
+            "item_link_reads",
+            item_links.__name__,
+            _links,
+            {"as_of": (False, True), "pairs": (False, True)},
+        ),
+        Case("slack_retention_removed_days", slack_removals.__name__, _slack_removals, {}),
         Case(
             "connected_source_history",
             sources.__name__,
@@ -133,7 +216,11 @@ def cases() -> list[Case]:
             "mirror_candidate_statements",
             source_candidates.__name__,
             _candidates,
-            {"leg": ("semantic", "lexical", "keys"), "coarse": (False, True)},
+            {
+                "leg": ("semantic", "lexical", "keys", "recent"),
+                "coarse": (False, True),
+                "filtered": (False, True),
+            },
         ),
         Case(
             "mirror_document_reads",

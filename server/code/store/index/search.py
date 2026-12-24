@@ -10,13 +10,16 @@ import math
 from datetime import datetime
 from typing import Any
 
+from server.code.domain.extract.chunker import continuation_prefixes
 from server.code.domain.idents import whole_literal_pattern
 from server.code.domain.index.grep_plan import GREP_FINAL_SETTINGS, any_literal_guard
+from server.code.domain.index.test_gate import TEST_PATH_PATTERN
 from server.code.domain.search_scope import SearchScope
 from server.code.store.index.base import CodeRepoBase
 from server.code.store.index.sql import _gather_batched, _scope_sql, skip_tests_sql
 from server.code.store.index.symbol_rank import SYMBOL_NOISE_PATH_RE
 from server.core.datetimes import naive_utc_now as _now
+from server.core.repo_base import query_all_sliced
 
 
 def _nearest_first(rows: list[dict[str, Any]], *keys: str) -> list[dict[str, Any]]:
@@ -29,6 +32,18 @@ def _nearest_first(rows: list[dict[str, Any]], *keys: str) -> list[dict[str, Any
         return (unknown, 0.0 if unknown else r["distance"], *(r[k] for k in keys))
 
     return sorted(rows, key=order)
+
+
+def _function_chunks(model: str) -> str:
+    """FROM and WHERE of the live, embedded function chunks `code.calibrate` reads."""
+    from server.core.vectors.code_tables import code_vector_table
+
+    return f"""
+        FROM {code_vector_table(model)} FINAL
+        WHERE org = {{org:String}} AND namespace = {{ns:String}}
+          AND embedding_model = {{model:String}} AND embedding_dim > 0
+          AND tombstoned_at IS NULL AND kind = 'function' AND context_text != ''
+    """
 
 
 class SearchMixin(CodeRepoBase):
@@ -113,6 +128,62 @@ class SearchMixin(CodeRepoBase):
                 **scope_params,
             },
         )
+
+    async def lexical_candidate_counts(
+        self,
+        org: str,
+        namespaces: list[str],
+        model: str,
+        tokens: list[str],
+        *,
+        path_prefix: str = "",
+        scope: SearchScope | None = None,
+        cap: int = 200,
+        settings: dict[str, Any] | None = None,
+    ) -> dict[str, int]:
+        """How many chunks of each of `namespaces` hold one of `tokens`, at most `cap`
+        each: the lexical leg's candidates there, as `lexical_search_chunks` gates and
+        narrows them, with no score. What an audience withheld from a search is counted
+        with it, in one statement over the text index that reads `namespace` and
+        `lexemes`, plus `path` and `content` when the search narrows by path or pattern,
+        and sorts nothing. The parameters are this statement's own."""
+        if not tokens or not namespaces:
+            return {}
+        gate = (
+            "AND hasAnyTokens(lexemes, {wh_gate:String})"
+            if all(tok.strip("_") for tok in tokens)
+            else ""
+        )
+        where_prefix = "AND startsWith(path, {wh_prefix:String})" if path_prefix else ""
+        scope_sql, scope_params = _scope_sql(scope)
+        rows = await self._ch.query_all(
+            f"""
+            SELECT namespace, count() AS n FROM (
+                SELECT namespace FROM loom.code_chunks FINAL
+                WHERE org = {{org:String}} AND namespace IN {{wh_ns:Array(String)}}
+                  AND embedding_model = {{model:String}} AND tombstoned_at IS NULL
+                  {gate}
+                  AND arrayExists(tok -> countSubstrings(concat(' ', lexemes, ' '),
+                                                         concat(' ', tok, ' ')) > 0,
+                                  {{wh_tokens:Array(String)}})
+                  {where_prefix}
+                  {scope_sql}
+                LIMIT {{wh_cap:UInt32}} BY namespace)
+            GROUP BY namespace
+            """,
+            {
+                "org": org,
+                "wh_ns": namespaces,
+                "model": model,
+                "wh_tokens": tokens,
+                "wh_cap": cap,
+                **({"wh_gate": " ".join(tokens)} if gate else {}),
+                **({"wh_prefix": path_prefix} if path_prefix else {}),
+                **scope_params,
+            },
+            settings=settings,
+        )
+        return {str(r["namespace"]): int(r["n"]) for r in rows}
 
     async def definition_chunks(
         self,
@@ -303,6 +374,7 @@ class SearchMixin(CodeRepoBase):
         # recall@15 0.994 (188/202 identical), x10 1.000.
         # Inert until loom.code_summaries carries the codec.
         cards_settings = vector_search_settings(
+            limit=pool,
             table="loom.code_summaries",
             fetch_multiplier=float(settings.code_search_cards_fetch_multiplier),
         )
@@ -335,6 +407,77 @@ class SearchMixin(CodeRepoBase):
         )
         return _nearest_first(rows, "path")
 
+    async def calibration_units(
+        self, org: str, ns: str, model: str, *, limit: int
+    ) -> list[dict[str, Any]]:
+        """`code.calibrate`'s documented units: the live opening chunk of up to `limit` source
+        functions that have a doc comment, each with that comment and the function's name,
+        in a hash order of their ids, so a rerun on an unchanged index reads the same
+        rows. The chunks are read in slices of ids that each fit one HTTP form field."""
+        # Test files are dropped before the limit, so they cannot use up the budget.
+        docs = await self._ch.query_all(
+            """
+            SELECT symbol_id, name, doc_comment AS doc
+            FROM loom.code_symbols FINAL
+            WHERE org = {org:String} AND namespace = {ns:String}
+              AND kind = 'function' AND doc_comment != '' AND tombstoned_at IS NULL
+              AND tier = 'treesitter' AND NOT match(path, {test_path_pattern:String})
+            ORDER BY cityHash64(symbol_id)
+            LIMIT {limit:UInt32}
+            """,
+            {"org": org, "ns": ns, "limit": limit, "test_path_pattern": TEST_PATH_PATTERN},
+        )
+        doc_of = {str(r["symbol_id"]): (str(r["doc"]), str(r["name"])) for r in docs}
+        # At the 1,000-probe ceiling the ids fill ~180 KB, over the server's 128 KiB form
+        # field: read them a slice at a time and merge on the one draw order.
+        rows = await query_all_sliced(
+            self._ch,
+            f"""
+            SELECT path, context_text, doc_lines,
+                   symbol_ids[1] AS symbol_id, cityHash64(chunk_id) AS draw
+            {_function_chunks(model)}
+              AND symbol_ids[1] IN {{ids:Array(String)}}
+              AND NOT arrayExists(prefix -> startsWith(content, prefix),
+                                  {{continuation_prefixes:Array(String)}})
+            ORDER BY symbol_id, start_line, chunk_id
+            LIMIT 1 BY symbol_id
+            """,
+            {
+                "org": org,
+                "ns": ns,
+                "model": model,
+                "ids": list(doc_of),
+                "continuation_prefixes": list(continuation_prefixes()),
+            },
+            "ids",
+        )
+        rows.sort(key=lambda r: (int(r["draw"]), str(r["symbol_id"])))
+        return [
+            {
+                "path": r["path"],
+                "context_text": r["context_text"],
+                "doc": doc_of[str(r["symbol_id"])][0],
+                "name": doc_of[str(r["symbol_id"])][1],
+                "doc_lines": tuple(int(n) for n in (r.get("doc_lines") or ())),
+            }
+            for r in rows
+        ]
+
+    async def calibration_pool(
+        self, org: str, ns: str, model: str, *, limit: int
+    ) -> list[dict[str, Any]]:
+        """`code.calibrate`'s distractor pool: up to `limit` live function chunks,
+        documented or not, in a hash order of their ids."""
+        rows = await self._ch.query_all(
+            f"""
+            SELECT path, context_text {_function_chunks(model)}
+            ORDER BY cityHash64(chunk_id)
+            LIMIT {{limit:UInt32}}
+            """,
+            {"org": org, "ns": ns, "model": model, "limit": limit},
+        )
+        return [{"path": r["path"], "context_text": r["context_text"]} for r in rows]
+
     async def vector_search_chunks(
         self,
         org: str,
@@ -354,8 +497,7 @@ class SearchMixin(CodeRepoBase):
         read: with the `Quantized('rabitq')` codec on `code_chunks.embedding`
         the scan becomes codes-first plus a full-precision rescore of LIMIT x
         multiplier candidates — 254 -> 120 ms p50 and 2,034 -> 959 MB read at
-        recall@200 0.999; without the codec, or on a replica that does not
-        know the setting (the client strips it on code 115), a no-op."""
+        recall@200 0.999; without the codec, a no-op."""
         from server.core.vectors.code_tables import code_vector_table
         from server.core.vectors.search_settings import vector_search_settings
 
@@ -381,7 +523,7 @@ class SearchMixin(CodeRepoBase):
               {scope_sql}
             ORDER BY distance ASC
             LIMIT {{pool:UInt32}}
-            {vector_search_settings(table=table)}
+            {vector_search_settings(limit=pool, table=table)}
             """,
             {
                 "org": org,
@@ -428,7 +570,7 @@ class SearchMixin(CodeRepoBase):
               {scope_sql}
             ORDER BY distance ASC
             LIMIT {{n:UInt32}}
-            {vector_search_settings(table=table)}
+            {vector_search_settings(limit=n, table=table)}
             """,
             {
                 "org": org,

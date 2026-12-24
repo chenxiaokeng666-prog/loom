@@ -50,7 +50,12 @@ def test_a_shared_mirror_is_fetched_once_for_all_its_branches(
     calls: list[tuple[str, tuple[str, ...]]] = []
 
     async def fetch_many(
-        git_dir: str, remote: str, branches: list[str], token: str = "", proxy_identity: str = ""
+        git_dir: str,
+        remote: str,
+        branches: list[str],
+        token: str = "",
+        proxy_identity: str = "",
+        by_path: bool = False,
     ) -> None:
         calls.append((git_dir, tuple(branches)))
 
@@ -294,6 +299,17 @@ def test_the_pace_learns_the_seconds_per_file_it_observes() -> None:
     )
 
 
+def test_the_pace_names_the_seconds_to_its_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The deadline is 95% of the pass seconds from the pass start, never past zero."""
+    from tests.unit.clock_fake import ManualClock
+
+    clock = ManualClock(t=1000.0)
+    monkeypatch.setattr(ingest_stream.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(settings, "code_ingest_max_pass_seconds", 1000)
+    assert ingest_stream._Pace(ingest_budget.PassBudget(100.0, 775.0)).seconds_left() == 50.0
+    assert ingest_stream._Pace(ingest_budget.PassBudget(0.0, 675.0)).seconds_left() == 0.0
+
+
 # ---------------------------------------------------------------------------
 # honest freshness
 # ---------------------------------------------------------------------------
@@ -436,7 +452,12 @@ def test_run_repo_skips_the_fetch_its_mirror_did_and_leaves_the_commits_pending(
     fetched: list[str] = []
 
     async def fetch(
-        git_dir: str, remote: str, branch: str, token: str = "", proxy_identity: str = ""
+        git_dir: str,
+        remote: str,
+        branch: str,
+        token: str = "",
+        proxy_identity: str = "",
+        by_path: bool = False,
     ) -> None:
         fetched.append(branch)
 

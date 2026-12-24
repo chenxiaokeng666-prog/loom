@@ -90,7 +90,7 @@ def test_key_resolution_retries_consistently_on_a_miss(monkeypatch: pytest.Monke
             return []
 
     rows = asyncio.run(
-        update_mod._live_rows_for_key(MemoryUpdateInput(**_ID, memory_key="k", value="v"), _CH())
+        update_mod.live_rows_for_key(MemoryUpdateInput(**_ID, memory_key="k", value="v"), _CH())
     )
     assert [r["memory_id"] for r in rows] == ["m"]
     assert len(sqls) == 2 and "select_sequential_consistency = 1" in sqls[1]
@@ -119,7 +119,7 @@ async def test_key_resolution_sees_a_postgres_commit_before_publication(monkeypa
 
     monkeypatch.setattr(update_mod.pg, "enabled", lambda: True)
     monkeypatch.setattr(update_mod.pg_memory, "update_key_candidates", heads)
-    rows = await update_mod._live_rows_for_key(
+    rows = await update_mod.live_rows_for_key(
         MemoryUpdateInput(**_ID, memory_key="k", value="v"), UnpublishedCH()
     )
     assert rows == [committed]
@@ -140,14 +140,15 @@ async def test_postgres_key_candidates_are_bounded_metadata_in_the_store(monkeyp
         assert projection.count(",") == 6  # Six fields; coalesce has one comma.
         assert "memory_id, agent, user_id, session_id, version," in projection
         assert "coalesce(row->>'status', 'active') AS status" in projection
-        assert "org = $1 AND namespace = $2 AND memory_key = $3" in sql
+        assert "org = $1 AND memory_key = $2" in sql
         assert "row->>'tombstoned_at' IS NULL" in sql
         assert "coalesce(row->>'status', 'active') IN ('active', 'duplicate', 'conflicted')" in sql
-        assert "agent = $4 AND user_id = $5 AND session_id = $6" in sql
+        assert "agent = $3 AND user_id = $4 AND session_id = $5" in sql
+        assert "(namespace = ANY($6::text[]))" in sql
         assert "user_id = $7 AND session_id = $8" in sql
         assert sql.endswith("ORDER BY version DESC LIMIT 10")
         assert "expires_at" not in sql
-        assert args == ("test", "personal", "k", "cursor", "u", "s", "u", "s")
+        assert args == ("test", "k", "cursor", "u", "s", ["personal"], "u", "s")
         return [
             dict(
                 memory_id=memory_id,
@@ -163,7 +164,7 @@ async def test_postgres_key_candidates_are_bounded_metadata_in_the_store(monkeyp
     monkeypatch.setattr(update_mod.pg_memory.pg, "fetch", fetch)
     scope = ReadFilters(scope="own_session", user_id="u", session_id="s")
     with read_filters_bound(current_auth(), scope):
-        rows = await update_mod._live_rows_for_key(
+        rows = await update_mod.live_rows_for_key(
             MemoryUpdateInput(**_ID, memory_key="k", value="v", user_id="u", session_id="s"),
             None,
         )
@@ -202,7 +203,7 @@ async def test_postgres_key_resolution_passes_named_identity_filters_to_the_stor
     monkeypatch.setattr(update_mod.pg, "enabled", lambda: True)
     monkeypatch.setattr(update_mod.pg_memory, "update_key_candidates", committed)
     inp = MemoryUpdateInput(org="test", namespace="personal", memory_key="k", value="v", **identity)
-    assert await update_mod._live_rows_for_key(inp, None) == []
+    assert await update_mod.live_rows_for_key(inp, None) == []
 
 
 async def test_postgres_key_resolution_uses_the_token_scope(monkeypatch):
@@ -219,7 +220,7 @@ async def test_postgres_key_resolution_uses_the_token_scope(monkeypatch):
     monkeypatch.setattr(update_mod.pg_memory, "update_key_candidates", committed)
     with read_filters_bound(current_auth(), scope):
         assert (
-            await update_mod._live_rows_for_key(
+            await update_mod.live_rows_for_key(
                 MemoryUpdateInput(**_ID, memory_key="k", value="v"), None
             )
             == []
@@ -233,7 +234,7 @@ async def test_postgres_key_resolution_does_not_fall_back_after_a_store_failure(
     monkeypatch.setattr(update_mod.pg, "enabled", lambda: True)
     monkeypatch.setattr(update_mod.pg_memory, "update_key_candidates", failed)
     with pytest.raises(RuntimeError, match="authority unavailable"):
-        await update_mod._live_rows_for_key(
+        await update_mod.live_rows_for_key(
             MemoryUpdateInput(**_ID, memory_key="k", value="v"), None
         )
 

@@ -9,13 +9,14 @@ import json
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 from uuid import NAMESPACE_URL, uuid5
 
 import pytest
 from loom_source_worker.mapping import load
 from loom_source_worker.readers.mcp_mapped import MappedReader
 from loom_source_worker.sync_types import ReaderError, ToolDefinition, ToolResult
-from record_mapped import CALLS, NEUTRAL, Replay, record, upstream_ids
+from record_mapped import CALLS, NEUTRAL, Neutral, Replay, record, upstream_ids
 
 _EXAMPLE = Path(__file__).parent / "fixtures" / "mapped" / "example"
 _WORKSPACE, _PERSON = "Northwind Field Notes", "Robin Vale"
@@ -34,6 +35,11 @@ class _Workspace:
     # When page `n` was edited: a day apart, so one page changed since the newest.
     edited = "2026-02-0{n}T08:00:00.000Z"
 
+    @staticmethod
+    def link(key: str) -> str:
+        # The link spells the id without its dashes.
+        return "https://docs.example.test/" + key.replace("-", "")
+
     async def list_tools(self) -> list[ToolDefinition]:
         return Replay(_EXAMPLE).tools
 
@@ -47,8 +53,7 @@ class _Workspace:
             {
                 "id": key,
                 "title": f"Notes {n} by {_PERSON}",
-                # The link spells the id without its dashes.
-                "url": "https://docs.example.test/" + key.replace("-", ""),
+                "url": self.link(key),
                 "last_edited_time": self.edited.format(n=n + 1),
             }
             for n, key in enumerate(self.pages)
@@ -74,6 +79,23 @@ class _Workspace:
             f"and the block {_id('block')}.\n</content>\n</page>"
         )
         return ToolResult(None, [text], False)
+
+
+class _Titled(_Workspace):
+    """The same workspace on a server whose ids are titles."""
+
+    scope, empty = "Field desk", "Night desk"
+    pages = ["Field note 1", "Field note (new) 2", "Field note (old) 3", "Field note (cut) 4"]
+    missing, denied = "Field note 8", "Field note 9"
+
+    @staticmethod
+    def link(key: str) -> str:
+        # The three ways a link spells a title: `_` for a space with the punctuation kept
+        # (page 3, and page 1, which has none), percent-encoded as written (page 2), and
+        # `_` for a space with the punctuation percent-encoded (page 4).
+        underscored = key.replace(" ", "_")
+        spelled = {"2": quote(key), "4": quote(underscored)}.get(key[-1], underscored)
+        return "https://docs.example.test/" + spelled
 
 
 def _files(directory: Path) -> dict[str, str]:
@@ -140,6 +162,64 @@ async def test_the_recorder_writes_a_recording_without_upstream_ids_or_names(
             await reader.fetch(missing, deadline=deadline)
         assert refused.value.code == code
     assert all(NEUTRAL.fullmatch(key) for key in ids)
+
+
+async def test_one_document_keeps_its_value_in_every_epoch_of_a_run(tmp_path: Path) -> None:
+    """Fails when a document deleted before the second epoch shifts the neutral value of
+    every document listed after it, so the epochs name one document differently."""
+    mapping = load((_EXAMPLE / "mapping.json").read_bytes())
+    before, after = _Workspace(), _Workspace()
+    after.pages = before.pages[1:]
+    neutral = Neutral()
+    for epoch, upstream in (("e0", before), ("e1", after)):
+        await record(
+            upstream,
+            mapping,
+            tmp_path / epoch,
+            scope=upstream.scope,
+            empty_scope=upstream.empty,
+            document=before.pages[1],
+            missing=upstream.missing,
+            truncated=upstream.pages[2],
+            denied=upstream.denied,
+            neutral=neutral,
+        )
+    deadline = asyncio.get_running_loop().time() + 30
+    listed = {}
+    for epoch in ("e0", "e1"):
+        reader = MappedReader(mapping, Replay(tmp_path / epoch), items=[], scope="scope-0001")
+        pages = reader.list_since(None, full=True, deadline=deadline)
+        listed[epoch] = [item.id async for page in pages for item in page.items]
+    assert listed == {
+        "e0": ["doc-0001", "doc-0002", "doc-0003", "doc-0004"],
+        "e1": ["doc-0002", "doc-0003", "doc-0004"],
+    }
+
+
+async def test_the_recorder_replaces_an_id_as_a_link_spells_it(tmp_path: Path) -> None:
+    mapping = load((_EXAMPLE / "mapping.json").read_bytes())
+    upstream = _Titled()
+    await record(
+        upstream,
+        mapping,
+        tmp_path,
+        scope=upstream.scope,
+        empty_scope=upstream.empty,
+        document=upstream.pages[0],
+        missing=upstream.missing,
+        truncated=upstream.pages[2],
+        denied=upstream.denied,
+    )
+    for name, text in _files(tmp_path).items():
+        for spelling in ("Field note", "Field_note", "Field%20note"):
+            assert spelling not in text, name
+
+    reader = MappedReader(mapping, Replay(tmp_path), items=[], scope="scope-0001")
+    deadline = asyncio.get_running_loop().time() + 30
+    pages = [page async for page in reader.list_since(None, full=True, deadline=deadline)]
+    assert [item.link for page in pages for item in page.items] == [
+        f"https://docs.example.test/doc-000{n}" for n in range(1, 5)
+    ]
 
 
 async def test_the_recorder_refuses_a_scope_that_is_not_two_pages(tmp_path: Path) -> None:

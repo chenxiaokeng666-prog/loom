@@ -12,6 +12,8 @@ over all of them while Loom runs.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -25,6 +27,9 @@ from server.settings._file import SettingsFileSource
 from server.settings._loaded import LOADING, Recorded
 from server.settings.catalog import (
     BUILTIN_COHERE,
+    BUILTIN_LOCAL,
+    RECHECK,
+    RERANK_JOINED_LIVE,
     AssistantSettings,
     AuthSettings,
     ClickHouseSettings,
@@ -34,6 +39,7 @@ from server.settings.catalog import (
     ErasureSettings,
     ExtractionSettings,
     KnowledgeSettings,
+    LiveSettings,
     McpSettings,
     MemoryAskSettings,
     MemorySearchSettings,
@@ -44,11 +50,19 @@ from server.settings.catalog import (
     ObservabilitySettings,
     ProviderSettings,
     RateLimitSettings,
+    RerankEndpoint,
     RuntimeSettings,
     StorageSettings,
     TaskSettings,
     TrackerSettings,
+    Transmitter,
     is_builtin_cohere,
+    local_rerank_alias,
+    local_rerank_refusal,
+    local_rerank_unserved,
+    rerank_endpoint_map,
+    rerank_endpoints,
+    rerank_unmatched,
 )
 
 
@@ -64,6 +78,143 @@ def _named_in(dotenv_settings: PydanticBaseSettingsSource) -> str | None:
 # is refused: the store may date the object from the start of its upload, so the
 # upload counts toward the age the originals sweep reads.
 DOCUMENT_UPLOAD_BUDGET_S = 300  # not a setting: a bound the min-age floor relies on
+
+# The names of the settings a change of which is checked against the sources' turns
+# (`server.knowledge.app.copy_bounds`): the bound past which a worker's copies are
+# deleted, the one past which they are withheld, and how often a source lists in full.
+COPY_MAX_AGE_SETTING = "knowledge_source_worker_copy_max_age_seconds"
+COPY_WITHHOLD_SETTING = "knowledge_source_worker_copy_withhold_seconds"
+FULL_SYNC_INTERVAL_SETTING = "knowledge_source_sync_full_interval_seconds"
+# The name of a source's document bound, whose override above what an older build reads
+# waits for the fleet (`server.insights.app.setting_gates`).
+MAX_DOCUMENTS_SETTING = "knowledge_source_max_documents"
+
+# The setting whose `enforce` waits for every live process to run the outbound host check
+# and, while the implicit listing is off, to read that setting
+# (`server.insights.app.setting_gates`).
+OUTBOUND_HOSTS_MODE_SETTING = "outbound_hosts_mode"
+# The setting whose `false` waits for every live process to read it: an older one keeps
+# listing the hosts below beside the allowlist (`server.insights.app.setting_gates`).
+OUTBOUND_HOSTS_IMPLICIT_SETTING = "outbound_hosts_implicit"
+# The setting whose last entry, taken away under `enforce`, waits as that `false` does: an
+# older process leaves a stored `enforce` out beside an empty list.
+OUTBOUND_HOSTS_ALLOWLIST_SETTING = "outbound_hosts_allowlist"
+
+# The documents class's default vector search method, whose `ivf` waits for every live
+# process to run the centroids' migration (`server.insights.app.setting_gates`).
+DOCUMENTS_METHOD_DEFAULT_SETTING = "vector_method_default_documents"
+
+# The bound on the people one namespace keeps out after person erasures, whose override
+# above what an older build reads waits for the fleet (`server.insights.app.setting_gates`).
+KEEP_OUT_MAX_SETTING = "erasure_keep_out_max_entries"
+
+# Which reads commit their receipts before the reply: a value other than "off" waits for the
+# fleet (`server.insights.app.setting_gates`), and Deployment settings, `loom settings set`
+# and `loom doctor` warn of it on a two-replica ClickHouse
+# (`server.insights.app.setting_notices`).
+AUDIT_READS_REQUIRED_SETTING = "audit_reads_required"
+
+# The cap on a mirrored source's permission bound, which the refusal of a larger bound and
+# `loom doctor`'s count of the sources read at the cap name.
+PERMISSION_LAG_CAP_SETTING = "knowledge_source_permission_lag_max_seconds"
+
+# The bound on one person's email aliases, which a refusal past it names
+# (`server.auth.alias_rows.refusal`).
+ALIAS_MAX_SETTING = "knowledge_identity_alias_max_per_person"
+
+# The bound on the nodes one link filter of a search reads, which a refusal past it names
+# (`server.knowledge.app.link_filters`).
+LINK_NODES_MAX_SETTING = "knowledge_links_traverse_max_nodes"
+
+# The settings that name a destination a checked sender calls: while
+# `outbound_hosts_implicit` is true the outbound host check lists the host of every URL
+# in them (`server.core.hosts.configured_hosts`). A URL in any other setting (a browser
+# origin or redirect, Loom's own address, a span filter) lists nothing, so it never
+# widens the operator's list.
+ENDPOINT_SETTINGS = frozenset(
+    {
+        # model, embedding and rerank providers, and the gateway's token endpoint
+        "anthropic_base_url",
+        "embedding_base_url",
+        "inference_token_url",
+        "local_llm_base_url",
+        "openai_base_url",
+        "rerank_endpoints_json",
+        # the document extractors and object store
+        "document_extractor_url",
+        "document_extractors_json",
+        "document_s3_endpoint_url",
+        # identity providers
+        "jwt_end_user_issuers_json",
+        "oidc_backchannel_base_url",
+        "oidc_issuer",
+        # the cell router and the deployment behind the shared host
+        "cell_router_url",
+        "router_upstream_probe_url",
+        "router_upstream_url",
+        # repositories and the proxy their git goes through, the coverage source and
+        # Langfuse
+        "code_coverage_source_url",
+        "code_git_proxy_url",
+        "code_git_remote",
+        "code_repos_json",
+        "langfuse_url",
+    }
+)
+
+# The names of the settings that hold or queue a vector index build or bound its parts,
+# as `server.core.vectors.index.budget` answers with them: a `build` row's `limit`, the
+# status's `budget_limit`.
+VECTOR_BUDGET_SETTING = "vector_index_memory_budget_bytes"
+VECTOR_ORG_SHARE_SETTING = "vector_index_memory_org_share_max"
+VECTOR_BUILDS_SETTING = "vector_index_builds_in_flight"
+VECTOR_ORG_BUILDS_SETTING = "vector_index_builds_in_flight_per_org"
+VECTOR_PART_BUDGET_SETTING = "vector_index_part_budget"
+
+# The chunks from which a namespace's documents graph pays off, which a dry run's
+# `below_min_size` warning names (`server.knowledge.domain.vector_method_reference`).
+VECTOR_MIN_CHUNKS_SETTING = "knowledge_vector_index_min_chunks"
+
+# What `storage=chdb` (Loom Lite) changes from the server's defaults (`_lite_defaults`).
+LITE_DEFAULTS: dict[str, Any] = {
+    "auth_required": False,
+    # With sign-in turned on, people sign up in the dashboard (trust-network), as on
+    # the standalone stack: no gateway stands in front of a loopback Lite.
+    "self_signup": "open",
+    "embedding_model": "local",
+    # One copy of each model for every data directory on the machine.
+    "local_embedding_model_dir": "~/.loom/models",
+    "background_workers": "on",
+    "shutdown_ready_delay_s": 0,
+    "assistant_enabled": True,
+    # The chDB engine shares the server's memory: one full-size upload at a time.
+    "max_in_flight_uploads": 1,
+    # One process serves requests and workers: with sign-in on and more scheduled copy
+    # rules due than one pass runs, the next pass still waits the worker's interval.
+    "copy_rule_runs_behind_interval_seconds": 900,
+    # No compiler tier: Lite installs no SCIP producer, and one found on a host short of
+    # its memory re-runs its whole job (~15 GB for scip-python) every pass. A switch the
+    # user sets turns its tier back on. COMPILER_TIER_SWITCHES (observability/problems.py)
+    # lists the tiers; test_chdb.py fails when one of them is on under Lite.
+    "code_scip_delta_enabled": False,
+    "code_scip_full_enabled": False,
+    "code_scip_ts_delta_enabled": False,
+    "code_scip_py_delta_enabled": False,
+    "code_scip_go_delta_enabled": False,
+    "code_scip_jvm_delta_enabled": False,
+}
+# Ask AI's model, unless the operator names a provider of their own: a free model on the
+# machine's own Ollama, the default `local_llm_base_url`.
+LITE_ASSISTANT = {"assistant_provider": "local", "assistant_model": "qwen3:8b"}
+# The code plane's working directories, under the data directory rather than wherever
+# `loom lite` was started.
+LITE_DIRECTORIES = {
+    "code_repos_root": "var/code_repos/self",
+    "code_scip_checkout_dir": "var/code_repos/checkout",
+    "code_scip_lock_dir": "var/cron/locks",
+    "code_scip_go_modcache": "var/gocache",
+    "code_scip_jvm_cache": "var/jvmcache",
+}
 
 
 class Settings(
@@ -84,6 +235,7 @@ class Settings(
     ObservabilitySettings,
     MemorySettings,
     KnowledgeSettings,
+    LiveSettings,
     TaskSettings,
     NamespaceSettings,
     ErasureSettings,
@@ -127,6 +279,42 @@ class Settings(
         super().__init__(**values)
         self._loaded_from = dict(LOADING)
 
+    @classmethod
+    def validated(
+        cls, values: Mapping[str, Any], *, dashboard_local_llm_root: str = ""
+    ) -> Settings:
+        """`values` (every field) validated as one object under the rules a load runs,
+        reading no source: the environment and the files were read at load and may have
+        changed or broken since. `model_validate` would run `__init__`, which reads them.
+        A warning the load gave about the same values is not given again (`RECHECK`)."""
+        out = cls.__new__(cls)
+        # What `BaseModel.__init__` runs, with a validation context.
+        cls.__pydantic_validator__.validate_python(
+            dict(values),
+            self_instance=out,
+            context={RECHECK: True, "dashboard_local_llm_root": dashboard_local_llm_root},
+        )
+        return out
+
+    def rerank_defaults(self) -> dict[str, str]:
+        """The code and knowledge search default rerankers, stripped, by variable."""
+        return {
+            "LOOM_CODE_SEARCH_RERANK_DEFAULT": self.code_search_rerank_default.strip(),
+            "LOOM_KNOWLEDGE_SEARCH_RERANK_DEFAULT": self.knowledge_search_rerank_default.strip(),
+        }
+
+    def rerank_default_refusal(self) -> str:
+        """Why the server refuses to start on a search default reranker
+        (`boot.require_local_rerank_package`), as `<variable>=<name>: <why>` for the first
+        that cannot rerank here (`local_rerank_refusal`); "" when none. The load refuses an
+        alias that is not pinned or not served, so what is left is a missing fastembed,
+        which `/v1/health` and `loom doctor` grade the local embedder's problem by."""
+        served = self.local_reranker_aliases()
+        for env, name in self.rerank_defaults().items():
+            if refusal := local_rerank_refusal(name, served):
+                return f"{env}={name}: {refusal}"
+        return ""
+
     def loaded_from(self, source: str) -> frozenset[str]:
         """The fields `source` (env, env_file, env_copied_from_env_file, settings_file,
         env_copied_from_settings_file) supplied when this object loaded."""
@@ -135,16 +323,58 @@ class Settings(
     @model_validator(mode="after")
     def _resolve_conflict_resolver(self) -> Settings:
         """Unset, the conflict resolver is on unless the LLM provider or its model's
-        provider is `fake`; an explicit value is never overridden. A missing key does
-        not turn it off: writes are still marked, and the worker judges them once the
-        key is there."""
+        provider is `fake` or `none`; over an environment that sets `none` it follows a
+        Models & keys configuration (`follow_llm_configuration`). An explicit value is
+        never overridden. A missing key does not turn it off: writes are still marked, and
+        the worker judges them once the key is there. Under `none` an explicit true refuses
+        to load: writes would be marked for a judge that never runs."""
         if "memory_conflict_resolver_enabled" not in self.model_fields_set:
-            self.memory_conflict_resolver_enabled = "fake" not in (
-                self.llm_provider,
-                self.conflict_resolver_provider(),
-            )
+            self.memory_conflict_resolver_enabled = self._conflict_resolver_default()
             self._inferred_fields |= {"memory_conflict_resolver_enabled"}
+        elif self.memory_conflict_resolver_enabled and self.llm_disabled():
+            raise ValueError(
+                "LOOM_MEMORY_CONFLICT_RESOLVER_ENABLED=true needs an LLM, and "
+                "LOOM_LLM_PROVIDER=none runs no server-side LLM job: unset one of them"
+            )
         return self
+
+    def _conflict_resolver_default(self) -> bool:
+        """The conflict resolver's switch when no source sets it."""
+        return not {"fake", "none"} & {self.llm_provider, self.conflict_resolver_provider()}
+
+    def follow_llm_configuration(self, environment_provider: str) -> None:
+        """Resolve the conflict resolver's switch again by the load's rule
+        (`_conflict_resolver_default`) for the LLM a runtime configuration put in force,
+        when no source set it and the environment's provider is `none`: the saved
+        configuration is applied after the load, whose answer would keep it off."""
+        if (
+            environment_provider == "none"
+            and "memory_conflict_resolver_enabled" in self._inferred_fields
+        ):
+            self.memory_conflict_resolver_enabled = self._conflict_resolver_default()
+
+    def conflict_resolver_waits_for_llm(self) -> bool:
+        """Whether the conflict resolver's switch is off only until an LLM is in force: no
+        source set it and LOOM_LLM_PROVIDER=none is, so an LLM coming into force turns it
+        on (`follow_llm_configuration`)."""
+        return self.llm_disabled() and "memory_conflict_resolver_enabled" in self._inferred_fields
+
+    def conflict_resolver_left_off(self) -> bool:
+        """Whether the conflict resolver is off though a load of the LLM in force would turn
+        it on: no source set its switch, the environment named no real LLM, and a saved
+        configuration moves the switch only over LOOM_LLM_PROVIDER=none
+        (`follow_llm_configuration`)."""
+        return (
+            not self.memory_conflict_resolver_enabled
+            and "memory_conflict_resolver_enabled" in self._inferred_fields
+            and self._conflict_resolver_default()
+        )
+
+    def ch_users_per_statement(self) -> bool:
+        """Whether a statement can run as a ClickHouse user other than Loom's own (the
+        analyst user, `LOOM_CH_READER_USER`). chDB runs every statement as its one user:
+        it ignores a login and refuses `EXECUTE AS`."""
+        return self.storage != "chdb"
 
     def provider_of(self, model: str) -> str:
         """The provider a job's `model` runs on (`server.core.llm_provider.provider_of`)."""
@@ -161,6 +391,58 @@ class Settings(
         (`inference_token_audience`): its public address under /v1, where the
         discovery document and the JWKS are served."""
         return f"{self.public_base_url.strip().rstrip('/')}/v1"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _lite_defaults(cls, data: Any) -> Any:
+        """Loom Lite's defaults, under every source: what the environment, `.env` or the
+        settings file names wins, and the dashboard's model settings win over all of
+        them. One user with no sign-in (auth off is single-user), the local embedder
+        (its width follows the model), the workers in the one process, no draining
+        delay at shutdown, with no load balancer to drain, Ask AI on a local model, and
+        the code plane's directories under the data directory."""
+        if not (isinstance(data, dict) and data.get("storage") == "chdb"):
+            return data
+        root = Path(str(data.get("chdb_path") or cls.model_fields["chdb_path"].default))
+        directories = {k: str(root.expanduser() / v) for k, v in LITE_DIRECTORIES.items()}
+        assistant = {} if data.get("assistant_provider") else LITE_ASSISTANT
+        return {**LITE_DEFAULTS, **assistant, **directories, **data}
+
+    @model_validator(mode="after")
+    def _check_chdb(self) -> Settings:
+        """chDB lets one process on one machine open its directory: what needs a second
+        process or another machine is refused, naming the full server."""
+        if self.storage != "chdb":
+            return self
+        machines = {
+            "LOOM_STORAGE_AUTHORITY=postgres": self.storage_authority == "postgres",
+            "LOOM_CELL": bool(self.cell),
+            "LOOM_REPLICA_COUNT above 1": self.replica_count > 1,
+            "LOOM_CH_ANALYST_HOST": bool(self.ch_analyst_host),
+        }
+        if self.ch_reader_user:
+            raise ValueError(
+                "LOOM_STORAGE=chdb runs every statement as one ClickHouse user: unset "
+                "LOOM_CH_READER_USER"
+            )
+        # Each change that keeps the server in one process.
+        processes = {
+            "set LOOM_WEB_WORKERS=1": self.web_workers > 1,
+            "set LOOM_WORKERS_PROCESS=inline (LOOM_WORKERS_PROCESS=child is the default)": (
+                self.workers_mode() == "auto" and self.workers_process == "child"
+            ),
+        }
+        if refused := [name for name, on in machines.items() if on]:
+            raise ValueError(
+                f"LOOM_STORAGE=chdb (Loom Lite) runs on one machine; {', '.join(refused)} "
+                "needs the full server on ClickHouse"
+            )
+        if refused := [name for name, on in processes.items() if on]:
+            raise ValueError(
+                f"LOOM_STORAGE=chdb runs in one process, which alone opens its directory: "
+                f"{'; '.join(refused)}"
+            )
+        return self
 
     @model_validator(mode="after")
     def _check_blob_age_covers_a_write(self) -> Settings:
@@ -210,19 +492,20 @@ class Settings(
         return self
 
     @model_validator(mode="after")
-    def _check_rerank_defaults_behind_the_gateway(self) -> Settings:
-        """`builtin:cohere` calls Cohere's own API, and the code and knowledge rerankers
-        fail open: while the gateway is required, neither default may name it."""
+    def _check_rerank_defaults(self) -> Settings:
+        """The code and knowledge rerankers fail open, so a default they could never run is
+        refused at load: `builtin:cohere`, which calls Cohere's own API, while the gateway
+        is required, and a `builtin:local` alias that is not pinned or that
+        `local_rerankers` does not list. Whether fastembed is installed is the server's
+        check at boot (`boot.require_local_rerank_package`), so a script that only reads
+        the settings runs without the package."""
         why = self.gateway_required_by()
-        if not why:
-            return self
-        defaults = {
-            "LOOM_CODE_SEARCH_RERANK_DEFAULT": self.code_search_rerank_default,
-            "LOOM_KNOWLEDGE_SEARCH_RERANK_DEFAULT": self.knowledge_search_rerank_default,
-        }
-        for env, value in defaults.items():
-            if is_builtin_cohere(value.strip()):
+        served = self.local_reranker_aliases()
+        for env, name in self.rerank_defaults().items():
+            if why and is_builtin_cohere(name):
                 raise ValueError(f"{why} refuses {env}=builtin:cohere: rerank through the gateway")
+            if refusal := local_rerank_refusal(name, served, package=False):
+                raise ValueError(f"{env}={name}: {refusal}")
         return self
 
     @model_validator(mode="after")
@@ -314,12 +597,41 @@ def log_unknown_env_keys() -> None:
 
 
 __all__ = [
+    "ALIAS_MAX_SETTING",
+    "AUDIT_READS_REQUIRED_SETTING",
     "BUILTIN_COHERE",
+    "BUILTIN_LOCAL",
+    "COPY_MAX_AGE_SETTING",
+    "COPY_WITHHOLD_SETTING",
     "DEV_JWT_SECRET",
     "DOCUMENT_UPLOAD_BUDGET_S",
+    "ENDPOINT_SETTINGS",
     "EndUserIssuer",
+    "FULL_SYNC_INTERVAL_SETTING",
+    "KEEP_OUT_MAX_SETTING",
+    "LINK_NODES_MAX_SETTING",
+    "MAX_DOCUMENTS_SETTING",
+    "OUTBOUND_HOSTS_ALLOWLIST_SETTING",
+    "OUTBOUND_HOSTS_IMPLICIT_SETTING",
+    "OUTBOUND_HOSTS_MODE_SETTING",
+    "PERMISSION_LAG_CAP_SETTING",
+    "RERANK_JOINED_LIVE",
+    "RerankEndpoint",
     "Settings",
+    "Transmitter",
+    "VECTOR_BUDGET_SETTING",
+    "VECTOR_BUILDS_SETTING",
+    "VECTOR_MIN_CHUNKS_SETTING",
+    "VECTOR_ORG_BUILDS_SETTING",
+    "VECTOR_ORG_SHARE_SETTING",
+    "VECTOR_PART_BUDGET_SETTING",
     "is_builtin_cohere",
+    "local_rerank_alias",
+    "local_rerank_refusal",
+    "local_rerank_unserved",
     "log_unknown_env_keys",
+    "rerank_endpoint_map",
+    "rerank_endpoints",
+    "rerank_unmatched",
     "settings",
 ]

@@ -140,7 +140,8 @@ def test_a_writer_drafts_a_case_and_can_neither_publish_nor_read(
     read = _ok(url, admin, "knowledge.suites.get", {**base, "suite": "billing"})
     assert [d["case_id"] for d in read["drafts"]] == [case_id]
     draft = read["drafts"][0]
-    assert draft["case"] == {"case_id": case_id, **_DRAFT, "withdrawn": "", "origin": []}
+    served = {"case_id": case_id, **_DRAFT, "withdrawn": "", "origin": [], "pins": []}
+    assert draft["case"] == served
     assert draft["drafted_by"].endswith(":agent") and draft["drafted_at"]
     assert _pending(url, admin, base) == 1
 
@@ -208,6 +209,7 @@ def test_a_draft_origin_is_served_only_to_a_reader_of_its_run(
     )
     run_id = str(begun["run_id"])
     origin = [{"namespace": runs, "run_id": run_id}]
+    as_served = [{**origin[0], "report_id": ""}]
     _ok(url, local, "knowledge.suites.publish", {**base, **_document([_case()])})
     case_id = _ok(
         url,
@@ -217,7 +219,7 @@ def test_a_draft_origin_is_served_only_to_a_reader_of_its_run(
     )["case_id"]
 
     served = _ok(url, both, "knowledge.suites.get", get)["drafts"]
-    assert served[0]["case"]["origin"] == origin
+    assert served[0]["case"]["origin"] == as_served
     unserved = _ok(url, local, "knowledge.suites.get", get)
     assert run_id not in str(unserved)
     assert unserved["drafts"] == [{**served[0], "case": {**served[0]["case"], "origin": []}}]
@@ -230,7 +232,7 @@ def test_a_draft_origin_is_served_only_to_a_reader_of_its_run(
     cases = {
         c["case_id"]: c["origin"] for c in _ok(url, both, "knowledge.suites.get", get)["cases"]
     }
-    assert cases == {case_id: origin, "refund-window": []}
+    assert cases == {case_id: as_served, "refund-window": []}
     assert run_id not in str(_ok(url, local, "knowledge.suites.get", get))
 
 

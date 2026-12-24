@@ -10,6 +10,7 @@ from uuid import UUID
 
 from server.auth.context import current_auth
 from server.core.diagnostics import private_work
+from server.identity.app.mail import sources_panel_url
 from server.knowledge.api.models_worker_setup import (
     WorkerAccountChoice,
     WorkerAccountsInput,
@@ -47,7 +48,7 @@ async def handle_worker_accounts(input: WorkerAccountsInput) -> WorkerAccountsOu
                 return WorkerAccountsOutput(status="unavailable")
         except WorkerSetupRefused:
             return WorkerAccountsOutput(status="denied")
-    return _page(found, limit=input.limit)
+    return _page(found, input.namespace, limit=input.limit)
 
 
 async def _read(input: WorkerAccountsInput, routes: WorkerRoutes, subject: str) -> _Found:
@@ -81,33 +82,39 @@ def _modes(profile: WorkerProfile, approval: approvals.MemberApproval) -> list[W
     ]
 
 
-def _page(found: _Found, *, limit: int) -> WorkerAccountsOutput:
+def _page(found: _Found, namespace: str, *, limit: int) -> WorkerAccountsOutput:
     keys = sorted(found)
     shown = keys[:limit]
     last = shown[-1] if len(keys) > limit else None
     return WorkerAccountsOutput(
         status="ok",
-        profiles=[_choice(key, *found[key]) for key in shown],
+        profiles=[_choice(key, namespace, *found[key]) for key in shown],
         next_page=WorkerProfileCursor(worker_id=last[0], profile_digest=last[1]) if last else None,
     )
 
 
 def _choice(
     key: tuple[UUID, str],
+    namespace: str,
     profile: WorkerProfile,
     enrolls: bool,
     approval: approvals.MemberApproval,
 ) -> WorkerAccountChoice:
     """The approval within what the provision still allows, as the administrator's list
-    shows it, and the caller's own account."""
+    shows it, the caller's own account, and where they connect one on a profile a person
+    authorizes: the collection's Documents page, a relative address when the deployment has no
+    public address set."""
     modes = _modes(profile, approval)
     account = approval.account
+    connect_url = sources_panel_url(namespace)
     return WorkerAccountChoice(
         worker_id=key[0],
         profile_digest=key[1],
         approved_modes=modes,
         approved_team_access=bool(modes and approval.team_access and profile.team_access),
         enrollment_configured=enrolls,
+        authorization="person" if profile.person_authorization else "operator",
+        connect_url=connect_url if profile.person_authorization else None,
         account_linked=account is not None and account.active,
         connection_id=account.connection_id if account is not None else None,
         connection_generation=str(account.generation) if account is not None else "0",

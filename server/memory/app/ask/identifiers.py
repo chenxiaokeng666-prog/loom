@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from typing import Any
 
 from server.memory.api.models_search import _MemorySearchHit
@@ -16,6 +17,7 @@ from server.memory.app.ask.question_shapes import (
     is_mention_time_question,
 )
 from server.memory.app.ask.result import _is_chunk_hit
+from server.memory.domain.query_planner import IDENTIFIER_STOP_WORDS, technical_identifiers
 from server.memory.domain.search_types import row_identity
 from server.memory.domain.sensitivity import HELD_MARGIN, without_high
 from server.observability import degradations
@@ -134,23 +136,31 @@ async def _mention_window_chunks(search_input: Any, question: str, ranked: list[
         qvec: list[float] = []
         try:
             from server.embedding import get_embedder
+            from server.embedding.bound import fit_search_query
 
-            qvec = list(await get_embedder().embed(question))
+            embedder = get_embedder()
+            qvec = list(await embedder.embed(await fit_search_query(embedder, question)))
         except Exception as exc:  # noqa: BLE001 — length order is the fallback
             degradations.partial("memory.ask", "mention_ranking_dropped", exc)
             qvec = []
-        rows = await _plain_chunks(
-            memory_repo.find_chunks_by_session_date,
-            org=getattr(search_input, "org", ""),
-            namespace=getattr(search_input, "namespace", ""),
-            start_date=lo.isoformat(),
-            end_date=hi.isoformat(),
-            limit=_n,
-            query_embedding=qvec or None,
-            scope=getattr(search_input, "scope", "private"),
-            agent=getattr(search_input, "agent", "*"),
-            user_id=getattr(search_input, "user_id", None),
-        )
+        from server.core import tenant_slots
+
+        # A read of chunk vectors in distance order, on the request's scan slot; with no
+        # question vector it reads in length order and scans none.
+        org = getattr(search_input, "org", "")
+        with tenant_slots.vector_scan(org) if qvec else nullcontext():
+            rows = await _plain_chunks(
+                memory_repo.find_chunks_by_session_date,
+                org=org,
+                namespace=getattr(search_input, "namespace", ""),
+                start_date=lo.isoformat(),
+                end_date=hi.isoformat(),
+                limit=_n,
+                query_embedding=qvec or None,
+                scope=getattr(search_input, "scope", "private"),
+                agent=getattr(search_input, "agent", "*"),
+                user_id=getattr(search_input, "user_id", None),
+            )
     except Exception as e:  # noqa: BLE001 — additive, never fatal
         degradations.partial("memory.ask", "mention_window_dropped", e)
         logger.debug("mention-window chunks skipped: %s", e)
@@ -182,60 +192,6 @@ async def _mention_window_chunks(search_input: Any, question: str, ranked: list[
     return out
 
 
-# The humps are one run, as in _INJECT_HANDLE_RE.
-_TECH_PASCAL_RE = re.compile(r"\b([A-Z][a-z0-9]++[A-Z][a-zA-Z0-9]++(?:::\w+)?)\b")
-_TECH_CAMEL_RE = re.compile(r"\b([a-z]{2,}[A-Z][A-Za-z0-9]+)\b")
-# group 1, read from a path's first word only, so a long path costs one pass
-_TECH_FILE_RE = re.compile(
-    r"(?<![\w/.-])[/.-]*+\b([\w/.-]+\.(?:cpp|hpp|cc|cxx|h|py|sql|go|rs|cmake|sh|yml|yaml|reference|xml)"
-    r"(?::\d+)?)\b"
-)
-_TECH_QUOTE_RE = re.compile(r"[\"“'‘]([^\"”'’\n]{8,120})[\"”'’]")
-_TECH_SNAKE_RE = re.compile(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+){1,})\b")
-# Product and prose words that match the shapes above but name nothing.
-_TECH_STOP = {
-    "clickhouse",
-    "github",
-    "zookeeper",
-    "postgresql",
-    "clickstack",
-    "youtube",
-    "javascript",
-    "typescript",
-    "pull request",
-    "linkedin",
-    "wikipedia",
-    "stackoverflow",
-}
-
-
-def _technical_identifiers(text: str) -> list[str]:
-    """Identifier shapes a coding agent's questions and rows carry that the
-    number/@handle set (retrieval_calibration._salient_identifiers) and the
-    planner's UUID/hex/mixed tokens both miss: PascalCase and
-    camelCase symbols, bare file names, snake_case names and quoted phrases
-    (an error string is the identifier of its bug). First-seen order, deduped
-    case-insensitively, product words dropped. Pure."""
-    t = text or ""
-    out: list[str] = []
-    seen: set[str] = set()
-
-    def _add(tok: str) -> None:
-        k = tok.strip().lower()
-        if len(k) < 5 or k in seen or k in _TECH_STOP:
-            return
-        seen.add(k)
-        out.append(tok.strip())
-
-    for m in _TECH_QUOTE_RE.finditer(t):
-        _add(m.group(1))
-    # each pattern's identifier is its group 1
-    for pat in (_TECH_FILE_RE, _TECH_PASCAL_RE, _TECH_CAMEL_RE, _TECH_SNAKE_RE):
-        for m in pat.finditer(t):
-            _add(m.group(1))
-    return out[:12]
-
-
 def _injectable_identifiers(query_text: str) -> list[str]:
     """The salient identifiers (numbers + @handles) PLUS entity shapes semantic
     recall tends to miss when the query is about the topic, not the entity:
@@ -256,9 +212,9 @@ def _injectable_identifiers(query_text: str) -> list[str]:
     ):
         for m in pat.finditer(query_text or ""):
             t = m.group(1)
-            # A product word is not an identifier: OR-ed into the exact fetch
+            # A stop word is not an identifier: OR-ed into the exact fetch
             # it would crowd the numbered rows out.
-            if len(t) >= 5 and t.lower() not in seen and t.lower() not in _TECH_STOP:
+            if len(t) >= 5 and t.lower() not in seen and t.lower() not in IDENTIFIER_STOP_WORDS:
                 seen.add(t.lower())
                 out.append(t)
     for marker in ordinal_line_markers(query_text):
@@ -267,7 +223,7 @@ def _injectable_identifiers(query_text: str) -> list[str]:
             out.append(marker)
     for m in _INJECT_ACCOUNT_RE.finditer(query_text or ""):
         t = m.group(1)
-        if len(t) >= 5 and t.lower() not in seen and t.lower() not in _TECH_STOP:
+        if len(t) >= 5 and t.lower() not in seen and t.lower() not in IDENTIFIER_STOP_WORDS:
             seen.add(t.lower())
             out.append(t)
     # The planner's identifier shapes — UUIDs, hash-like hex
@@ -283,7 +239,7 @@ def _injectable_identifiers(query_text: str) -> list[str]:
     except Exception as exc:  # noqa: BLE001 — injection is additive; the shapes above still apply
         degradations.partial("memory.ask", "identifiers_dropped", exc)
     # Symbols, file names and quoted phrases.
-    for t in _technical_identifiers(query_text or ""):
+    for t in technical_identifiers(query_text or ""):
         if t.lower() not in seen:
             seen.add(t.lower())
             out.append(t)
@@ -318,7 +274,7 @@ def next_identifiers(hits: list[Any], *, seen: list[str]) -> list[str]:
         text = str(getattr(h, "content_excerpt", "") or "")
         # A symbol, file or quoted error string the window names
         # is a hop too — that is where a coding agent's mechanism rows live.
-        for tok in list(identifier_tokens(text)) + _technical_identifiers(text):
+        for tok in list(identifier_tokens(text)) + technical_identifiers(text):
             t = tok.lower()
             if any(t == x or t in x for x in seen_l) or t in (o.lower() for o in out):
                 continue
@@ -588,81 +544,89 @@ async def _inject_identifier_memories(
         qvec: list[float] = []
         try:
             from server.embedding import get_embedder
+            from server.embedding.bound import fit_search_query
 
             q = getattr(search_input, "query", "") or ""
             if q:
-                qvec = list(await get_embedder().embed(q))
+                embedder = get_embedder()
+                qvec = list(await embedder.embed(await fit_search_query(embedder, q)))
         except Exception as err:  # noqa: BLE001 — relevance ranking is best-effort
             degradations.partial("embedder", "identifier_ranking_dropped", err)
             qvec = []
-        # A fresh namespace's rows may sit on a replica this query has not seen
-        # yet (SharedMergeTree): the main leg read with sequential
-        # consistency, and this exact-substring read feeds the same answer — a
-        # miss here is 'the option was never stated'.
-        from contextlib import nullcontext
-
+        from server.core import tenant_slots
         from server.core.ch import sequential_reads
         from server.observability.otel import traced as _traced
 
-        # The injection reads are the ask path's largest read (about 45% of
-        # ask bytes on a production workload), so they get a span and a counter.
+        # The injection reads are the ask path's largest read (about 45% of ask bytes on a
+        # production workload), so they get a span and a counter. Ordered by a question
+        # vector they scan memory vectors, so those run on the request's scan slot: admitted
+        # by the ask's search, they are not refused. The latest-word read goes by recency.
         with (
             _traced("ch.query.identifier_injection", identifiers=len(idents)),
+            # A fresh namespace's rows may sit on a replica this query has not seen yet
+            # (SharedMergeTree): the main leg read with sequential consistency, and this
+            # exact-substring read feeds the same answer — a miss here is 'the option was
+            # never stated'.
             sequential_reads() if memory_repo.read_your_writes_enabled() else nullcontext(),
         ):
-            # An exact identifier gets its own read. The fetch
-            # OR-s its identifiers, orders by cosine and takes eight, so one
-            # broad co-identifier ("GitHub") fills the eight with rows that
-            # never name the number. Salient identifiers (numbers, @handles)
-            # and the other shapes are fetched as separate groups.
-            from server.settings import settings as _lim_settings
+            with (
+                tenant_slots.vector_scan(getattr(search_input, "org", ""))
+                if qvec
+                else nullcontext()
+            ):
+                # An exact identifier gets its own read. The fetch OR-s its identifiers,
+                # orders by cosine and takes eight, so one broad co-identifier ("GitHub")
+                # fills the eight with rows that never name the number. Salient identifiers
+                # (numbers, @handles) and the other shapes are fetched as separate groups.
+                from server.settings import settings as _lim_settings
 
-            _fact_limit, _chunk_limit = _injection_limits(
-                getattr(search_input, "query", "") or "",
-                8,
-                int(_lim_settings.memory_ask_identifier_inject_chunks),
-                int(_lim_settings.memory_ask_identifier_inject_set_facts),
-            )
-            rows: list[Any] = []
-            for _group in _identifier_groups(idents):
-                _got = await memory_repo.find_by_identifier(
-                    org=getattr(search_input, "org", ""),
-                    namespace=getattr(search_input, "namespace", ""),
-                    identifiers=_group,
-                    limit=_fact_limit,
-                    query_embedding=qvec or None,
-                    case_insensitive=case_insensitive,
-                    # Identity eligibility must match the main retrieval leg — else the
-                    # injected rows (prepended to synthesis at rank 1.0) can carry another
-                    # agent's/user's private or expired memories on a shared namespace.
-                    scope=getattr(search_input, "scope", "private"),
-                    agent=getattr(search_input, "agent", "*"),
-                    user_id=getattr(search_input, "user_id", None),
+                _fact_limit, _chunk_limit = _injection_limits(
+                    getattr(search_input, "query", "") or "",
+                    8,
+                    int(_lim_settings.memory_ask_identifier_inject_chunks),
+                    int(_lim_settings.memory_ask_identifier_inject_set_facts),
                 )
-                rows = list(rows) + list(_got or [])
-            # The same exact-substring read over verbatim chunks.
-
-            _n_chunks = _chunk_limit
-            if _n_chunks > 0:
-                try:
-                    rows = list(rows) + await _plain_chunks(
-                        memory_repo.find_chunks_by_identifier,
+                rows: list[Any] = []
+                for _group in _identifier_groups(idents):
+                    _got = await memory_repo.find_by_identifier(
                         org=getattr(search_input, "org", ""),
                         namespace=getattr(search_input, "namespace", ""),
-                        identifiers=idents,
-                        limit=_n_chunks,
+                        identifiers=_group,
+                        limit=_fact_limit,
                         query_embedding=qvec or None,
                         case_insensitive=case_insensitive,
+                        # Identity eligibility must match the main retrieval leg — else the
+                        # injected rows (prepended to synthesis at rank 1.0) can carry
+                        # another agent's/user's own or expired memories on a shared
+                        # namespace.
                         scope=getattr(search_input, "scope", "private"),
                         agent=getattr(search_input, "agent", "*"),
                         user_id=getattr(search_input, "user_id", None),
                     )
-                except Exception as e:  # noqa: BLE001 — chunks are additive too
-                    degradations.partial("memory.ask", "identifier_chunks_dropped", e)
-                    logger.debug("identifier chunk injection failed: %s", e)
-            rows = list(rows) + await _read_decisive_chunks(
-                search_input, idents, qvec, case_insensitive, _lim_settings
-            )
+                    rows = list(rows) + list(_got or [])
+                # The same exact-substring read over verbatim chunks.
+
+                _n_chunks = _chunk_limit
+                if _n_chunks > 0:
+                    try:
+                        rows = list(rows) + await _plain_chunks(
+                            memory_repo.find_chunks_by_identifier,
+                            org=getattr(search_input, "org", ""),
+                            namespace=getattr(search_input, "namespace", ""),
+                            identifiers=idents,
+                            limit=_n_chunks,
+                            query_embedding=qvec or None,
+                            case_insensitive=case_insensitive,
+                            scope=getattr(search_input, "scope", "private"),
+                            agent=getattr(search_input, "agent", "*"),
+                            user_id=getattr(search_input, "user_id", None),
+                        )
+                    except Exception as e:  # noqa: BLE001 — chunks are additive too
+                        degradations.partial("memory.ask", "identifier_chunks_dropped", e)
+                        logger.debug("identifier chunk injection failed: %s", e)
+                rows = list(rows) + await _read_decisive_chunks(
+                    search_input, idents, qvec, case_insensitive, _lim_settings
+                )
             rows = list(rows) + await _read_latest_word(
                 search_input, idents, case_insensitive, _lim_settings
             )

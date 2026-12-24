@@ -10,6 +10,12 @@ import logging
 from collections.abc import Awaitable, Sequence
 from typing import Any
 
+from clickhouse_connect.driver.external import ExternalData
+
+from server.core import leg_work, tenant_slots
+from server.core.background import gather_or_cancel
+from server.core.ch import pool_has_room, stops_when_cut
+from server.core.hashing import hash_text
 from server.core.repo_base import _default_client
 from server.memory.app.retrieval.chunks import _search_memory_chunks
 from server.memory.app.retrieval.fact_rank import (
@@ -17,9 +23,13 @@ from server.memory.app.retrieval.fact_rank import (
     _fact_mode_rank_score,
     _fact_rank_tail,
     _personalize_fact_terms,
+    no_priors,
 )
 from server.memory.app.retrieval.fact_sql import _fact_leg_sql
 from server.memory.app.retrieval.fusion import _rerank_fact_pool
+from server.memory.app.retrieval.gap_leg import gap_leg_sql, overlaid
+from server.memory.app.retrieval.key_axis import resolve_key_axis
+from server.memory.app.retrieval.label import labelled
 from server.memory.app.retrieval.lexical import _bm25_precursor, compound_match
 from server.memory.app.retrieval.pool import _finish_pool
 from server.memory.app.retrieval.retry import (
@@ -32,7 +42,7 @@ from server.memory.app.retrieval.side_legs import (
     _search_memory_records,
 )
 from server.memory.domain.search_parsing import _iso_date
-from server.memory.domain.search_sql import _build_where, _plane_enabled
+from server.memory.domain.search_sql import _build_where, _plane_enabled, label_of
 from server.memory.domain.search_types import (
     RowKey,
     SearchHit,
@@ -42,9 +52,13 @@ from server.memory.domain.search_types import (
     hit_row_key,
     row_identity,
 )
+from server.memory.store.reads import Hold, HoldKey, fetch_holds, hold_key
 from server.observability import degradations
 
 log = logging.getLogger("server.memory.app.retrieval")
+
+# not a setting: what the holds, an optional correction of the boost, may add to a search
+HOLDS_WAIT_S = 0.25
 
 
 def speaker_from_tags(tags: Any) -> str:
@@ -76,24 +90,41 @@ def _split_gathered(
     return chunk_hits, lexical_pool, record_hits
 
 
+async def _read_holds(
+    ch: _CHClient, q: SearchQuery, rows: Sequence[dict[str, Any]]
+) -> dict[HoldKey, Hold]:
+    """The rows' holds; none when the ClickHouse pool has no slot free for the read, or it
+    fails or takes longer than `HOLDS_WAIT_S`, so every row is boosted and decays."""
+    if not pool_has_room(1):
+        degradations.partial("memory.search", "reinforcement_unread", "no free ClickHouse slot")
+        return {}
+    try:
+        with stops_when_cut():
+            async with asyncio.timeout(HOLDS_WAIT_S):
+                return await fetch_holds(q.org, label_of(q), map(hold_key, rows), ch=ch)
+    except Exception as e:  # noqa: BLE001 — a hold shapes the boost, never the leg
+        degradations.partial("memory.search", "reinforcement_unread", e)
+        return {}
+
+
 async def _fold_reinforcement_into_rows(
     ch: _CHClient,
     q: SearchQuery,
     rows: list[dict[str, Any]],
 ) -> int:
-    """Read loom.memory_reinforcement for the rows' keys and re-score them.
-    Never raises: a replica that cannot serve the read keeps the SQL's
+    """Read loom.memory_reinforcement for the rows' keys, beside the rows' holds, and
+    re-score them. Never raises: a replica that cannot serve the read keeps the SQL's
     write-time base, the value an unfolded row carries."""
     global _reinforcement_read_failures
     from server.memory.app.reinforcement import apply_folded_reinforcement, fetch_reinforcement
 
+    keys = [str(r.get("memory_key") or "") for r in rows]
+    reads: tuple[Awaitable[Any], ...] = (
+        fetch_reinforcement(ch, org=q.org, namespace=q.namespace, memory_keys=keys),
+        _read_holds(ch, q, rows),
+    )
     try:
-        folded = await fetch_reinforcement(
-            ch,
-            org=q.org,
-            namespace=q.namespace,
-            memory_keys=[str(r.get("memory_key") or "") for r in rows],
-        )
+        folded, holds = await gather_or_cancel(*reads)
     except Exception as e:  # noqa: BLE001 — the fold is a boost, never the leg
         degradations.partial("memory.search", "reinforcement_unread", e)
         _reinforcement_read_failures += 1
@@ -104,14 +135,15 @@ async def _fold_reinforcement_into_rows(
                 str(e)[:200],
             )
         return 0
-    changed = apply_folded_reinforcement(
+    return apply_folded_reinforcement(
         rows,
         folded,
         weight=float(q.reinforcement_weight or 0.0),
         half_life_days=float(q.reinforcement_half_life_days or 90.0),
         use_scale=float(q.reinforcement_half_life_use_scale),
+        holds=holds,
+        eligible=q.source_class_boost_eligible,
     )
-    return changed
 
 
 _reinforcement_read_failures = 0
@@ -139,14 +171,34 @@ def _apply_plane_mask(q: SearchQuery) -> SearchQuery:
 
 
 def _fact_rows_task(
-    ch: _CHClient, q: SearchQuery, params: dict[str, Any], fact_sql: str
+    ch: _CHClient,
+    q: SearchQuery,
+    params: dict[str, Any],
+    fact_sql: str,
+    gap: tuple[str, ExternalData] | None = None,
 ) -> Awaitable[list[dict[str, Any]]]:
-    """Phase 7 of `vector_search`: the fact leg's read as one awaitable, with
-    the reinforcement fold riding inside."""
+    """Phase 7 of `vector_search`: the fact leg's read as one awaitable, with the gap leg
+    beside it (`gap`, its statement and tables) and the overlay merged into its rows
+    (`gap_leg.overlaid`), and the reinforcement fold riding inside."""
     fact_rows_task = _spanned(
         "ch.query.memory_embeddings.ann",
         _query_all_retrying_empty_block(ch, fact_sql, params),
     )
+
+    async def _with_overlay() -> list[dict[str, Any]]:
+        found: list[dict[str, Any]] = []
+        if gap is None:
+            fact_rows: list[dict[str, Any]] = await fact_rows_task
+        else:
+            sql, data = gap
+            gap_task = _spanned(
+                "ch.query.memory_gap", ch.query_all(sql, params, external_data=data)
+            )
+            fact_rows, found = await gather_or_cancel(fact_rows_task, gap_task)
+        if q.overlay is None:
+            return fact_rows
+        limit = int(params["internal_limit"])
+        return overlaid(q.overlay, fact_rows, found, mode=q.search_mode, limit=limit)
 
     # The usage fold's reinforcement lives in a side table;
     # read it for the candidates by key (one primary-key statement, ~25 KB,
@@ -154,10 +206,10 @@ def _fact_rows_task(
     # task so it overlaps the chunk leg instead of following the fan-out. The
     # candidate set cannot change — the SQL orders by distance — so this is
     # exactly the in-SQL rank with the folded value.
-    fold_reinforcement = (q.reinforcement_weight or 0.0) > 0
+    fold_reinforcement = (q.reinforcement_weight or 0.0) > 0 and not no_priors(q)
 
     async def _fact_rows_with_fold() -> list[dict[str, Any]]:
-        fact_rows: list[dict[str, Any]] = await fact_rows_task
+        fact_rows = await _with_overlay()
         if fact_rows and fold_reinforcement:
             await _spanned(
                 "ch.query.memory_reinforcement",
@@ -200,7 +252,9 @@ async def _gather_legs(
         # a second FINAL scan of the namespace's vectors.
         _spanned(
             "ch.query.memory_embeddings.lexical",
-            _lexical_recall_fallback(ch, q, limit=50, max_distance=0.9),
+            leg_work.in_leg(
+                "memory_lexical", _lexical_recall_fallback(ch, q, limit=50, max_distance=0.9)
+            ),
         )
         if _plane_enabled(q, "lexical") and q.search_mode != "rrf"
         else None
@@ -214,7 +268,9 @@ async def _gather_legs(
         else None
     )
     optional_tasks = [t for t in (chunks_task, lexical_task, records_task) if t is not None]
-    gathered = await asyncio.gather(rows_task, *optional_tasks)
+    # A failing leg stops its siblings: none scans on after the request's slot is back.
+    # The fact and lexical statements name their leg, whose CPU the leg probe reports.
+    gathered = await gather_or_cancel(leg_work.in_leg("memory_vector", rows_task), *optional_tasks)
     rows = gathered[0]
     chunk_hits, lexical_pool, record_hits = _split_gathered(
         gathered, chunks_task is not None, lexical_task is not None, records_task is not None
@@ -243,6 +299,7 @@ def _fact_rows_to_hits(
             valid_at=_iso_date(str(r.get("valid_at", ""))),
             status=str(r.get("status") or ""),
             version=int(r.get("version") or 0),
+            content_sha256=hash_text(r.get("content_sha256")),
             created_at=_iso_date(str(r.get("created_at", ""))),
             source_resource_id=str(r.get("source_resource_id") or ""),
             source_class=str(r.get("source_class") or ""),
@@ -398,10 +455,16 @@ async def vector_search(
         memory_type / user_id / run_id filters.
       - rank_score: per-mode formula + entity-match bonus.
       - ORDER BY rank_score DESC, distance ASC, LIMIT top_k.
-    """
-    ch = ch or _default_client()
 
-    q = _apply_plane_mask(q)
+    Runs on the request's vector-scan slot (`tenant_slots.vector_scan`): RateLimitedError
+    (429) when it is the request's first scan of the org and the org's share is in use.
+    """
+    with tenant_slots.vector_scan(q.org):
+        return await _vector_search(q, ch or _default_client())
+
+
+async def _vector_search(q: SearchQuery, ch: _CHClient) -> list[SearchHit]:
+    q = _apply_plane_mask(await labelled(q))
 
     # BM25 precursor: per-token IDF, corpus avgdl
     # and the compounds the corpus knows, onto the frozen query.
@@ -417,8 +480,9 @@ async def vector_search(
 
     _fact_rank_tail(q, params, t)
 
-    fact_sql = await _fact_leg_sql(q, ch, where, params, t)
-    rows_task = _fact_rows_task(ch, q, params, fact_sql)
+    key_axis = await resolve_key_axis(q, ch=ch)
+    fact_sql = await _fact_leg_sql(q, ch, where, params, t, key_axis)
+    rows_task = _fact_rows_task(ch, q, params, fact_sql, gap_leg_sql(q, where, t, key_axis))
     rows, chunk_hits, lexical_pool, record_hits = await _gather_legs(ch, q, params, rows_task)
 
     hits = _fact_rows_to_hits(rows, q, t.lexical_score_expr)
@@ -439,17 +503,16 @@ async def vector_search_trace(
     """
     ch = ch or _default_client()
 
-    where, params = _build_where(q)
+    where, params = _build_where(await labelled(q))
 
     entity_boost_select = "0.0 AS entity_boost"
     if q.entity_filter:
-        _raw_ents = [t.lower() for t in q.entity_filter]
         entity_boost_select = (
-            "0.5 * length(arrayIntersect(e.entities, {ents:Array(String)})) "
-            "/ greatest(toFloat32(length({ents:Array(String)})), 1.0) "
+            "0.5 * arrayCount(g -> hasAny(e.entities, g), {ent_groups:Array(Array(String))}) "
+            "/ greatest(toFloat32(length({ent_groups:Array(Array(String))})), 1.0) "
             "AS entity_boost"
         )
-        params["ents"] = _raw_ents
+        params["ent_groups"] = q.entity_groups_lower()
 
     sql = f"""
         SELECT
@@ -458,6 +521,7 @@ async def vector_search_trace(
             e.content_excerpt  AS content_excerpt,
             e.status           AS status,
             e.version          AS version,
+            e.content_sha256   AS content_sha256,
             e.agent            AS agent,
             e.user_id          AS user_id,
             e.session_id       AS session_id,
@@ -470,7 +534,8 @@ async def vector_search_trace(
         LIMIT {{top_k:UInt32}}
         SETTINGS query_plan_direct_read_from_text_index = 0
     """
-    rows = await ch.query_all(sql, params=params)
+    with tenant_slots.vector_scan(q.org):
+        rows = await ch.query_all(sql, params=params)
     return [
         SearchTraceHit(
             memory_key=r["memory_key"],
@@ -480,6 +545,7 @@ async def vector_search_trace(
             entity_boost=float(r["entity_boost"]),
             rank_score=float(r["rank_score"]),
             version=int(r["version"]),
+            content_sha256=hash_text(r.get("content_sha256")),
             identity=row_identity(r),
         )
         for r in rows

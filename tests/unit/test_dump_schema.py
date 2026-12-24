@@ -79,6 +79,28 @@ def test_a_hand_added_vector_index_is_not_dumped() -> None:
     assert "`e` Array(BFloat16)\n)" in out
 
 
+def test_the_declared_index_is_kept_and_a_hand_added_one_is_removed() -> None:
+    """The dump keeps the index a migration declares on loom.chunk_vectors and drops
+    every other vector index: one added by hand to that table, and the same
+    declaration on another table."""
+    declared = (
+        "    INDEX embedding_hnsw embedding TYPE vector_similarity('hnsw', 'cosineDistance', "
+        "3072, 'b1', 32, 128) GRANULARITY 100000000"
+    )
+    by_hand = "    INDEX mine embedding TYPE vector_similarity('hnsw', 'L2Distance', 3072)"
+    body = "\n(\n    `embedding` Array(BFloat16) CODEC(NONE),\n"
+    tail = "\n)\nENGINE = MergeTree\nORDER BY tuple()"
+
+    out = ds.strip_runtime_indexes(
+        f"CREATE TABLE loom.chunk_vectors{body}{declared},\n{by_hand}{tail}"
+    )
+    assert out == f"CREATE TABLE loom.chunk_vectors{body}{declared}{tail}"
+
+    elsewhere = ds.strip_runtime_indexes(f"CREATE TABLE loom.chunks{body}{declared}{tail}")
+    assert "vector_similarity" not in elsewhere
+    assert "`embedding` Array(BFloat16) CODEC(NONE)\n)" in elsewhere
+
+
 def test_a_table_without_ddl_fails_the_dump() -> None:
     client = _Client(OBJECTS)
     client.query = lambda sql, parameters=None: (  # type: ignore[method-assign]
@@ -129,3 +151,28 @@ def test_an_unchanged_dump_is_not_rewritten(
     assert out.stat().st_mtime_ns == before
     assert _run(monkeypatch, out, text="changed\n") == 0
     assert out.read_text() == "changed\n"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "    `e` Array(BFloat16) CODEC(Quantized('rabitq', {}, 0)),\n",
+        "    INDEX embedding_hnsw e TYPE vector_similarity('hnsw', 'cosineDistance', {}, 'b1')\n",
+    ],
+    ids=["column", "index"],
+)
+def test_a_database_migrated_at_another_width_is_refused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], line: str
+) -> None:
+    """A `.env` made from `.env.example` migrates at 384: fails when that database's dump
+    is written, or when a dump at the default width is refused."""
+    out = tmp_path / "schema.sql"
+    out.write_text("old\n")
+    assert _run(monkeypatch, out, text=line.format(384)) == 1
+    assert _run(monkeypatch, out, "--check", text=line.format(384)) == 1
+    assert out.read_text() == "old\n"
+    err = capsys.readouterr().err
+    assert "vectors are 384 wide, not 3072: migrate a fresh ClickHouse with" in err
+    assert err.rstrip().endswith("LOOM_EMBEDDING_DIM=3072")
+    assert _run(monkeypatch, out, text=line.format(3072)) == 0
+    assert out.read_text() == line.format(3072)

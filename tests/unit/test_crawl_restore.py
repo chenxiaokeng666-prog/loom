@@ -13,7 +13,7 @@ import pytest
 
 from server.cli import restore as cli_restore
 from server.core import leases
-from server.knowledge.app import connected_restore, crawl_restore
+from server.knowledge.app import connected_restore, crawl_restore, worker_restore
 from server.knowledge.domain.sources import KnowledgeSource
 from server.knowledge.store import mirrors, source_retirements
 from server.knowledge.store import sources as source_store
@@ -35,9 +35,9 @@ class _HistoryWorld:
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(
-            settings, "jwt_secret", "first-root-sealing-secret-which-is-long-enough"
+            settings, "sealing_secret", "first-root-sealing-secret-which-is-long-enough"
         )
-        monkeypatch.setattr(settings, "jwt_secret_previous", "")
+        monkeypatch.setattr(settings, "sealing_secret_previous", "")
         self.queries = 0
         self.sources: list[dict[str, Any]] = []
         self.retirements: list[dict[str, Any]] = []
@@ -108,12 +108,6 @@ class _HistoryWorld:
     async def query_one(self, sql: str, *, params: dict[str, Any] | None = None):
         self.queries += 1
         compact = _sql(sql)
-        if compact.startswith("SELECT 1 AS present FROM loom.knowledge_sources "):
-            marked = any(
-                "mcp" in (r["source_kind"], r["kind"]) or r["credential_mode"] == "worker"
-                for r in self.sources
-            )
-            return {"present": 1} if marked else None
         if compact.startswith("SELECT count() AS n FROM loom.worker_status "):
             assert params == {"s": 2 * settings.supervisor_lease_ttl_s}
             return {"n": 0}
@@ -139,6 +133,14 @@ class _HistoryWorld:
     async def query_all(self, sql: str, *, params: dict[str, Any]):
         self.queries += 1
         compact = _sql(sql)
+        if compact.startswith("SELECT org, connection_id, countIf("):
+            # The worker-source inventory: this world holds no worker-marked row.
+            assert params == {"limit": settings.knowledge_connected_registry_scan_limit + 1}
+            assert not any(
+                "mcp" in (r["source_kind"], r["kind"]) or r["credential_mode"] == "worker"
+                for r in self.sources
+            )
+            return []
         if compact.startswith("SELECT DISTINCT org FROM loom.knowledge_sources "):
             assert params == {"limit": settings.knowledge_crawl_registry_scan_limit + 1}
             assert compact == (
@@ -196,7 +198,9 @@ class _HistoryWorld:
         )
         assert set(params) == {"org", "ns", "name", "limit"}
         assert params["limit"] == settings.knowledge_crawl_registry_scan_limit + 1
-        assert self.scope == (params["org"], params["ns"])
+        # A reseal reads a name's envelopes once without its lease, to tell whether any is
+        # off the seal root, then again under it: `execute` asserts a rewrite holds it.
+        assert self.scope in (None, (params["org"], params["ns"]))
         pairs = sorted(
             {
                 (r["source_id"], r["approval_enc"])
@@ -300,10 +304,14 @@ async def _restored(monkeypatch: pytest.MonkeyPatch) -> _HistoryWorld:
 def _participants(monkeypatch: pytest.MonkeyPatch, before_publish: Any) -> None:
     _unrelated_restore_participants(monkeypatch, before_publish)
 
-    async def no_accounts(*, apply: bool, ch: Any) -> None:
-        assert isinstance(ch, _HistoryWorld)
+    async def no_accounts(*, apply: bool, ch: Any, revoke: bool) -> None:
+        assert isinstance(ch, _HistoryWorld) and revoke
+
+    async def no_worker_sources(restored: Any, *, apply: bool, ch: Any, say: Any) -> None:
+        assert restored == "clickhouse" and isinstance(ch, _HistoryWorld)
 
     monkeypatch.setattr(connected_restore, "restore_all", no_accounts)
+    monkeypatch.setattr(worker_restore, "restore_all", no_worker_sources)
 
 
 async def test_reconcile_invalidates_every_historical_crawl_approval_before_publication(
@@ -325,7 +333,10 @@ async def test_reconcile_invalidates_every_historical_crawl_approval_before_publ
         published.append(True)
 
     _participants(monkeypatch, before_publish)
-    assert await cli_restore.reconcile("clickhouse", datetime.now(UTC), apply=True, ch=world) == 0
+    assert (
+        await cli_restore.reconcile("clickhouse", datetime.now(UTC), apply=True, ch=world, steps=[])
+        == 0
+    )
     assert published == [True, True]
     assert world.sources[3] == shared
     # The restore's own retirement rows hold no key, selection or registrant; the
@@ -343,7 +354,10 @@ async def test_ignored_history_invalidation_cannot_report_restored_publication_s
     world.ignore_mutation = True
     published = []
     _participants(monkeypatch, lambda: published.append(True))
-    assert await cli_restore.reconcile("clickhouse", datetime.now(UTC), apply=True, ch=world) == 1
+    assert (
+        await cli_restore.reconcile("clickhouse", datetime.now(UTC), apply=True, ch=world, steps=[])
+        == 1
+    )
     assert world.executed and world.retirements and not published
     assert any(r["approval_enc"] for r in world._crawl_rows("org"))
 

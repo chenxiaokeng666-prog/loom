@@ -125,8 +125,11 @@ def test_dependency_metadata_accepts_only_the_actual_python_version(tmp_path):
         path = environment / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("fixture codec bytes")
-    (environment / fixture.CODEC_FILES[1]).write_text('version = "1.9.0"\n')
-    (environment / fixture.CODEC_FILES[4]).write_text('__version__ = "0.32.0"\n')
+    versions = fixture.CODEC_VERSIONS
+    (environment / fixture.CODEC_FILES[1]).write_text(
+        f'version = "{versions["clickhouse-connect"]}"\n'
+    )
+    (environment / fixture.CODEC_FILES[4]).write_text(f'__version__ = "{versions["asyncpg"]}"\n')
     spec = {
         "root": str(tmp_path),
         "python": str(environment / "bin/python"),
@@ -469,8 +472,19 @@ def keeper_config_case(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_keeper_config_allows_creation_without_sql_server_setting(
-    keeper_config_case, monkeypatch
+@pytest.mark.parametrize(
+    ("role", "statement"),
+    [
+        ("ch_schema", "CREATE DATABASE `bench_schema` ENGINE=Atomic"),
+        ("pg_cell", """CREATE DATABASE "bench_cell" ENCODING 'UTF8' TEMPLATE template0"""),
+        (
+            "pg_directory",
+            """CREATE DATABASE "bench_directory" ENCODING 'UTF8' TEMPLATE template0""",
+        ),
+    ],
+)
+async def test_owned_stores_use_the_keeper_config_and_copy_template0(
+    keeper_config_case, monkeypatch, role, statement
 ):
     from contextlib import asynccontextmanager
 
@@ -484,6 +498,9 @@ async def test_keeper_config_allows_creation_without_sql_server_setting(
     class Postgres:
         async def fetchval(self, query, *args):
             return {
+                "SELECT EXISTS(SELECT FROM pg_database WHERE datname=$1)": False,
+                "SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname=$1": "UTF8",
+                "SELECT oid FROM pg_database WHERE datname=$1": 42,
                 "SELECT NOT pg_is_in_recovery()": True,
                 "SELECT pg_is_in_recovery()": True,
                 "SHOW server_version_num": "160000",
@@ -493,6 +510,9 @@ async def test_keeper_config_allows_creation_without_sql_server_setting(
                 "SELECT EXISTS(SELECT FROM pg_stat_replication WHERE state='streaming' "
                 "AND sync_state='sync' AND flush_lsn IS NOT NULL)": True,
             }[query]
+
+        async def execute(self, query):
+            commands.append(query)
 
         async def close(self, **kwargs):
             assert kwargs["timeout"] > 0
@@ -524,10 +544,14 @@ async def test_keeper_config_allows_creation_without_sql_server_setting(
     monkeypatch.setattr(asyncpg, "connect", connect)
     monkeypatch.setattr(native, "connections", connections)
     monkeypatch.setattr(native, "rows", rows)
-    instance.s["stores"]["pg_primary"] = {"shared_buffers_bytes": 128 * 1024**2}
+    instance.s["databases"].update(pg_cell="bench_cell", pg_directory="bench_directory")
+    instance.s["stores"]["pg_primary"] = {
+        "shared_buffers_bytes": 128 * 1024**2,
+        "container_id": "pg",
+    }
     instance.s["stores"]["pg_standby"] = {"shared_buffers_bytes": 128 * 1024**2}
-    await native.stores(instance.s, "ch_schema", instance.w / "created.json")
-    assert commands == ["CREATE DATABASE `bench_schema` ENGINE=Atomic"]
+    await native.stores(instance.s, role, instance.w / "created.json")
+    assert commands == [statement]
     assert len(calls) == 2 and calls[-1][0][-1] == "keeper_map_path_prefix"
     assert not any("keeper_map_path_prefix" in query for query in queries)
 
@@ -611,8 +635,11 @@ async def test_native_bootstrap_checks_persisted_independent_write_policy(
 
     native, instance, _, _, _ = keeper_config_case
     authority = {"authority": "postgres", "deployment_id": "deployment", "epoch": 1}
+    granted = [{"subject": "benchmark", "role": "admin"}]
     conn = SimpleNamespace(
-        fetchrow=AsyncMock(return_value=authority), fetchval=AsyncMock(return_value=0)
+        fetchrow=AsyncMock(return_value=authority),
+        fetchval=AsyncMock(return_value=0),
+        fetch=AsyncMock(return_value=granted),
     )
 
     @asynccontextmanager
@@ -628,8 +655,6 @@ async def test_native_bootstrap_checks_persisted_independent_write_policy(
             if "default_conflict_policy" in sql:
                 row["default_conflict_policy"] = policy
             return [row]
-        if ".namespace_grants " in sql:
-            return [{"subject": "benchmark", "role": "admin"}]
         raise AssertionError(sql)
 
     monkeypatch.setattr(native, "connections", connected)
@@ -642,6 +667,9 @@ async def test_native_bootstrap_checks_persisted_independent_write_policy(
     else:
         await native.proof(instance.s, output, bootstrap=True)
         assert native.read(output)["namespace_registered"] is True
+        sql, *args = conn.fetch.await_args.args
+        assert "FROM loom.namespace_grants WHERE" in sql
+        assert args == [instance.org, instance.namespace]
 
 
 @pytest.mark.parametrize("role", ["inspect", "keeper-prefix", "create", "private-role"])
@@ -987,22 +1015,6 @@ def test_independent_workload_reader_consumes_one_bounded_api_cost_sample(
             yield sample, b""
         if change == "duplicate":
             yield sample, b""
-        for index in range(5):
-            yield (
-                dict(
-                    kind="worker",
-                    arm=0,
-                    index=index,
-                    claimed=500,
-                    published=500,
-                    failed=0,
-                    expired_keys=0,
-                    expired_evidence=0,
-                    swept_settled=0,
-                    published_audits=0,
-                ),
-                b"",
-            )
         yield dict(kind="delivery_block", arm=0, elapsed_seconds=1.0, rows=2500, rps=2500.0), b""
         yield (
             dict(
@@ -1090,7 +1102,7 @@ def request_cost_api_case(keeper_config_case, tmp_path, monkeypatch):
         async def extract(request):
             return marker
 
-        async def read_body(op, request, request_id, auth):
+        async def parse_body(op, request, request_id):
             return marker
 
         async def authorize(op, response, call, payload):
@@ -1117,7 +1129,7 @@ def request_cost_api_case(keeper_config_case, tmp_path, monkeypatch):
         originals = dict(
             _begin_request=begin,
             _extract_auth=extract,
-            _read_body=read_body,
+            _parse_body=parse_body,
             _authorize=authorize,
             _bind_context_and_policy=policy,
             _stamp_admitted_tenant=stamp,
@@ -1156,7 +1168,7 @@ def request_cost_api_case(keeper_config_case, tmp_path, monkeypatch):
             if selected and mode == "phases":
                 assert http._begin_request(marker, marker, marker) == "request-id"
                 assert await http._extract_auth(marker) is marker
-                assert await http._read_body(marker, marker, marker, marker) is marker
+                assert await http._parse_body(marker, marker, marker) is marker
                 assert await http._authorize(marker, marker, marker, marker) is marker
                 assert (
                     await http._bind_context_and_policy(marker, marker, marker, marker, marker)
@@ -1385,3 +1397,14 @@ def test_request_cost_publication_is_numeric_bounded_and_fail_open(tmp_path, mon
         assert diagnostic == (
             {"schema": 1, "rows": rows} if mode == "valid" else {"schema": 1, "invalid": 1}
         )
+
+
+def test_the_codec_pins_match_the_lockfile():
+    """A lock bump of a pinned codec fails here, in its own PR, not in the nightly run."""
+    import tomllib
+
+    from scripts.gates.testsupport.cell_trigger import fixture
+
+    lock = tomllib.loads((Path(__file__).parents[2] / "uv.lock").read_text())
+    locked = {p["name"]: p["version"] for p in lock["package"]}
+    assert {name: locked[name] for name in fixture.CODEC_VERSIONS} == fixture.CODEC_VERSIONS

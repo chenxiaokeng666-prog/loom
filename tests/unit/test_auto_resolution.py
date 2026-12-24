@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from server.memory.app import auto_resolution as ar
+from tests.unit.memory_store import heads_from
 
 
 @pytest.fixture(autouse=True)
@@ -239,6 +240,7 @@ def _live(mid: str, key: str = "user_city") -> dict:
         "memory_key": key,
         "value": "v",
         "pinned": 0,
+        "tags": [],
     }
 
 
@@ -316,18 +318,25 @@ async def test_newest_wins_records_what_reached_the_table_when_the_write_fails(
     assert [m for ev in emitted for m in _ids(ev)] == recorded
 
 
+def _head(mid: str, status: str = "active") -> SimpleNamespace:
+    """A head as `heads_by_ids` reads it, with the columns a version write reads of it."""
+    return SimpleNamespace(
+        memory_id=mid,
+        memory_type="semantic",
+        status=status,
+        tombstoned_at=None,
+        tags=[],
+        pinned=False,
+        version=0,
+    )
+
+
 async def test_the_real_store_reports_what_its_insert_wrote_before_the_mirror_fails(
     monkeypatch,
 ) -> None:
     from server.memory.store import lifecycle
 
-    rows = {
-        "ok": SimpleNamespace(memory_id="ok", status="active", pinned=False, version=0),
-        "locked": SimpleNamespace(memory_id="locked", status="active", pinned=False, version=0),
-        "retired": SimpleNamespace(
-            memory_id="retired", status="superseded", pinned=False, version=0
-        ),
-    }
+    rows = {"ok": _head("ok"), "locked": _head("locked"), "retired": _head("retired", "superseded")}
     inserted: list = []
 
     async def get_by_id(mid, **kw):
@@ -341,7 +350,7 @@ async def test_the_real_store_reports_what_its_insert_wrote_before_the_mirror_fa
     async def mirror(*a, **k):
         raise RuntimeError("mirror down")
 
-    monkeypatch.setattr(lifecycle, "get_by_id", get_by_id)
+    monkeypatch.setattr(lifecycle, "heads_by_ids_for_write", heads_from(get_by_id))
     monkeypatch.setattr(lifecycle, "build_memory_version_row", _version_row)
     monkeypatch.setattr(lifecycle, "insert_memory_versions", insert)
     monkeypatch.setattr(lifecycle, "mirror_status_to_embeddings", mirror)
@@ -385,10 +394,7 @@ async def test_a_retirement_a_later_write_overtook_is_not_reported_or_mirrored(m
     # higher version: the head is still active and locked.
     from server.memory.store import lifecycle
 
-    rows = {
-        m: SimpleNamespace(memory_id=m, status="active", pinned=False, version=0)
-        for m in ("won", "lost")
-    }
+    rows = {m: _head(m) for m in ("won", "lost")}
     inserted: list = []
     mirrored: list = []
 
@@ -403,7 +409,7 @@ async def test_a_retirement_a_later_write_overtook_is_not_reported_or_mirrored(m
     async def mirror(batch, *, ch=None, **_):
         mirrored.extend(r["memory_id"] for r in batch)
 
-    monkeypatch.setattr(lifecycle, "get_by_id", get_by_id)
+    monkeypatch.setattr(lifecycle, "heads_by_ids_for_write", heads_from(get_by_id))
     monkeypatch.setattr(lifecycle, "build_memory_version_row", _version_row)
     monkeypatch.setattr(lifecycle, "insert_memory_versions", insert)
     monkeypatch.setattr(lifecycle, "mirror_status_to_embeddings", mirror)
@@ -430,7 +436,7 @@ async def test_the_real_store_reports_nothing_when_its_insert_fails(monkeypatch)
     async def insert(batch, *, ch=None, **callbacks):
         raise RuntimeError("insert down")
 
-    monkeypatch.setattr(lifecycle, "get_by_id", get_by_id)
+    monkeypatch.setattr(lifecycle, "heads_by_ids_for_write", heads_from(get_by_id))
     monkeypatch.setattr(lifecycle, "build_memory_version_row", lambda row, **o: dict(o))
     monkeypatch.setattr(lifecycle, "insert_memory_versions", insert)
     tracker = ar.RetirementTracker()
@@ -451,6 +457,8 @@ async def test_the_real_store_reports_nothing_when_its_insert_fails(monkeypatch)
 
 class _Input:
     org, namespace, agent = "o", "ns", "a"
+    # One entry with no trace: not an import's batch.
+    entries = (SimpleNamespace(source_trace=""),)
 
 
 async def test_intra_batch_newest_wins_records_the_earlier_row(emitted) -> None:
@@ -579,9 +587,7 @@ async def test_a_bulk_mark_with_no_live_peer_left_answers_clear(monkeypatch) -> 
 async def _restatement_reinforces(monkeypatch, state: Any, verdict: Any) -> list[str]:
     """Entry 0 writes `state`'s key with value sha "s2" (its verdict `verdict`); entry 1
     says s2 again. Returns the ids the write reinforced."""
-    from types import SimpleNamespace as NS
-
-    from server.memory.api.models_bulk import _BulkSetResult
+    from server.memory.api.models_bulk import _BulkSetEntry, _BulkSetResult
     from server.memory.app import bulk_set
     from server.memory.app.bulk_rows import _bulk_skip_gate, _keep_row, _row_id
     from server.memory.store import usage
@@ -592,12 +598,19 @@ async def _restatement_reinforces(monkeypatch, state: Any, verdict: Any) -> list
         reinforced.append(kw["memory_id"])
 
     monkeypatch.setattr(usage, "record_usage_event", record)
-    row = {"memory_key": "k", "content_sha256": "s2", "pinned": False}
-    row["memory_id"] = _row_id(state, "k")
+    row = {
+        "memory_key": "k",
+        "memory_id": _row_id(state, "k"),
+        "session_id": "s",
+        "content_sha256": "s2",
+        "pinned": False,
+        "tags": [],
+    }
     result = _BulkSetResult(memory_key="k", version=1, memory_id=row["memory_id"])
-    _keep_row(state, row, NS(memory_key="k"), result, own_level="", base_tags=[])
-    assert _bulk_skip_gate(NS(memory_key="k"), "s2", state, {})
-    plan = bulk_set._apply_verdicts(state, [], {0: verdict})
+    entry = _BulkSetEntry(memory_key="k", value="v")
+    _keep_row(state, row, entry, result, own_level="", base_tags=[])
+    assert _bulk_skip_gate(entry, "s2", state, {})
+    plan = await bulk_set._apply_verdicts(None, state, [], {0: verdict})
     await bulk_set._bulk_settle_verdicts(None, _Input(), state, plan)
     return reinforced
 
@@ -746,9 +759,7 @@ async def _value_updates(
     the store runs it; the re-read cannot confirm the `unconfirmed` ones."""
     from server.memory import store
     from server.memory.app import value_updates as vu
-    from server.settings import settings
 
-    monkeypatch.setattr(settings, "memory_write_candidate_batch", 0)
     olds = list(older) + ["gone"]
 
     async def peers(*a, **k):
@@ -756,7 +767,12 @@ async def _value_updates(
 
     def links(new_id, new_key, *a, **k):
         i = int(new_id[1:])
-        return [vu.UpdateLink(olds[i], new_id, f"old_{new_key}", new_key, 0.9)]
+        stored = SimpleNamespace(value=older.get(olds[i], {}).get("value", "v"))
+        return [
+            vu.UpdateLink(
+                olds[i], new_id, f"old_{new_key}", new_key, 0.9, store.stored_value_text(stored)
+            )
+        ]
 
     wrote: list[str] = []
 
@@ -795,7 +811,7 @@ async def _value_updates(
         if on_unconfirmed is not None and unconfirmed:
             await on_unconfirmed([r for r in written if r["memory_id"] in unconfirmed])
 
-    monkeypatch.setattr(vu, "_peers_joined", peers)
+    monkeypatch.setattr(vu, "_peers_codes_first", peers)
     monkeypatch.setattr(vu, "decide_links", links)
     monkeypatch.setattr(store, "write_versions_by_ids", write)
     rows = [
@@ -895,10 +911,7 @@ async def test_an_unconfirmed_retirement_is_left_for_the_reconcile(monkeypatch) 
     # result counts it; the record marks it, and the reconcile mirrors the head later.
     from server.memory.store import lifecycle
 
-    rows = {
-        m: SimpleNamespace(memory_id=m, status="active", pinned=False, version=0)
-        for m in ("a", "b")
-    }
+    rows = {m: _head(m) for m in ("a", "b")}
     inserted: list = []
     mirrored: list = []
 
@@ -930,7 +943,7 @@ async def test_an_unconfirmed_retirement_is_left_for_the_reconcile(monkeypatch) 
             cols = ("namespace", "agent", "user_id", "session_id", "memory_key")
             return [{**dict(zip(cols, k, strict=True)), "version": 1} for k in params["keys"]]
 
-    monkeypatch.setattr(lifecycle, "get_by_id", get_by_id)
+    monkeypatch.setattr(lifecycle, "heads_by_ids_for_write", heads_from(get_by_id))
     monkeypatch.setattr(lifecycle, "build_memory_version_row", _version_row)
     monkeypatch.setattr(lifecycle, "insert_memory_versions", insert)
     monkeypatch.setattr(lifecycle, "mirror_status_to_embeddings", mirror)
@@ -996,7 +1009,7 @@ async def _marks(
                 n += 1
         return n
 
-    monkeypatch.setattr(memory_repo, "get_by_id", get_by_id)
+    monkeypatch.setattr(memory_repo, "heads_by_ids", heads_from(get_by_id))
     monkeypatch.setattr(memory_repo, "write_versions_by_ids", write)
     await mark_peers_conflicted(org="o", namespace="ns", new_memory_id="n1", peer_ids=list(peers))
     return wrote
@@ -1043,6 +1056,7 @@ async def test_a_deferred_mark_with_every_peer_retired_says_if_the_row_moved(
         raise AssertionError("nothing is written")
 
     monkeypatch.setattr(memory_repo, "get_by_id", get_by_id)
+    monkeypatch.setattr(memory_repo, "heads_by_ids", heads_from(get_by_id))
     monkeypatch.setattr(memory_repo, "write_versions_by_ids", write)
     landed = await mark_peers_conflicted(
         org="o", namespace="ns", new_memory_id="n1", peer_ids=["q"], expected_sha256="judged"
@@ -1349,6 +1363,10 @@ async def test_each_retired_entry_is_one_row_with_typed_fields(audit_read) -> No
         "judge_confidence": 0.97,
         "judge_model": "m",
         "judge_prompt_version": "v3",
+        "applied_policy": "",
+        "winner_capture_origin": "",
+        "retired_capture_origin": "",
+        "detail": "",
     }
     assert second.unconfirmed is True and second.judge_confidence is None
     assert out.next_cursor is None

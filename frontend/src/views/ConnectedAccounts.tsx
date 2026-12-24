@@ -9,6 +9,8 @@ import {
   type ConnectionEntry,
   type ConnectionKind,
 } from "../api/connections";
+import { aliasConfirmTicket, listMyAliases, type AliasOrigin, type PersonAlias } from "../api/aliases";
+import { listDelegations, revokeDelegation, type DelegationRow } from "../api/delegation";
 import { confirmAction } from "../components/ConfirmDialog";
 import { toast, toastError } from "../components/Toast";
 import { Loading, PageHeader } from "../components/ui";
@@ -18,10 +20,14 @@ import { SectionHeading } from "../components/ui/SectionHeading";
 import { Unavailable } from "../components/ui/Unavailable";
 import { PageContainer } from "../layout/PageContainer";
 import { useAbortableEffect, useMounted } from "../lib/hooks";
+import { goToAliasProof } from "../lib/aliasProof";
+import { isOpAbsent } from "../lib/opAbsent";
 import { goToConnectionConsent } from "../lib/navigation";
 import { urlParam, useStore } from "../lib/state";
 import { PROVIDER_LABELS } from "../lib/connections";
-import { canCallOwnConnections } from "../lib/ownConnections";
+import { canCallOwnConnections, isOwnPerson } from "../lib/ownConnections";
+import { utcDate } from "../lib/format";
+import { isAuthDisabled } from "../api";
 
 export function ConnectedAccounts() {
   const whoami = useStore((s) => s.whoami);
@@ -29,7 +35,8 @@ export function ConnectedAccounts() {
   const authed = useStore((s) => s.authed);
   const expired = useStore((s) => s.sessionExpired);
   const setView = useStore((s) => s.setView);
-  const available = authed && !expired && canCallOwnConnections(whoami) && whoami?.org === org;
+  const person = authed && !expired && isOwnPerson(whoami) && whoami?.org === org;
+  const available = person && canCallOwnConnections(whoami);
 
   return (
     <PageContainer>
@@ -45,11 +52,19 @@ export function ConnectedAccounts() {
         Connect your own account to use it with document sources. These connections belong to you in this organization.
       </p>
       {available && whoami?.subject ? (
-        <OwnConnections key={JSON.stringify([org, whoami.subject])} org={org} subject={whoami.subject} />
+        <>
+          <OwnConnections key={JSON.stringify([org, whoami.subject])} org={org} subject={whoami.subject} />
+          <BotsThatReadAsYou key={JSON.stringify(["bots", org, whoami.subject])} org={org} subject={whoami.subject} />
+        </>
       ) : (
         <p role="status" className="text-sm text-text-muted">
-          Sign in with a personal account to manage connected accounts.
+          {isAuthDisabled()
+            ? "Sign-in is off on this server. Connected accounts need it (LOOM_AUTH_REQUIRED=true and an identity provider other than single-user)."
+            : "Sign in with a personal account to manage connected accounts."}
         </p>
+      )}
+      {person && whoami?.subject && (
+        <OwnAliases key={JSON.stringify(["aliases", org, whoami.subject])} org={org} subject={whoami.subject} />
       )}
     </PageContainer>
   );
@@ -248,6 +263,312 @@ function OwnConnections({ org, subject }: { org: string; subject: string }) {
               </li>
             );
           })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+/** A listed consent, with whether its page could read the last uses. */
+type ShownDelegation = DelegationRow & { lastUseUnread: boolean };
+
+function lastUse(row: ShownDelegation): string {
+  if (row.lastUseUnread) return "last use unknown";
+  return row.last_used_at ? `last used ${utcDate(row.last_used_at)}` : "not in 30 days";
+}
+
+/** Whom the bot reads for the person, in the consent page's words: within the person's own
+ *  reach with no audience, else only what one of the named audiences may also read. */
+function readsFor(names: string[]): string {
+  if (!names.length) return "Reads what you can read, within the bot's own access";
+  const who = names.length === 1 ? names[0] : `${names.slice(0, -1).join(", ")} or ${names[names.length - 1]}`;
+  return `Reads for you only what ${who} may also read`;
+}
+
+/** The rows a page lists, one per consent, with a person's opt-out shown once per bot: it
+ *  covers every group consent of the bot, so the first of them stands for the rest. */
+function oneOptOutPerBot(rows: DelegationRow[]): DelegationRow[] {
+  const opted = new Set<string>();
+  return rows.filter((row) => {
+    if (row.kind !== "admin_group" || !row.opted_out) return true;
+    if (opted.has(row.bot)) return false;
+    opted.add(row.bot);
+    return true;
+  });
+}
+
+/** The consents the person gave bots to read as them, and Revoke; and the org admin's group
+ *  consents that hold them, and Opt out, which stops the bot reading as them through any
+ *  group. A renewal starts from the bot's own link, so nothing here renews. */
+function BotsThatReadAsYou({ org, subject }: { org: string; subject: string }) {
+  const mounted = useMounted();
+  const actions = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    actions.current = controller;
+    return () => controller.abort();
+  }, []);
+  const [rows, setRows] = useState<ShownDelegation[] | null>(null);
+  const [cursor, setCursor] = useState("");
+  const [error, setError] = useState<unknown>(null);
+  const [reload, setReload] = useState(0);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const shown = (page: { delegations: DelegationRow[]; last_use_unread: boolean }) =>
+    oneOptOutPerBot(page.delegations).map((row) => ({ ...row, lastUseUnread: page.last_use_unread }));
+
+  useAbortableEffect(
+    async (signal, live) => {
+      setError(null);
+      try {
+        const page = await listDelegations({ org, scope: "own" }, { signal });
+        if (!live()) return;
+        setRows(shown(page));
+        setCursor(page.next_cursor);
+      } catch (e) {
+        if (live()) setError(e);
+      }
+    },
+    [org, subject, reload],
+  );
+
+  const showMore = async () => {
+    if (!cursor || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const page = await listDelegations({ org, scope: "own", cursor }, { signal: actions.current?.signal });
+      if (!mounted.current) return;
+      setRows((current) => [...(current ?? []), ...shown(page)]);
+      setCursor(page.next_cursor);
+    } catch (e) {
+      if (mounted.current) toastError("Couldn't load more bots", e);
+    } finally {
+      if (mounted.current) setLoadingMore(false);
+    }
+  };
+
+  const revoke = async (row: ShownDelegation) => {
+    if (busy !== null) return;
+    setBusy(row.consent_id);
+    const group = row.kind === "admin_group";
+    try {
+      const confirmed = await confirmAction(
+        group
+          ? {
+              title: `Opt out of ${row.bot}?`,
+              message:
+                "It will stop reading as you through any group. To let it read as you again, approve it when it asks.",
+              confirmLabel: "Opt out",
+              danger: true,
+            }
+          : {
+              title: `Stop ${row.bot} reading as you?`,
+              message: "Its next request with this consent is refused.",
+              confirmLabel: "Revoke",
+              danger: true,
+            },
+      );
+      if (!confirmed || !mounted.current) return;
+      const result = await revokeDelegation({ org, consentId: row.consent_id }, { signal: actions.current?.signal });
+      if (!mounted.current) return;
+      toast(
+        result.opted_out
+          ? `${row.bot} no longer reads as you through a group; its next request is refused within ${result.effective_within_s} seconds`
+          : result.revoked
+            ? `${row.bot} no longer reads as you; its next request is refused within ${result.effective_within_s} seconds`
+            : `${row.bot} was already stopped`,
+        "ok",
+      );
+      setReload((n) => n + 1);
+    } catch (e) {
+      if (mounted.current) toastError("Couldn't revoke", e);
+    } finally {
+      if (mounted.current) setBusy(null);
+    }
+  };
+
+  return (
+    <section aria-labelledby="bots-reading-as-you" className="mt-8">
+      <SectionHeading id="bots-reading-as-you" label="Bots that read as you" level={2} />
+      {!!error && <ListState kind="error" things="bots" error={error} onRetry={() => setReload((n) => n + 1)} />}
+      {!error && rows === null && <Loading label="Loading bots that read as you" />}
+      {!error && rows?.length === 0 && (
+        <ListState
+          kind="empty"
+          icon="user"
+          title="No bot reads as you."
+          description="A bot asks first, on an authorization page."
+        />
+      )}
+      {!error && !!rows?.length && (
+        <>
+          <ul className="divide-y divide-border">
+            {rows.map((row) =>
+              row.kind === "admin_group" ? (
+                <GroupConsentRow key={row.consent_id} row={row} busy={busy} onOptOut={() => void revoke(row)} />
+              ) : (
+                <li key={row.consent_id} className="flex flex-wrap items-center gap-3 py-3">
+                  <div className="min-w-0 flex-1 basis-40">
+                    <p className="m-0 break-all text-sm font-semibold">{row.bot}</p>
+                    <p className="m-0 break-all text-sm text-text-muted">Reads {row.namespaces.join(", ")}</p>
+                    <p className="m-0 break-all text-sm text-text-muted">{readsFor(row.audience_names ?? [])}</p>
+                    <p className="m-0 text-sm text-text-muted">{lastUse(row)}</p>
+                    <Badge
+                      text={
+                        row.renewable
+                          ? `Expires ${utcDate(row.expires_at)}; the bot asks you again before then`
+                          : `Expires ${utcDate(row.expires_at)}`
+                      }
+                      state="neutral"
+                      size="sm"
+                    />
+                  </div>
+                  <BusyButton
+                    type="danger"
+                    htmlType="button"
+                    busy={busy === row.consent_id}
+                    disabled={busy !== null}
+                    aria-label={`Revoke ${row.bot}`}
+                    onClick={() => void revoke(row)}
+                  >
+                    Revoke
+                  </BusyButton>
+                </li>
+              ),
+            )}
+          </ul>
+          {!!cursor && (
+            <BusyButton type="secondary" htmlType="button" busy={loadingMore} onClick={() => void showMore()}>
+              Show more
+            </BusyButton>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+/** An org admin's group consent that holds the person: what the bot reads as them through
+ *  the group, and Opt out; once they opted out, that alone. */
+function GroupConsentRow({ row, busy, onOptOut }: { row: ShownDelegation; busy: string | null; onOptOut: () => void }) {
+  return (
+    <li className="flex flex-wrap items-center gap-3 py-3">
+      <div className="min-w-0 flex-1 basis-40">
+        <p className="m-0 break-all text-sm font-semibold">{row.bot}</p>
+        {row.opted_out ? (
+          <p className="m-0 break-all text-sm text-text-muted">
+            You opted out of {row.bot} reading as you through a group
+          </p>
+        ) : (
+          <>
+            <p className="m-0 break-all text-sm text-text-muted">
+              {row.bot} reads as you through your group {row.group}, until {utcDate(row.expires_at)}
+            </p>
+            <p className="m-0 break-all text-sm text-text-muted">Reads {row.namespaces.join(", ")}</p>
+          </>
+        )}
+      </div>
+      {!row.opted_out && (
+        <BusyButton
+          type="danger"
+          htmlType="button"
+          busy={busy === row.consent_id}
+          disabled={busy !== null}
+          aria-label={`Opt out of ${row.bot}`}
+          onClick={onOptOut}
+        >
+          Opt out
+        </BusyButton>
+      )}
+    </li>
+  );
+}
+
+const ORIGIN_LABELS: Record<AliasOrigin, string> = {
+  directory: "from your directory",
+  admin: "entered by an admin",
+};
+
+/** The caller's own email aliases. A pending one admits nothing until the person confirms it
+ *  by signing in with it at the identity provider: Confirm asks for a ticket and posts it to
+ *  the server's proof page, which leaves for the provider. */
+function OwnAliases({ org, subject }: { org: string; subject: string }) {
+  const [aliases, setAliases] = useState<PersonAlias[] | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  const [reload, setReload] = useState(0);
+  const [busy, setBusy] = useState<string | null>(null);
+
+  useAbortableEffect(
+    async (signal, live) => {
+      setError(null);
+      try {
+        const result = await listMyAliases({ signal });
+        if (live()) setAliases(result.aliases);
+      } catch (e) {
+        if (!live()) return;
+        // A replica a release behind serves no alias list, and no alias is written until
+        // every replica reads them: the person holds none yet.
+        if (isOpAbsent(e)) setAliases([]);
+        else setError(e);
+      }
+    },
+    [org, subject, reload],
+  );
+
+  const confirm = async (alias: PersonAlias) => {
+    if (busy !== null) return;
+    setBusy(alias.alias_id);
+    try {
+      const { ticket } = await aliasConfirmTicket(org, alias.alias_id);
+      goToAliasProof(ticket);
+    } catch (e) {
+      toastError("Couldn't start the confirmation", e);
+      setBusy(null);
+    }
+  };
+
+  return (
+    <section aria-labelledby="email-aliases" className="mt-8">
+      <SectionHeading id="email-aliases" label="Your email aliases" level={2} />
+      <p className="max-w-2xl text-sm text-text-muted mb-3">
+        Other addresses of yours that an admin or your directory added. Once you confirm one, a document shared with
+        that address is shared with you.
+      </p>
+      {!!error && (
+        <ListState kind="error" things="email aliases" error={error} onRetry={() => setReload((n) => n + 1)} />
+      )}
+      {!error && aliases === null && <Loading label="Loading email aliases" />}
+      {!error && aliases?.length === 0 && <p className="text-sm text-text-muted">You have no email aliases.</p>}
+      {!error && !!aliases?.length && (
+        <ul className="divide-y divide-border">
+          {aliases.map((alias) => (
+            <li key={alias.alias_id} className="flex flex-wrap items-center gap-3 py-3">
+              <div className="min-w-0 flex-1 basis-40">
+                <p className="m-0 break-all text-sm">{alias.address}</p>
+                <Badge
+                  text={alias.state === "verified" ? "Confirmed" : "Waiting for you to confirm"}
+                  state={alias.state === "verified" ? "success" : "neutral"}
+                  size="sm"
+                />
+                <p className="m-0 mt-1 text-sm text-text-muted">{ORIGIN_LABELS[alias.origin]}</p>
+              </div>
+              {alias.state === "pending" && (
+                <div className="flex flex-col items-end gap-1">
+                  <Button
+                    type="secondary"
+                    htmlType="button"
+                    disabled={busy !== null}
+                    loading={busy === alias.alias_id}
+                    aria-label={`Confirm ${alias.address}`}
+                    onClick={() => void confirm(alias)}
+                  >
+                    Confirm
+                  </Button>
+                  <p className="m-0 text-sm text-text-muted">Sign in with this address as its own account</p>
+                </div>
+              )}
+            </li>
+          ))}
         </ul>
       )}
     </section>

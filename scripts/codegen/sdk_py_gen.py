@@ -4,11 +4,12 @@ response TypedDicts of the Python SDK — from the server's registry
 
 The Python SDK stays dict-in / dict-out. What this adds is
 the *names*: `OpName` (a Literal of every served op), `OPS` (idempotency,
-role, maturity, latency budget per op) and one TypedDict per input and
-output model, so an editor completes `agent.call("memory.search", …)` and a
-type checker sees the field names without the SDK growing a typed model
-layer it would have to keep in step by hand. The dicts are `total=False`
-with `Required[...]` on the fields the server requires.
+role, maturity, latency budget, audit, read-only and client timeout per op)
+and one TypedDict per input and output model, so an editor completes
+`agent.call("memory.search", …)` and a type checker sees the field names
+without the SDK growing a typed model layer it would have to keep in step by
+hand. The dicts are `total=False` with `Required[...]` on the fields the server
+requires.
 
     python scripts/codegen/sdk_py_gen.py           # write the file
     python scripts/codegen/sdk_py_gen.py --check   # exit 1 when the file is stale (CI)
@@ -31,10 +32,19 @@ if str(ROOT) not in sys.path:  # run as a file
 from scripts.codegen.common import (  # noqa: E402
     GeneratedFile,
     OpFacts,
+    applied_fields,
     generator_main,
     ident,
+    loom_op_help,
+    mcp_agent_aliases,
+    mcp_agent_max_chars,
+    mcp_tool_ops,
+    no_default_namespace_ops,
     pascal,
+    past_time_ops,
+    reply_chars_max,
     ruff_format,
+    toolset_max_chars,
 )
 
 COMMAND = "python scripts/codegen/sdk_py_gen.py"
@@ -113,8 +123,10 @@ class Emitter:
     ) -> str:
         props = schema.get("properties") or {}
         required = set(schema.get("required") or []) - optional
-        if not props:
-            addl = schema.get("additionalProperties")
+        addl = schema.get("additionalProperties")
+        # An explicit unconstrained extra-key schema is a dictionary. Python's
+        # supported TypedDict cannot allow unlisted keys in typed access.
+        if not props or addl == {}:
             inner = self.render(addl) if isinstance(addl, dict) else "Any"
             return f"{name} = dict[str, {inner}]"
         if any(not k.isidentifier() or keyword.iskeyword(k) for k in props):
@@ -238,8 +250,17 @@ def build() -> str:
         "from typing import Any, Literal, NotRequired, Optional, Required, TypedDict, Union",
         "",
         "__all__ = [",
+        '    "APPLIED_FIELDS",',
+        '    "LOOM_OP_HELP",',
+        '    "MCP_AGENT_ALIASES",',
+        '    "MCP_AGENT_MAX_CHARS",',
+        '    "MCP_TOOL_OPS",',
+        '    "NO_DEFAULT_NAMESPACE_OPS",',
         '    "OPS",',
         '    "OP_NAMES",',
+        '    "PAST_TIME_OPS",',
+        '    "REPLY_CHARS_MAX",',
+        '    "TOOLSET_MAX_CHARS",',
         '    "OpName",',
         '    "OpSpec",',
         '    "spec",',
@@ -260,6 +281,17 @@ def build() -> str:
         "    budget_p99_ms: int",
         "    audit: bool",
         "    read_only: bool",
+        "    # How long, in seconds, a client waits for the op's answer while the caller",
+        "    # set no timeout (`Operation.client_timeout_s`); 0 keeps the transport's default.",
+        "    client_timeout_s: int = 0",
+        "    # The op's `agent` defaults to every agent's rows (\"*\"): `Agent.call` sends",
+        '    # "*" there, not its own name, unless the caller names an agent.',
+        "    every_agent: bool = False",
+        "    # The op's contract number (`Operation.contract`); 0 while its schema is not pinned.",
+        "    contract: int = 0",
+        "    # False: the server keeps no answer of a keyed call (`Operation.replays`), so a",
+        "    # resend under the same key runs the op again. A read-only op keeps none either.",
+        "    replays: bool = True",
         "",
         "",
         "OpName = Literal[",
@@ -280,10 +312,76 @@ def build() -> str:
             f"    {json.dumps(f.name)}: OpSpec({json.dumps(f.name)}, "
             f"{json.dumps(in_name)}, {json.dumps(body_name)}, "
             f"{json.dumps(out_name)}, {f.idempotent}, {json.dumps(f.role)}, "
-            f"{json.dumps(f.maturity)}, {f.budget_p99_ms}, {f.audit}, {f.read_only}),"
+            f"{json.dumps(f.maturity)}, {f.budget_p99_ms}, {f.audit}, {f.read_only}"
+            + (f", client_timeout_s={f.client_timeout_s}" if f.client_timeout_s else "")
+            + (", every_agent=True" if f.every_agent else "")
+            + (f", contract={f.contract}" if f.contract else "")
+            + ("" if f.replays else ", replays=False")
+            + "),"
         )
     out += [
         "}",
+        "",
+        "",
+        "# Each op whose answer carries the coverage block: the request fields that ask it",
+        "# for another time, and the answer field that holds the block. A request that",
+        "# sent one of the fields and got no block was not answered for that time.",
+        "PAST_TIME_OPS: dict[str, tuple[tuple[str, ...], str]] = {",
+        *[
+            f"    {json.dumps(name)}: (({', '.join(json.dumps(f) for f in fields)},), "
+            f"{json.dumps(block)}),"
+            for name, (fields, block) in past_time_ops().items()
+        ],
+        "}",
+        "",
+        "",
+        "# Each op whose request fields a client checks were applied: per field, the answer",
+        "# field only a server that applied it sends ('': only `ignored_args` tells). A field",
+        "# of each `entries` item is written `entries[].<name>`.",
+        "APPLIED_FIELDS: dict[str, dict[str, str]] = {",
+        *[
+            f"    {json.dumps(name)}: {json.dumps(fields)},"
+            for name, fields in applied_fields().items()
+        ],
+        "}",
+        "",
+        "",
+        "# Each tool an MCP listing may carry, with the op it calls (`loom_op` names its op",
+        "# per call).",
+        "MCP_TOOL_OPS: dict[str, str] = {",
+        *[f"    {json.dumps(tool)}: {json.dumps(op)}," for tool, op in mcp_tool_ops().items()],
+        "}",
+        "",
+        "# The `op` values a `loom_op` call reads as a help call, which runs no op.",
+        "LOOM_OP_HELP: frozenset[str] = frozenset(",
+        f"    {{{', '.join(json.dumps(name) for name in loom_op_help())}}}",
+        ")",
+        "",
+        "# The ops an MCP call that names no namespace is given none for: a code op's comes",
+        "# from the connection's code scope, a tracker op names its index, and a search reads",
+        "# the caller's home and own namespaces.",
+        "NO_DEFAULT_NAMESPACE_OPS: frozenset[str] = frozenset(",
+        "    {",
+        *[f"        {json.dumps(name)}," for name in no_default_namespace_ops()],
+        "    }",
+        ")",
+        "",
+        "# The MCP client names the server takes as another agent id, with that id.",
+        "MCP_AGENT_ALIASES: dict[str, str] = {",
+        *[
+            f"    {json.dumps(name)}: {json.dumps(agent)},"
+            for name, agent in mcp_agent_aliases().items()
+        ],
+        "}",
+        "",
+        "# The longest agent id the server makes of an MCP client name.",
+        f"MCP_AGENT_MAX_CHARS = {mcp_agent_max_chars()}",
+        "",
+        "# The largest `reply_chars` a call or an MCP connection may send.",
+        f"REPLY_CHARS_MAX = {reply_chars_max():_}",
+        "",
+        "# The longest toolset value a token mint takes.",
+        f"TOOLSET_MAX_CHARS = {toolset_max_chars()}",
         "",
         "",
         "def spec(name: str) -> Optional[OpSpec]:",

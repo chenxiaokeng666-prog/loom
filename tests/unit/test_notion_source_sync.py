@@ -10,18 +10,28 @@ import asyncio
 import contextlib
 import json
 from collections.abc import AsyncIterator, Awaitable
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 import pytest
 
-from server.clients import notion
+from server.clients import notion, upstream_draw
 from server.code.app.index import repo_registry
-from server.core import leases
+from server.core import gcra, leases
 from server.core.hashing import sha256_text
 from server.core.secrets_at_rest import seal
-from server.knowledge.app import source_probes, source_sync, source_sync_notion, writes
+from server.core.upstream_budget import BudgetKey
+from server.knowledge.app import (
+    catalog_tags,
+    discussion_writes,
+    source_draw,
+    source_probes,
+    source_sync,
+    source_sync_notion,
+    writes,
+)
 from server.knowledge.domain import convert
 from server.knowledge.domain.sources import (
     SYNC_WORKER_ACTOR,
@@ -29,11 +39,12 @@ from server.knowledge.domain.sources import (
     items_from_config,
     parse_config,
 )
-from server.knowledge.store import documents
+from server.knowledge.store import discussion_turns, documents
 from server.memory.domain.provenance import pipeline_actor_var
 from server.observability import audit
 from server.settings import settings
-from tests.unit.clock_fake import ManualClock
+from tests.unit.source_claims_fake import claims as claims  # the fixture
+from tests.unit.upstream_budget_fake import FakeBudgets
 
 ORG, NS = "acme", "code-acme-app"
 TOKEN = "ntn_integration_token_for_tests"
@@ -46,25 +57,6 @@ CHILD = "99999999-9999-4999-8999-999999999999"
 GRANDCHILD = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 # A block that holds children (a toggle) inside a page.
 TOGGLE = "abababab-abab-4bab-8bab-abababababab"
-
-
-@pytest.fixture(autouse=True)
-def _unpaced(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(notion, "PAGE_PACE_S", 0.0)
-
-
-def _paced(monkeypatch: pytest.MonkeyPatch) -> ManualClock:
-    """The pacer at the store's real pace on a manual clock: a sleep is recorded and
-    moves the clock, and nothing waits."""
-    clock = ManualClock(t=1000.0)
-
-    async def _sleep(seconds: float) -> None:
-        clock.sleep(seconds)
-
-    monkeypatch.setattr(notion, "PAGE_PACE_S", 0.35)
-    monkeypatch.setattr(notion.time, "monotonic", clock.monotonic)
-    monkeypatch.setattr(notion.asyncio, "sleep", _sleep)
-    return clock
 
 
 def _rt(text: str, **marks: Any) -> list[dict[str, Any]]:
@@ -122,10 +114,14 @@ class _Store:
     async def inactive_namespaces(self, pairs: list[tuple[str, str]]) -> set[tuple[str, str]]:
         return set()
 
-    async def read_states(self, org: str, ns: str, names: list[str]) -> dict[str, Any]:
+    async def read_states(
+        self, org: str, ns: str, names: dict[str, str], **_: Any
+    ) -> dict[str, Any]:
         return {n: self.states[n] for n in names if n in self.states}
 
-    async def write_state(self, org: str, ns: str, name: str, *, state_value: str, detail: Any):
+    async def write_state(
+        self, org: str, ns: str, name: str, *, source_id: str, state_value: str, detail: Any
+    ):
         self.states[name] = {"state_value": state_value, "detail": json.dumps(detail)}
 
     async def get_source(self, org: str, ns: str, name: str) -> KnowledgeSource | None:
@@ -141,10 +137,23 @@ class _Store:
                 "source_revision": d["metadata"]["source_revision"],
                 "read_at": d["metadata"].get("read_at", ""),
                 "text_sha256": d["metadata"].get("text_sha256", ""),
+                "revision": "1",
             }
             for uri, d in self.docs.items()
             if d["actor"] == SYNC_WORKER_ACTOR and tag in d["tags"]
         ]
+
+    async def every_copy(
+        self, org: str, ns: str, tag: str, *, pictures: bool = False
+    ) -> list[dict[str, str]]:
+        copies = await self.source_revisions(org, ns, tag, searchable_only=False)
+        return [{**d, "searchable": "1", "access_json": ""} for d in copies]
+
+    async def mapped_among(
+        self, org: str, ns: str, keys: list[tuple[str, int]], **_: Any
+    ) -> set[tuple[str, int]]:
+        """The keys whose copy was written with its turn map."""
+        return {k for k in keys if (d := self.docs.get(k[0])) and d.get("turn_map") is not None}
 
     def answer(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -197,7 +206,7 @@ def _source(**kw: Any) -> KnowledgeSource:
 def world(monkeypatch: pytest.MonkeyPatch) -> _Store:
     w = _Store()
     monkeypatch.setattr(settings, "jwt_secret", "unit-test-root-secret")
-    monkeypatch.setattr(settings, "knowledge_source_sync_documents_per_pass", 40)
+    monkeypatch.setattr(settings, "knowledge_source_sync_documents_per_turn", 40)
     for name in (
         "all_active_sources",
         "pending_delete_sources",
@@ -206,14 +215,16 @@ def world(monkeypatch: pytest.MonkeyPatch) -> _Store:
         "write_state",
         "get_source",
         "source_revisions",
+        "every_copy",
     ):
         monkeypatch.setattr(source_sync.store, name, getattr(w, name))
+    monkeypatch.setattr(discussion_turns, "mapped_among", w.mapped_among)
 
     async def _registry(**kw: Any) -> list[Any]:
         return []
 
     monkeypatch.setattr(repo_registry, "refresh_db_repos", _registry)
-    monkeypatch.setattr(source_sync, "_repo_tag", lambda src: "repo:abc")
+    monkeypatch.setattr(catalog_tags, "trunk_repo_tag", lambda src: "repo:abc")
 
     @contextlib.asynccontextmanager
     async def _held(name: str, **kw: Any) -> AsyncIterator[bool]:
@@ -243,18 +254,25 @@ def world(monkeypatch: pytest.MonkeyPatch) -> _Store:
 
     monkeypatch.setattr(documents, "get_one", _get_one)
 
-    async def _upsert(inp: Any, **_: Any) -> Any:
+    async def _upsert(inp: Any, *, turn_map: Any = None, **_: Any) -> Any:
         w.upserts += 1
         w.docs[inp.source_uri] = {
             "actor": pipeline_actor_var.get(),
             "tags": list(inp.tags),
             "metadata": dict(inp.metadata),
             "input": inp,
+            "turn_map": turn_map,
         }
 
-    async def _delete(inp: Any) -> Any:
-        gone = w.docs.pop(inp.source_uri, None)
-        return writes.KnowledgeDeleteOutput(deleted=gone is not None, chunks_tombstoned=1)
+    async def _delete(inp: Any, **_: Any) -> Any:
+        deleted = w.docs.pop(inp.source_uri, None) is not None
+        return writes.KnowledgeDeleteOutput(
+            deleted=deleted,
+            chunks_tombstoned=1,
+            outcome="deleted" if deleted else "unchanged",
+            revision=0,
+            written=deleted,
+        )
 
     async def _emit(event: str, **kw: Any) -> str:
         w.audits.append({"event": event, **kw})
@@ -287,8 +305,18 @@ def _uri(world: _Store, page_id: str) -> str:
     return str(world.pages[page_id]["url"])
 
 
-def _probe(config: dict[str, Any], token: str) -> Awaitable[source_probes.Probe]:
-    return source_probes.probe("notion", config, token, items=items_from_config("notion", config))
+async def _drawn(call: Awaitable[Any]) -> Any:
+    """A client call in a sync turn's scope."""
+    with source_draw.sync_scope(_source(), deadline=upstream_draw._monotonic() + 600):
+        return await call
+
+
+async def _probe(config: dict[str, Any], token: str) -> source_probes.Probe:
+    """An op's probe, in the live scope the op opens."""
+    with source_draw.live_scope(_source(config=config), principal="tester"):
+        return await source_probes.probe(
+            "notion", config, token, items=items_from_config("notion", config)
+        )
 
 
 def test_a_first_turn_writes_every_listed_page_and_database_page(world: _Store) -> None:
@@ -297,7 +325,7 @@ def test_a_first_turn_writes_every_listed_page_and_database_page(world: _Store) 
     doc = world.docs[_uri(world, PAGE)]
     inp = doc["input"]
     assert doc["actor"] == SYNC_WORKER_ACTOR and inp.source_class == "imported"
-    assert inp.tags == ["source-kind:design_doc", "repo:abc", "source:wiki"]
+    assert inp.tags == ["source-kind:design_doc", "source:wiki", "repo:abc"]
     assert inp.title == "Design notes" and inp.content == "Text of 1111."
     assert doc["metadata"] == {
         "source_kind": "notion",
@@ -305,6 +333,9 @@ def test_a_first_turn_writes_every_listed_page_and_database_page(world: _Store) 
         "source_revision": "2026-01-01T00:00:00.000Z",
         "ingested_from": PAGE,
         "ingested_format": "blocks",
+        # A page holding no meeting block; a page in the trash is never written.
+        "source_item_type": "other_document",
+        "source_status": "current",
         "read_at": "2026-03-01T00:00:00.000Z",
         # Exactly what was written: title, Markdown and the blocks left out.
         "text_sha256": sha256_text("Design notes\nText of 1111.\n{}"),
@@ -318,6 +349,21 @@ def test_a_first_turn_writes_every_listed_page_and_database_page(world: _Store) 
     assert "filter" not in json.loads(query.content)
     assert world.states["wiki"]["state_value"] == "2026-01-03T00:00:00.000Z"
     assert _detail(world)["status"] == "ok" and _detail(world)["documents_seen"] == 3
+
+
+def test_every_written_page_carries_its_creation_time_and_creator(world: _Store) -> None:
+    created = {"created_time": "2025-11-02T08:00:00.000Z"}
+    # A listed page names its creator by id alone: no author.
+    world.pages[PAGE] |= {**created, "created_by": {"object": "user", "id": "u1"}}
+    # A listing that names the creator has them stamped.
+    world.pages[ROW1] |= {**created, "created_by": {"object": "user", "id": "u2", "name": "Ann"}}
+    _run()
+    page = world.docs[_uri(world, PAGE)]["metadata"]
+    assert page["source_created_at"] == "2025-11-02T08:00:00+00:00"
+    assert "source_author" not in page
+    row = world.docs[_uri(world, ROW1)]["metadata"]
+    assert row["source_created_at"] == "2025-11-02T08:00:00+00:00"
+    assert row["source_author"] == "Ann"
 
 
 def test_a_page_source_at_its_bound_writes_no_new_page(
@@ -430,7 +476,7 @@ def test_a_renamed_page_moves_to_its_new_address(world: _Store) -> None:
 def test_a_page_past_its_request_bound_is_given_up_as_too_large(
     world: _Store, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(source_sync_notion, "_MAX_BLOCK_REQUESTS", 1)
+    monkeypatch.setattr(source_sync_notion, "MAX_BLOCK_REQUESTS", 1)
     world.blocks[PAGE] = [_para("Has children.", id=TOGGLE, has_children=True)]
     world.sources[0] = _source(config={"page_ids": [PAGE], "database_ids": []})
     _run()
@@ -484,7 +530,7 @@ def test_nested_blocks_are_read_through_and_pages_follow_the_cursor(
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
     monkeypatch.setattr(notion, "get_client", lambda: client)
-    blocks = asyncio.run(notion.page_blocks(TOKEN, PAGE, max_requests=10))
+    blocks = asyncio.run(_drawn(notion.page_blocks(TOKEN, PAGE, max_requests=10)))
     md, skipped = convert.page_markdown(blocks)
     assert md == "More\n\nInside.\n\nShared."
     # A child page is a document of its own: neither read into its parent nor counted.
@@ -663,6 +709,115 @@ def test_a_page_read_too_soon_is_read_again_at_the_bound(
     assert _detail(world)["error"] == ""
 
 
+def _read_again_once(world: _Store) -> None:
+    """The next turn reads the page and writes it with a map, and the one after skips it."""
+    uri = _uri(world, PAGE)
+    world.requests.clear()
+    _run()
+    assert f"/blocks/{PAGE}/children" in _paths(world) and world.upserts == 2
+    assert world.docs[uri]["metadata"]["source_item_type"] == "other_document"
+    assert world.docs[uri]["turn_map"] is not None
+    # Its revision has a map now: skipped with no fetch.
+    world.requests.clear()
+    _run()
+    assert not [p for p in _paths(world) if p.startswith("/blocks/")]
+    assert world.upserts == 2
+
+
+def test_a_copy_an_older_build_wrote_with_no_map_is_read_again_once(world: _Store) -> None:
+    """Fails when a copy written with no turn map is skipped for its unchanged revision:
+    nothing else maps its blocks' authors, so a person erasure would never reach it."""
+    _only_the_page(world)
+    world.now = datetime(2026, 1, 1, 0, 5, tzinfo=UTC)  # past the settle margin
+    _run()
+    uri = _uri(world, PAGE)
+    # As a build that wrote pages with no turn map left the copy.
+    world.docs[uri]["metadata"].pop("source_item_type")
+    world.docs[uri]["turn_map"] = None
+    _read_again_once(world)
+
+
+def test_a_page_whose_map_write_failed_is_read_again(
+    world: _Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a copy whose map write failed after its row is skipped for its unchanged
+    revision: the copy names its item type, so only the missing map tells."""
+    _only_the_page(world)
+    world.now = datetime(2026, 1, 1, 0, 5, tzinfo=UTC)  # past the settle margin
+    store_row = writes.handle_knowledge_upsert  # the world's
+
+    async def row_then_map(inp: Any, *, turn_map: Any = None, **kw: Any) -> None:
+        # As the write stores them: the row, then the map at the row's revision.
+        await store_row(inp, **kw)
+        row = documents.DocumentRow(
+            org=ORG,
+            namespace=NS,
+            source_uri=inp.source_uri,
+            doc_id="d",
+            content="",
+            version=1,
+            ingested_at="2026-01-01T00:00:00",
+        )
+        if await discussion_writes.record_turn_map(row, turn_map):
+            world.docs[inp.source_uri]["turn_map"] = turn_map
+
+    async def unavailable(*a: Any, **kw: Any) -> None:
+        raise RuntimeError("the store is unavailable")
+
+    async def written(*a: Any, **kw: Any) -> None:
+        return None
+
+    monkeypatch.setattr(writes, "handle_knowledge_upsert", row_then_map)
+    monkeypatch.setattr(discussion_turns, "write_turn_maps", unavailable)
+    _run()
+    uri = _uri(world, PAGE)
+    assert world.docs[uri]["metadata"]["source_item_type"] == "other_document"
+    assert world.docs[uri]["turn_map"] is None
+    monkeypatch.setattr(discussion_turns, "write_turn_maps", written)
+    _read_again_once(world)
+
+
+def test_a_copy_whose_maps_cannot_be_read_is_not_read_again(
+    world: _Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when an unread map lookup fails the turn or reads every page again: it marks
+    nothing, and the next turn looks again."""
+    _only_the_page(world)
+    world.now = datetime(2026, 1, 1, 0, 5, tzinfo=UTC)  # past the settle margin
+    _run()
+    world.docs[_uri(world, PAGE)]["turn_map"] = None
+
+    async def unread(*a: Any, **kw: Any) -> set[tuple[str, int]]:
+        raise RuntimeError("the store is unavailable")
+
+    monkeypatch.setattr(discussion_turns, "mapped_among", unread)
+    world.requests.clear()
+    _run()
+    assert not [p for p in _paths(world) if p.startswith("/blocks/")]
+    assert world.upserts == 1 and _detail(world)["error"] == ""
+
+
+def test_the_turn_counts_the_blocks_its_written_pages_left_out(world: _Store) -> None:
+    """Fails when the turn's count keeps another turn's blocks or a page's count holds
+    another page's: the document's count is its own, the turn's is replaced each turn."""
+    world.blocks[PAGE] = [_para("Own text."), {"type": "child_database", "child_database": {}}]
+    world.blocks[ROW1] = [
+        {"type": "child_database", "child_database": {}},
+        {"type": "audio", "audio": {}},
+        _para("Row text."),
+    ]
+    _run()
+    assert world.docs[_uri(world, PAGE)]["metadata"]["skipped_blocks"] == {"child_database": 1}
+    assert world.docs[_uri(world, ROW1)]["metadata"]["skipped_blocks"] == {
+        "audio": 1,
+        "child_database": 1,
+    }
+    assert "skipped_blocks" not in world.docs[_uri(world, ROW2)]["metadata"]
+    assert _detail(world)["skipped_blocks"] == {"audio": 1, "child_database": 2}
+    _run()  # nothing changed: nothing written, nothing counted
+    assert _detail(world)["skipped_blocks"] == {}
+
+
 def test_a_child_page_is_a_document_of_its_own(world: _Store) -> None:
     _only_the_page(world)
     world.blocks[PAGE] = [_para("Parent."), _child_page(CHILD)]
@@ -788,8 +943,9 @@ def test_a_refused_or_rate_limited_lookup_stops_the_retiring(
 ) -> None:
     _run()
     world.rows = []
-    world.answers[f"/pages/{ROW1}"] = httpx.Response(status)
-    world.answers[f"/pages/{ROW2}"] = httpx.Response(404)
+    # The newer row's copy, written first, is looked up first.
+    world.answers[f"/pages/{ROW2}"] = httpx.Response(status)
+    world.answers[f"/pages/{ROW1}"] = httpx.Response(404)
     _run(full=True)
     assert len(world.docs) == 3 and _detail(world)["status"] == state
 
@@ -897,10 +1053,9 @@ def test_a_child_missing_while_the_turn_fails_is_kept_and_read_again(world: _Sto
 
 
 def test_a_probe_of_twenty_databases_fits_its_time_bound_at_the_store_s_pace(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, budget_waits: list[float]
 ) -> None:
     databases = [f"{n:08x}-0000-4000-8000-000000000000" for n in range(1, 21)]
-    clock = _paced(monkeypatch)
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.startswith("/v1/databases/"):
@@ -912,15 +1067,15 @@ def test_a_probe_of_twenty_databases_fits_its_time_bound_at_the_store_s_pace(
             return httpx.Response(200, json={"data_sources": sources})
         return httpx.Response(200, json={"results": [], "has_more": False})
 
-    # Another integration's queue is long; this probe does not wait on it.
-    monkeypatch.setattr(notion, "_next_request_at", {"0" * 16: clock.t + 600.0})
     seen = _probe_world(monkeypatch, handler)
     found = asyncio.run(_probe({"page_ids": [], "database_ids": databases}, TOKEN))
     # Every database is read; only three first data sources are queried.
     assert len(seen) == 23 and found.more
-    # Each request after the first waits one pace: 7.7 s in all, well inside the bound.
-    assert clock.sleeps == pytest.approx([0.35] * 22)
-    assert sum(clock.sleeps) < float(settings.knowledge_source_probe_timeout_s) / 2
+    # Each request after the first waits one documented spacing: 7.7 s in all, longer than
+    # one live wait yet well inside the probe's own bound, which its draws are held to.
+    assert budget_waits == pytest.approx([0.35] * 22)
+    assert upstream_draw.LIVE_WAIT_S < sum(budget_waits)
+    assert sum(budget_waits) < float(settings.knowledge_source_probe_timeout_s) / 2
 
 
 @pytest.mark.parametrize("held_in", ["page", "column"])
@@ -950,12 +1105,12 @@ def test_a_child_missing_during_a_cut_turn_is_kept_and_still_known(
     child = world.pages.pop(CHILD)
     for row in (ROW1, ROW2):
         world.pages[row] = _page(row, "2026-02-01T00:00:00.000Z")
-    monkeypatch.setattr(settings, "knowledge_source_sync_documents_per_pass", 1)
+    monkeypatch.setattr(settings, "knowledge_source_sync_documents_per_turn", 1)
     out = _run(full=True)
     assert out.cut and _detail(world)["child_pages"] == {CHILD: PAGE}
     # A later full turn finds it live again: kept, still known, nothing retired.
     world.pages[CHILD] = child
-    monkeypatch.setattr(settings, "knowledge_source_sync_documents_per_pass", 40)
+    monkeypatch.setattr(settings, "knowledge_source_sync_documents_per_turn", 40)
     _run(full=True)
     assert child_uri in world.docs and world.audits == []
     assert _detail(world)["child_pages"] == {CHILD: PAGE}
@@ -1011,16 +1166,16 @@ def test_a_rename_s_old_address_is_retired_when_a_new_child_read_is_rate_limited
     assert _detail(world)["child_pages"] == {CHILD: PAGE}
 
 
-def test_another_integration_s_busy_pacer_does_not_slow_a_probe(
-    monkeypatch: pytest.MonkeyPatch,
+def test_another_integration_s_paused_budget_does_not_slow_a_probe(
+    monkeypatch: pytest.MonkeyPatch, upstream_budgets: FakeBudgets, budget_waits: list[float]
 ) -> None:
-    clock = _paced(monkeypatch)
-    # Another integration has a long queue of requests ahead.
-    monkeypatch.setattr(notion, "_next_request_at", {"0" * 16: clock.t + 600.0})
+    # Another integration's budget is paused for ten minutes.
+    other = BudgetKey(ORG, "source:other", "notion", "default")
+    upstream_budgets.rows[other] = replace(gcra.EMPTY, paused_until=upstream_budgets.now + 600)
     _probe_world(monkeypatch, _probe_store)
     asyncio.run(_probe({"page_ids": [PAGE], "database_ids": [DB]}, TOKEN))
-    # Three requests: the first goes at once, each later one a pace after the last.
-    assert clock.sleeps == pytest.approx([0.35, 0.35])
+    # Three requests: the first goes at once, each later one a spacing after the last.
+    assert budget_waits == pytest.approx([0.35, 0.35])
 
 
 def _mock_mining(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -1070,26 +1225,6 @@ def test_a_page_store_s_pages_are_mined_by_the_same_leg(
     assert mined == [uri]  # mined once per revision and text
 
 
-def test_the_pacer_forgets_only_integrations_no_longer_waiting(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import hashlib
-
-    clock = _paced(monkeypatch)
-    now = clock.t
-    waiting = hashlib.sha256(TOKEN.encode()).hexdigest()[:16]
-    queue = {f"expired{n:09d}": now - 1.0 for n in range(40)}
-    queue |= {f"later{n:011d}": now + 60.0 for n in range(24)}
-    queue[waiting] = now + 10.0
-    monkeypatch.setattr(notion, "_next_request_at", queue)
-    asyncio.run(notion._pace(TOKEN))
-    assert not [k for k in queue if k.startswith("expired")]
-    assert len([k for k in queue if k.startswith("later")]) == 24
-    # The waiting integration still waits its turn, then queues one pace later.
-    assert clock.sleeps == pytest.approx([10.0])
-    assert queue[waiting] == pytest.approx(now + 10.35)
-
-
 def test_an_edited_page_goes_before_re_reads_that_only_settle(
     world: _Store, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1101,7 +1236,7 @@ def test_an_edited_page_goes_before_re_reads_that_only_settle(
         )
     world.now = datetime(2026, 3, 1, 0, 0, 30, tzinfo=UTC)
     _run(full=True)  # all three written 30 s after their revision: none settled
-    monkeypatch.setattr(settings, "knowledge_source_sync_documents_per_pass", 1)
+    monkeypatch.setattr(settings, "knowledge_source_sync_documents_per_turn", 1)
     world.pages[ROW1] = _page(ROW1, "2026-03-01T00:04:00.000Z", parent=DB)
     world.blocks[ROW1] = [_para("Edited in the database.")]
     world.now = datetime(2026, 3, 1, 0, 5, tzinfo=UTC)
@@ -1156,7 +1291,7 @@ def test_more_unsettled_pages_than_the_pass_bound_settle_and_the_turn_completes(
     world.now = datetime(2026, 3, 1, 0, 0, 30, tzinfo=UTC)
     _run(full=True)  # all five written 30 s after their revision: none settled
     stamp = world.states["wiki"]["state_value"]
-    monkeypatch.setattr(settings, "knowledge_source_sync_documents_per_pass", 2)
+    monkeypatch.setattr(settings, "knowledge_source_sync_documents_per_turn", 2)
     world.now = datetime(2026, 3, 1, 0, 5, tzinfo=UTC)
     for _ in range(2):  # ceil(5 / 2) = 3 passes: the first two are cut
         assert _run().cut
@@ -1403,7 +1538,7 @@ def test_a_page_past_its_request_bound_keeps_the_children_it_held(
     world: _Store, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _with_children(world, CHILD)
-    monkeypatch.setattr(source_sync_notion, "_MAX_BLOCK_REQUESTS", 1)
+    monkeypatch.setattr(source_sync_notion, "MAX_BLOCK_REQUESTS", 1)
     world.pages[PAGE] = _page(PAGE, "2026-02-01T00:00:00.000Z", title="Design notes")
     world.blocks[PAGE] = [_para("Has children.", id=TOGGLE, has_children=True), _child_page(CHILD)]
     _run(full=True)
@@ -1498,3 +1633,18 @@ def test_two_incomplete_data_sources_mark_the_turn_once(world: _Store) -> None:
     world.incomplete = True
     _run(full=True)
     assert _detail(world)["error"] == "listing: incomplete result"
+
+
+def test_a_quiet_turn_sends_the_stated_number_of_requests(world: _Store) -> None:
+    """Fails when a quiet turn of a shared page source (one page and one database of
+    two pages) sends more or fewer requests than tests/unit/source_quiet_turns.py and
+    the page state."""
+    from tests.unit.source_quiet_turns import by_name
+
+    first = _run()
+    assert (first.changed, _detail(world)["status"]) == (3, "ok")
+    world.requests.clear()
+    written = world.upserts
+    quiet = _run()
+    assert (quiet.changed, quiet.removed, world.upserts) == (0, 0, written)
+    assert len(world.requests) == by_name("notion").requests

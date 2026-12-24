@@ -17,8 +17,10 @@ from typing import Any
 
 import httpx
 
+from server.core import org_registry
 from server.core.ch import set_query_tag
 from server.core.ch_params import fitting
+from server.core.errors import LLMDisabledError, ProviderUnavailableError
 from server.core.leases import LeaseUnavailable
 from server.llm import customer
 from server.memory.app import conflict_resolver as resolver
@@ -87,6 +89,9 @@ class _Pass:
         self.refused: list[dict[str, Any]] = []
         # The identities the pass took, judged once a pass whatever the burst reads again.
         self.tried: set[tuple[str, ...]] = set()
+        # The orgs not active on this cell when the pass read them
+        # (`org_registry.work_refused`).
+        self.inactive: list[str] = []
 
 
 def _cap_share() -> dict[str, Any]:
@@ -104,6 +109,10 @@ async def _queued(p: _Pass) -> tuple[dict[tuple[str, str], list[dict[str, Any]]]
     its rows take no place in the pass."""
     from server.observability.budget import namespaces_over_cap
 
+    refused = await org_registry.work_refused()
+    if refused is None:  # a shut cell gate: nothing may be taken
+        return {}, False
+    p.inactive = refused
     recheck = int(settings.memory_conflict_resolver_recheck_batch)
     due = recheck > 0 and time.monotonic() >= _state.recheck_after
     max_age = int(settings.memory_conflict_resolver_max_owed_age_days)
@@ -114,8 +123,8 @@ async def _queued(p: _Pass) -> tuple[dict[tuple[str, str], list[dict[str, Any]]]
     now = time.monotonic()
     paused = {ns for ns, until in _state.paused_namespaces.items() if until > now}
     _state.paused_namespaces = {ns: _state.paused_namespaces[ns] for ns in paused}
-    # A switched-off org's rows stay owed and take no place while it is off.
-    off = await customer.switched_off_orgs()
+    # A switched-off or suspended org's rows stay owed and take no place while it is.
+    off = await customer.switched_off_orgs() | set(refused)
     capped = sorted(set(capped) | paused | {pair for pair in pairs if pair[0] in off})
     batch = int(settings.memory_conflict_resolver_batch)
     held = fitting(sorted(_HELD.current()))
@@ -143,7 +152,13 @@ async def _queued(p: _Pass) -> tuple[dict[tuple[str, str], list[dict[str, Any]]]
     return groups, full
 
 
-async def _resolve_one(p: _Pass, r: dict[str, Any], policy: str) -> None:
+async def _resolve_one(
+    p: _Pass,
+    r: dict[str, Any],
+    policy: str,
+    captured_policy: str = "manual_review",
+    captured_confidence: float = 0.98,
+) -> None:
     from server.observability import cost_accumulator
     from server.observability.budget import namespace_over_cap
     from server.observability.events import get_emitter
@@ -153,6 +168,10 @@ async def _resolve_one(p: _Pass, r: dict[str, Any], policy: str) -> None:
     async with p.slots:
         if p.unavailable is not None or (org, namespace) in p.stopped:
             return  # the model, the locks or this namespace's requests fail: the row stays owed
+        if not org_registry.takes_work(org, p.inactive):
+            return  # its org is not active: the row stays owed
+        if settings.llm_disabled():
+            return  # LOOM_LLM_PROVIDER=none reached mid-pass: the row stays owed
         started = time.monotonic()
         counts = resolver.Counts()
         # Each row's call bills its own namespace, which the cost cap reads. This runs
@@ -165,7 +184,9 @@ async def _resolve_one(p: _Pass, r: dict[str, Any], policy: str) -> None:
             if await namespace_over_cap(org, namespace, **_cap_share()):
                 counts.skipped_budget += 1
                 return
-            await _judge_row(p, r, org, namespace, policy, counts)
+            await _judge_row(
+                p, r, org, namespace, policy, counts, captured_policy, captured_confidence
+            )
         except customer.GROUP_HOLDS as e:
             _HELD.hold([_identity(r)], hold_seconds(e))
         except resolver.PeerBehind:
@@ -174,13 +195,17 @@ async def _resolve_one(p: _Pass, r: dict[str, Any], policy: str) -> None:
             _HELD.hold([_identity(r)], settings.pg_delivery_lease_seconds)
         except customer.HOLDS as e:
             p.unavailable = p.unavailable or e
+        except LLMDisabledError:
+            # None took effect before the call: the row stays owed, with no error, attempt
+            # or pause.
+            pass
         except (resolver.ModelUnavailable, LeaseUnavailable) as e:
             # The same answer for every row: stop before paying for more calls.
             p.unavailable = p.unavailable or e
         except (resolver.Unjudgeable, resolver.Unanswered) as e:
             counts.errored += 1
             await _refused(p, r, e)
-        except (httpx.HTTPError, TimeoutError) as e:
+        except (ProviderUnavailableError, httpx.HTTPError, TimeoutError) as e:
             # A provider outage (5xx, 429, a timeout, no connection): the row stays owed,
             # no attempt; the same outage row after row stops the pass.
             counts.errored += 1
@@ -212,11 +237,20 @@ async def _judge_row(
     namespace: str,
     policy: str,
     counts: resolver.Counts,
+    captured_policy: str = "manual_review",
+    captured_confidence: float = 0.98,
 ) -> None:
     """Judge one row; a row it leaves owed after a call counts an attempt."""
     key = _attempt_key(r)
     shown = _state.attempts.get(key, (0, frozenset()))[1]
-    judged = await resolver.resolve_row(r, policy=policy, counts=counts, shown=shown)
+    judged = await resolver.resolve_row(
+        r,
+        policy=policy,
+        counts=counts,
+        shown=shown,
+        captured_policy=captured_policy,
+        captured_confidence=captured_confidence,
+    )
     _after_row(p, org, namespace, key, counts, judged)
     if judged is not None and await _out_of_attempts(r, judged):
         counts.errored += 1
@@ -318,12 +352,15 @@ async def _stamp_refused(p: _Pass) -> None:
 async def _resolve_all(p: _Pass, groups: dict[tuple[str, str], list[dict[str, Any]]]) -> None:
     """Every row of the pass, `memory_conflict_resolver_concurrency` at a time."""
     from server.core.ch import get_client
-    from server.memory.app.conflicts import namespace_conflict_policy
+    from server.memory.store import conflicts as conflicts_repo
 
     jobs = []
     for (org, namespace), rows in groups.items():
-        policy = await namespace_conflict_policy(org, namespace, ch=get_client())
-        jobs += [_resolve_one(p, r, policy) for r in rows]
+        ns = await conflicts_repo.namespace_write_row(org, namespace, ch=get_client())
+        policy = str(ns.get("default_conflict_policy") or "auto_reinforce")
+        captured_policy = str(ns.get("captured_conflict_policy") or "manual_review")
+        captured_confidence = float(ns.get("captured_conflict_confidence") or 0.98)
+        jobs += [_resolve_one(p, r, policy, captured_policy, captured_confidence) for r in rows]
     # A task group: whatever escapes a row cancels the others and waits for them, so
     # the pass never ends while a row still writes.
     async with asyncio.TaskGroup() as group:
@@ -341,10 +378,21 @@ def _note_availability(reason: str | None) -> None:
     _state.unavailable = reason
 
 
+def _idle(p: _Pass, rec: Any) -> dict[str, Any]:
+    pass_context.mark_idle()
+    rec.outcome = outcome = p.counts.as_dict()
+    return outcome
+
+
 async def run_pass() -> dict[str, Any]:
     set_query_tag(f"worker.{NAME}")
     p = _Pass()
     with record_pass(NAME) as rec:
+        # Read every pass: the worker started beside LOOM_LLM_PROVIDER=none keeps running
+        # when a saved LLM leaves the switch off (a fake resolver model), and then reads
+        # no row and reports no model unavailable.
+        if not settings.memory_conflict_resolver_enabled:
+            return _idle(p, rec)
         missing = resolver.model_missing()
         if missing is None and _state.no_key:
             _note_availability(None)  # the key is back, whether or not a row is queued
@@ -352,16 +400,10 @@ async def run_pass() -> dict[str, Any]:
         if missing is not None:
             # Known before any read: the queue is not read for rows no call can judge.
             _note_availability(missing)
-            pass_context.mark_idle()
-            idle: dict[str, Any] = p.counts.as_dict()
-            rec.outcome = idle
-            return idle
+            return _idle(p, rec)
         if time.monotonic() < _state.paused_until:
             # The last pass stopped: the same answer would be paid for again.
-            pass_context.mark_idle()
-            paused: dict[str, Any] = p.counts.as_dict()
-            rec.outcome = paused
-            return paused
+            return _idle(p, rec)
         started = time.monotonic()
         found = False  # any batch of the pass held rows
         while True:

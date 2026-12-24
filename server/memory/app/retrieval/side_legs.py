@@ -9,10 +9,14 @@ import logging
 from collections.abc import Sequence
 from typing import Any
 
+from server.core.background import gather_or_cancel
 from server.core.ch_params import fitting
+from server.core.hashing import hash_text
+from server.memory.app.retrieval.fact_rank import eligible_sql, no_priors
 from server.memory.app.retrieval.retry import _call_retrying_empty_block
+from server.memory.domain import recall
 from server.memory.domain.search_parsing import _iso_date, _record_excerpt, _record_query_tokens
-from server.memory.domain.search_sql import _build_where
+from server.memory.domain.search_sql import _build_where, names_sql
 from server.memory.domain.search_text import _GENERIC_ENTITY_FILTER
 from server.memory.domain.search_types import (
     SearchHit,
@@ -22,6 +26,8 @@ from server.memory.domain.search_types import (
     names_row,
     row_identity,
 )
+from server.memory.store import lexical_pool
+from server.memory.store.rows import key_in_namespace
 from server.observability import degradations
 
 log = logging.getLogger("server.memory.app.retrieval")
@@ -57,30 +63,25 @@ async def _lexical_recall_fallback(
     outside the vector leg's nearest rows. Wins on terminology-heavy
     workloads (API names, error codes) the embedder under-weights.
 
+    The query's words are `recall.query_words` and the compounds the corpus knows. A row
+    is a candidate when it holds one of them other than a stop word (a row that holds
+    only a stop word says nothing lexically), and its score counts every word, so the
+    score keeps the scale fusion weighs it against the other legs at. The ranking reads
+    the text indexes and no vector (`lexical_pool.ranked`); the page's rows above the
+    cut's score are read at their keys with their distances, and its places at the cut's
+    score go to the nearest rows of that score (`lexical_pool.level_nearest`).
+
     `max_distance` is the semantic guard: a lexically-matched row whose cosine
     distance exceeds it is a pure-lexical false friend (shared token, different
     meaning) and is dropped. Set high (e.g. 2.0) to admit every lexical hit.
     """
     if not q.query_text or not q.query_text.strip():
         return []
-    # Alphanumeric, min length 2, lowercased.
-    tokens: list[str] = []
-    cur: list[str] = []
-    for ch_ in q.query_text.lower():
-        if ch_.isalnum():
-            cur.append(ch_)
-        else:
-            if len(cur) >= 2:
-                tokens.append("".join(cur))
-            cur = []
-    if len(cur) >= 2:
-        tokens.append("".join(cur))
-    # Dedup + cap to avoid pathological queries.
-    tokens = list(dict.fromkeys(tokens))[:32]
-    tokens = [t for t in tokens if t not in _GENERIC_ENTITY_FILTER]
-    # A compound the corpus knows is a token here too — it
+    words = [t for t in recall.query_words(q.query_text) if t not in _GENERIC_ENTITY_FILTER]
+    # A compound the corpus knows is a word here too — it
     # is the only way the pool meets an identifier the query spells in words.
-    tokens.extend(c for c in q.lexical_compounds if c not in tokens)
+    words.extend(c for c in q.lexical_compounds if c not in words)
+    tokens = [t for t in words if not recall.is_stop_word(t)]
     if not tokens:
         return []
 
@@ -92,63 +93,23 @@ async def _lexical_recall_fallback(
     # leak rows matching a token but not the caller's filter; the lexical
     # token match is the only clause this pool adds on top.
     where, params = _build_where(q)
+    params["words"] = words
     params["tokens"] = tokens
-    params["limit"] = int(limit)
     params["stem_tokens"] = _snowball(tokens) or tokens
     params["lemma_tokens"] = _lemmagen(tokens) or tokens
-    where.append(
-        "(hasAnyTokens(e.content_excerpt_lc, {tokens:Array(String)}) "
-        "OR hasAnyTokens(e.content_excerpt_stem, {stem_tokens:Array(String)}) "
-        "OR hasAnyTokens(e.content_excerpt_lemma, {lemma_tokens:Array(String)}))"
-    )
-    where_sql = " AND ".join(where)
-    # Lex score: count of query tokens present in content_excerpt_lc.
-    lex_expr = (
-        "arraySum(arrayMap(t -> if("
-        "positionCaseInsensitive(e.content_excerpt_lc, t) > 0, 1.0, 0.0"
-        "), {tokens:Array(String)}))"
-    )
-    sql = f"""
-        SELECT
-            e.memory_key       AS memory_key,
-            e.memory_type      AS memory_type,
-            e.content_excerpt  AS content_excerpt,
-            e.status           AS status,
-            e.version          AS version,
-            cosineDistance(e.embedding, {{q:Array(Float32)}}) AS distance,
-            {lex_expr} AS lex_score,
-            toString(coalesce(e.temporal_anchor, toDateTime(0))) AS temporal_anchor,
-            e.temporal_confidence AS temporal_confidence,
-            toString(coalesce(e.valid_at, toDateTime(0))) AS valid_at,
-            ifNull(e.source_resource_id, '') AS source_resource_id,
-            e.source_class AS source_class,
-            e.verified AS verified,
-            e.agent AS agent,
-            e.user_id AS user_id,
-            e.session_id AS session_id,
-            e.tags AS tags
-        FROM loom.memory_embeddings AS e FINAL
-        WHERE {where_sql}
-        -- rows that tie are taken in row order
-        ORDER BY lex_score DESC, distance ASC, e.memory_key ASC, e.agent, e.user_id, e.session_id
-        LIMIT {{limit:UInt32}}
-        SETTINGS query_plan_direct_read_from_text_index = 0
-    """
     try:
-        rows = await _call_retrying_empty_block(
-            lambda: ch.query_all(sql, params=params), leg="lexical"
-        )
+        rows = await _pool_page(ch, where, params, limit=int(limit))
     except Exception as e:  # noqa: BLE001 — the lexical fallback leg is additive; fail open
         degradations.partial("memory.search", "lexical_leg_dropped", e)
         log.warning("_lexical_recall_fallback failed (fail-open): %s", e)
         return []
 
     out: list[SearchHit] = []
-    n_tokens = max(1, len(tokens))
+    n_words = len(words)
     for r in rows:
         mk = r["memory_key"]
-        # Normalize lex to [0,1] by token count, same scale as cosine.
-        lex_norm = float(r.get("lex_score", 0) or 0) / n_tokens
+        # Normalize lex to [0,1] by word count, same scale as cosine.
+        lex_norm = float(r.get("lex_score", 0) or 0) / n_words
         distance = float(r["distance"])
         # Drop lexical hits that are also semantically far (false friends).
         if distance > max_distance:
@@ -171,6 +132,7 @@ async def _lexical_recall_fallback(
                 session_id=str(r.get("session_id") or ""),
                 identity=row_identity(r),
                 version=int(r.get("version") or 0),
+                content_sha256=hash_text(r.get("content_sha256")),
                 # The row's tags ride so the post-fusion belt
                 # can check the hard filter without a second read.
                 tags=[str(t) for t in (r.get("tags") or []) if t],
@@ -186,11 +148,47 @@ async def _lexical_recall_fallback(
     return out
 
 
+async def _pool_page(
+    ch: _CHClient, where: list[str], params: dict[str, Any], *, limit: int
+) -> list[dict[str, Any]]:
+    """The pool's rows in the order `(lex_score DESC, distance, key)`. When the ranking
+    fills `limit`, the score of its last row is the cut: the rows above it are read at
+    their keys, and the places left go to the rows at it nearest first. Otherwise every
+    ranked row is read at its key."""
+    ranked = await _call_retrying_empty_block(
+        lambda: lexical_pool.ranked(ch, where, params, limit=limit), leg="lexical"
+    )
+    level = float(ranked[-1]["lex_score"]) if len(ranked) == limit else None
+    above = [key_in_namespace(r) for r in ranked if level is None or float(r["lex_score"]) > level]
+
+    async def at_keys() -> list[dict[str, Any]]:
+        if not above:
+            return []
+        return await _call_retrying_empty_block(
+            lambda: lexical_pool.rows_at(ch, where, params, above), leg="lexical"
+        )
+
+    async def at_cut() -> list[dict[str, Any]]:
+        if level is None:
+            return []
+        return await _call_retrying_empty_block(
+            lambda: lexical_pool.level_nearest(
+                ch, where, params, level=level, places=limit - len(above)
+            ),
+            leg="lexical",
+        )
+
+    # a failing read stops its sibling, so neither outlives the leg's slot
+    head, tied = await gather_or_cancel(at_keys(), at_cut())
+    head.sort(key=lambda r: (-float(r["lex_score"]), *lexical_pool.row_order(r)))
+    return [*head, *tied]
+
+
 def _record_identity_where(q: SearchQuery, params: dict[str, Any]) -> list[str]:
     """The records leg's identity and validity terms, binding their parameters into
     `params`: agent (a record written without one stays readable), user, the read's
     session bound (an own_session read scope, the caller's session pick — as on the
-    fact, chunk and digest legs) and the `as_of` window."""
+    fact, chunk and digest legs)."""
     where: list[str] = []
     if q.scope == "private" and q.agent not in ("*", "-"):
         where.append("r.identity_agent IN {record_agents:Array(String)}")
@@ -204,12 +202,6 @@ def _record_identity_where(q: SearchQuery, params: dict[str, Any]) -> list[str]:
     if q.session_ids:
         where.append("r.session_id IN {session_ids:Array(String)}")
         params["session_ids"] = [str(x) for x in q.session_ids]
-    if q.as_of is not None:
-        where.append(
-            "(r.valid_at IS NULL OR r.valid_at <= {as_of:DateTime}) "
-            "AND (r.valid_to IS NULL OR r.valid_to >= {as_of:DateTime})"
-        )
-        params["as_of"] = q.as_of
     return where
 
 
@@ -225,16 +217,18 @@ async def _search_memory_records(
     exact-state, temporal, needle, and aggregation-shaped queries. It is a
     lexical route over structured rows, not a replacement for vector facts.
     If a request uses a hard filter that records cannot currently honor
-    (tags, category, run_id, memory_type, or shared scope), skip records
-    rather than leaking mismatched results.
+    (tags, exclude_tags, category, run_id, memory_type or memory_types, or shared scope),
+    skip records rather than leaking mismatched results.
     """
 
     if (
         limit <= 0
         or q.scope != "private"
         or q.memory_type is not None
+        or q.memory_types
         or q.run_id is not None
         or q.tags
+        or q.exclude_tags
         or q.category
     ):
         return []
@@ -243,18 +237,19 @@ async def _search_memory_records(
     if not tokens:
         return []
 
-    where = [
-        "r.org = {org:String}",
-        "r.namespace = {ns:String}",
-        "r.status = 'active'",
-        "r.tombstoned_at IS NULL",
-    ]
     params: dict[str, Any] = {
         "org": q.org,
-        "ns": q.namespace,
         "tokens": tokens,
         "limit": int(limit),
     }
+    # The search's label scope, after FINAL: a record whose newest version it leaves out
+    # is not served.
+    where = [
+        "r.org = {org:String}",
+        names_sql(q, params, alias="r"),
+        "r.status = 'active'",
+        "r.tombstoned_at IS NULL",
+    ]
     where += _record_identity_where(q, params)
 
     recency_expr = "0.0"
@@ -428,7 +423,8 @@ async def _fetch_unmatched_candidates(
     This backs `include_top_n_unmatched`: a deliberately additive pool for
     downstream rerank/evidence packing. Rows are not required to clear lexical
     or vector relevance; they are bounded by the same identity filters and
-    sorted by reinforcement/mention/creation signals.
+    sorted by reinforcement/mention/creation signals, without the first when the
+    query takes no priors. A row whose class may earn none sorts as an unused one.
     """
 
     if limit <= 0:
@@ -437,6 +433,10 @@ async def _fetch_unmatched_candidates(
     where, params = _build_where(q)
     params["unmatched_limit"] = int(limit)
     exclude_pooled(where, params, pooled)
+    by_use = not no_priors(q)
+    order = "reinforcement_count DESC, " if by_use else ""
+    # 1 is the count a row is written with.
+    use = eligible_sql(q, params, "e.reinforcement_count", otherwise="1")
 
     where_sql = " WHERE " + " AND ".join(where)
     sql = f"""
@@ -446,6 +446,7 @@ async def _fetch_unmatched_candidates(
             e.content_excerpt  AS content_excerpt,
             e.status           AS status,
             e.version          AS version,
+            e.content_sha256   AS content_sha256,
             cosineDistance(e.embedding, {{q:Array(Float32)}}) AS distance,
             toString(coalesce(e.temporal_anchor, toDateTime(0))) AS temporal_anchor,
             e.temporal_confidence AS temporal_confidence,
@@ -454,7 +455,7 @@ async def _fetch_unmatched_candidates(
             e.source_class AS source_class,
             e.verified AS verified,
             e.confidence AS confidence,
-            e.reinforcement_count AS reinforcement_count,
+            {use} AS reinforcement_count,
             coalesce(e.mentioned_at, e.last_reinforced_at, e.created_at) AS freshness,
             e.agent AS agent,
             e.user_id AS user_id,
@@ -463,7 +464,7 @@ async def _fetch_unmatched_candidates(
         FROM loom.memory_embeddings AS e FINAL
         {where_sql}
         -- rows that tie are taken in row order
-        ORDER BY reinforcement_count DESC, confidence DESC, freshness DESC,
+        ORDER BY {order}confidence DESC, freshness DESC,
                  e.memory_key, e.agent, e.user_id, e.session_id
         LIMIT {{unmatched_limit:UInt32}}
     """
@@ -478,7 +479,7 @@ async def _fetch_unmatched_candidates(
     for r in rows:
         distance = float(r["distance"])
         confidence = float(r.get("confidence") or 0.0)
-        reinforcement = float(r.get("reinforcement_count") or 0.0)
+        reinforcement = float(r.get("reinforcement_count") or 0.0) if by_use else 0.0
         # Keep below normal relevance scores; the reranker/packer can promote
         # genuinely useful rows, but stale popular rows should not dominate.
         rank_score = 0.05 * confidence + min(0.10, 0.01 * reinforcement)
@@ -499,6 +500,7 @@ async def _fetch_unmatched_candidates(
                 session_id=str(r.get("session_id") or ""),
                 identity=row_identity(r),
                 version=int(r.get("version") or 0),
+                content_sha256=hash_text(r.get("content_sha256")),
                 tags=[str(t) for t in (r.get("tags") or []) if t],
                 score_components={
                     "unmatched_confidence": 0.05 * confidence,

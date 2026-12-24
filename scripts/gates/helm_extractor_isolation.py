@@ -24,7 +24,9 @@ CHART = Path(__file__).resolve().parents[2] / "deploy" / "helm" / "loom"
 
 def render(overlay: str, *sets: str) -> list[dict[str, Any]]:
     args = ["helm", "template", "loom", str(CHART), "-f", str(CHART / overlay)]
-    for s in ("secrets.jwtSecret=" + "j" * 40, "extractor.enabled=true", *sets):
+    # The EKS overlay's Secret is the operator's, and holds the sealing root.
+    sealing = () if overlay == "values-eks.yaml" else ("secrets.sealingSecret=" + "s" * 40,)
+    for s in ("secrets.jwtSecret=" + "j" * 40, *sealing, "extractor.enabled=true", *sets):
         args += ["--set", s]
     out = subprocess.run(args, check=True, capture_output=True, text=True).stdout
     return [d for d in yaml.safe_load_all(out) if d]
@@ -53,7 +55,8 @@ def check(docs: list[dict[str, Any]]) -> None:
     selecting = [
         f"{d['kind']}/{d['metadata']['name']}"
         for d in docs
-        if d["kind"] in ("Service", "NetworkPolicy", "PodDisruptionBudget", "Deployment")
+        if d["kind"]
+        in ("Service", "NetworkPolicy", "PodDisruptionBudget", "Deployment", "StatefulSet")
         and not d["metadata"]["name"].endswith("-extractor")
         and _selector(d)
         and _selects(_selector(d), labels)
@@ -84,7 +87,7 @@ def annotations(docs: list[dict[str, Any]]) -> dict[str, dict[str, str]]:
     return {
         d["metadata"]["name"]: d["spec"]["template"]["metadata"].get("annotations", {})
         for d in docs
-        if d["kind"] == "Deployment"
+        if d["kind"] in ("Deployment", "StatefulSet")
     }
 
 
@@ -100,7 +103,8 @@ def main() -> None:
             rotated = render(overlay, *on[:2], "secrets.extractorToken=" + "u" * 24)
             before, after = annotations(docs), annotations(rotated)
             changed = [name for name in before if before[name] != after[name]]
-            assert sorted(changed) == sorted(before), f"a new token restarts only {changed}"
+            want = ["loom", "loom-extractor", "loom-workers"]
+            assert sorted(changed) == want, f"a new token restarts {changed}, not {want}"
     # The chart points the Loom pods at its extractor, unless an operator's own
     # URL, through env or extraEnv, says otherwise.
     url = "http://loom-extractor:8790"

@@ -2,13 +2,24 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Sequence
+from datetime import datetime
 from typing import Any, NamedTuple
 
+from clickhouse_connect.driver.exceptions import DatabaseError
+
 from server.core import pg
+from server.core.ch_errors import TOO_MANY_ROWS_CODE, error_code
 from server.core.repo_base import _CHClient, _default_client
+from server.knowledge.domain.assigned_source import ASSIGNMENT
 from server.knowledge.domain.serving import Serving
-from server.knowledge.domain.source_bindings import WORKER_HISTORY
+from server.knowledge.domain.source_bindings import WORKER_ASSIGNMENT, WORKER_HISTORY
+from server.knowledge.domain.source_fields import DATE_KEY, dated_at
+from server.knowledge.store import pg_sources
 from server.knowledge.store.pg_documents import decode_row
+from server.knowledge.store.source_documents import COPY_SOURCE_SQL, MIRROR_COPY_SQL
+from server.settings import settings
 
 # Content and arbitrary metadata are read only after admission, at the checked version.
 _METADATA = (
@@ -47,28 +58,144 @@ _COPIED_WORKER = (
 )
 
 
+# A source assigned to a worker subject, whose copies a mirrored one keeps in the mirror;
+# `decode_assigned_source` still decides.
+_ASSIGNED_MIRRORED = (
+    f"({WORKER_ASSIGNMENT} AND worker_subject != '' AND JSONHas(config_json, '{ASSIGNMENT}'))"
+)
+
+
+def _assigned(row: dict[str, Any]) -> bool:
+    """`_ASSIGNED_MIRRORED` over a Postgres row, read in Python."""
+    try:
+        outer = json.loads(str(row.get("config_json") or ""))
+    except (ValueError, RecursionError):
+        return False
+    return (
+        row["credential_mode"] == "worker"
+        and not row.get("owner_subject")
+        and bool(row.get("worker_subject"))
+        and isinstance(outer, dict)
+        and ASSIGNMENT in outer
+    )
+
+
+def _copied_worker(config_json: str) -> bool:
+    """`_COPIED_WORKER` over a worker row's config, read in Python for the Postgres rows."""
+    try:
+        outer = json.loads(config_json)
+        raw = outer.get("worker_registration") if isinstance(outer, dict) else None
+        registration = json.loads(raw) if isinstance(raw, str) else None
+    except (ValueError, RecursionError):
+        return False
+    return (
+        isinstance(registration, dict)
+        and registration.get("mode") in ("snapshot", "selected_refresh")
+        and registration.get("reader_policy") == "owner_only"
+    )
+
+
+# The one key of a head's metadata read before admission: the source's date, for the
+# `dated_at` a ClickHouse row carries as a column (`metadata`).
+_PG_SOURCE_DATE = (
+    "CASE WHEN pg_input_is_valid(h.row ->> 'metadata', 'jsonb') "
+    f"THEN (h.row ->> 'metadata')::jsonb ->> '{DATE_KEY}' END"
+)
+
+
 class ReadHead(NamedTuple):
     row: dict[str, Any]
     serving: Serving
 
 
+def _dated(row: dict[str, Any], source_date: object) -> dict[str, Any]:
+    """A head's row with its `dated_at`; a row with no write time gets none."""
+    if isinstance(row.get("ingested_at"), datetime):
+        row["dated_at"] = dated_at(source_date, row["ingested_at"])
+    return row
+
+
 async def active_sources(
-    org: str, namespaces: list[str], *, workers: bool = False, ch: _CHClient | None = None
+    org: str,
+    namespaces: list[str],
+    *,
+    workers: bool = False,
+    mappings: bool = False,
+    ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
-    """The active mirrored registrations; with `workers`, the worker rows whose stored
-    registration names an owner-only copy mode too, which the caller decodes before it
-    trusts one. A live worker row has no copy, so it is left out here."""
+    """The active mirrored registrations: the native ones and those assigned to a worker
+    subject (a row with a `worker_subject`), and with `workers` the worker rows whose
+    stored registration names an owner-only copy mode too, each worker row decoded by the
+    caller before it trusts one. A live worker row has no copy, so it is left out here.
+    Each row's `discover_org_wide` is whether its stored options set the switch to true,
+    as `sources.discovers_org_wide` reads it, and its `recheck_after_s` the recheck age
+    they hold, 0 for none or for a value not written as a whole number, as
+    `sources.recheck_after` reads it. Its `kind` and `source_kind` name the reader a
+    recheck of its copies asks. With `mappings` its `options_json` carries the stored
+    options, whose `reads_as` the caller decodes (`sources.stored_reads_as`)."""
     if not namespaces:
         return []
-    native = f"NOT {WORKER_HISTORY}"
-    rows = f"({native} OR {_COPIED_WORKER})" if workers else native
+    if pg.enabled():
+        return [
+            {k: v for k, v in r.items() if k != "config_json"}
+            for r in await _pg_active(org, namespaces, workers, mappings=mappings)
+        ]
     return await (ch or _default_client()).query_all(
-        "SELECT namespace, name, credential_mode, toString(source_id) AS source_id, "
-        "owner_subject FROM loom.knowledge_sources FINAL "
-        "WHERE org = {org:String} AND namespace IN {names:Array(String)} "
-        f"AND active AND access = 'mirrored' AND {rows} ORDER BY namespace, name",
+        "SELECT namespace, name, kind, source_kind, credential_mode, "
+        "toString(source_id) AS source_id, owner_subject, worker_subject, "
+        "JSONExtractRaw(options_json, 'discover_org_wide') = 'true' AS discover_org_wide, "
+        # `JSONExtractInt` alone reads 60.5 and "60" as 60.
+        "if(JSONType(options_json, 'recheck_after_s') = 'Int64', "
+        "JSONExtractInt(options_json, 'recheck_after_s'), 0) AS recheck_after_s"
+        f"{', options_json' if mappings else ''} FROM loom.knowledge_sources FINAL "
+        f"WHERE {_active_where(workers)} ORDER BY namespace, name",
         params={"org": org, "names": sorted(set(namespaces))},
     )
+
+
+async def holds_active_sources(
+    org: str, namespaces: list[str], *, workers: bool = False, ch: _CHClient | None = None
+) -> bool:
+    """Whether `namespaces` hold a registration `active_sources` returns, read by one
+    statement that stops at the first row."""
+    if not namespaces:
+        return False
+    if pg.enabled():
+        return bool(await _pg_active(org, namespaces, workers))
+    row = await (ch or _default_client()).query_one(
+        f"SELECT 1 AS held FROM loom.knowledge_sources FINAL WHERE {_active_where(workers)} "
+        "LIMIT 1",
+        {"org": org, "names": sorted(set(namespaces))},
+    )
+    return row is not None
+
+
+def _active_where(workers: bool) -> str:
+    """The WHERE of `active_sources` over loom.knowledge_sources, binding `org` and
+    `names`."""
+    native = f"NOT {WORKER_HISTORY}"
+    rows = (
+        f"({native} OR {_COPIED_WORKER} OR {_ASSIGNED_MIRRORED})"
+        if workers
+        else f"({native} OR {_ASSIGNED_MIRRORED})"
+    )
+    return (
+        "org = {org:String} AND namespace IN {names:Array(String)} "
+        f"AND active AND access = 'mirrored' AND {rows}"
+    )
+
+
+async def _pg_active(
+    org: str, namespaces: list[str], workers: bool, *, mappings: bool = False
+) -> list[dict[str, Any]]:
+    """The Postgres rows `active_sources` returns, each with its `config_json`."""
+    return [
+        r
+        for r in await pg_sources.mirrored_registrations(org, namespaces, mappings=mappings)
+        if r["credential_mode"] != "worker"
+        or _assigned(r)
+        or (workers and _copied_worker(str(r["config_json"])))
+    ]
 
 
 async def listings(
@@ -92,7 +219,7 @@ async def metadata(
     if not pairs:
         return []
     return await (ch or _default_client()).query_all(
-        f"SELECT {', '.join(_METADATA)} FROM loom.documents FINAL "
+        f"SELECT {', '.join(_METADATA)}, dated_at FROM loom.documents FINAL "
         "WHERE org = {org:String} AND (namespace, source_uri) "
         "IN {pairs:Array(Tuple(String, String))} "
         "LIMIT {limit:UInt32}",
@@ -114,6 +241,65 @@ async def group_members(
     )
 
 
+async def count_named(
+    org: str,
+    mirror: str,
+    source_ids: Sequence[str],
+    emails: Sequence[str],
+    groups: Sequence[str],
+    *,
+    ch: _CHClient | None = None,
+) -> dict[str, dict[str, int]] | None:
+    """For each of `source_ids`, how many of its live copies in `mirror` hold an access
+    list naming each of `emails` (`user:<email>`) or `groups` (`group:<name>`), each named
+    as a `reads_as` mapping names it; a source or a principal no copy names is absent. One
+    statement over the mirror's key range, whose `access_keys` keep the copies whose list
+    names one of the emails or any group before a list is read. A count for a preview,
+    from the rows ClickHouse holds under either authority. A copy's source id is a suffix
+    of its URI, so the statement reads the mirror whole, about 260 bytes a row: None when
+    that is more than `knowledge_source_reads_as_count_max_rows_to_read` rows, which
+    ClickHouse refuses from the parts' index before it reads, and nothing is counted."""
+    if not source_ids or not (emails or groups):
+        return {}
+    sources = sorted(set(source_ids))
+    email_keys = [f"e:{e}" for e in sorted(set(emails))]
+    try:
+        rows = await (ch or _default_client()).query_all(
+            "SELECT source_id, named, count() AS n FROM ("
+            f"SELECT {COPY_SOURCE_SQL} AS source_id, arrayJoin(arrayConcat("
+            "arrayMap(k -> concat('user:', substring(k, 3)), "
+            "arrayFilter(k -> has({email_keys:Array(String)}, k), access_keys)), "
+            "arrayMap(g -> concat('group:', g), arrayFilter(g -> has({groups:Array(String)}, g), "
+            "arrayDistinct(JSONExtract(access_json, 'groups', 'Array(String)')))))) AS named "
+            "FROM loom.documents FINAL WHERE org = {org:String} "
+            "AND namespace = {mirror:String} AND superseded_at IS NULL "
+            f"AND {MIRROR_COPY_SQL} AND {COPY_SOURCE_SQL} IN {{sources:Array(String)}} "
+            "AND hasAny(access_keys, {keys:Array(String)})"
+            ") GROUP BY source_id, named LIMIT {limit:UInt32}",
+            params={
+                "org": org,
+                "mirror": mirror,
+                "sources": sources,
+                "email_keys": email_keys,
+                "groups": sorted(set(groups)),
+                "keys": email_keys + ["group"] * bool(groups),
+                "limit": len(sources) * (len(email_keys) + len(set(groups))),
+            },
+            settings={
+                "max_rows_to_read": settings.knowledge_source_reads_as_count_max_rows_to_read,
+                "read_overflow_mode": "throw",
+            },
+        )
+    except DatabaseError as e:
+        if error_code(e) != TOO_MANY_ROWS_CODE:
+            raise
+        return None
+    counted: dict[str, dict[str, int]] = {}
+    for r in rows:
+        counted.setdefault(str(r["source_id"]), {})[str(r["named"])] = int(r["n"])
+    return counted
+
+
 async def heads(org: str, pairs: list[tuple[str, str]]) -> dict[tuple[str, str], ReadHead]:
     pairs = sorted({p for p in pairs if not pg.unstorable(p)})
     if not pairs or pg.unstorable(org):
@@ -121,7 +307,8 @@ async def heads(org: str, pairs: list[tuple[str, str]]) -> dict[tuple[str, str],
     fields = ", ".join(f"'{col}', h.row -> '{col}'" for col in _METADATA)
     rows = await pg.fetch(
         f"SELECT h.namespace, h.source_uri, jsonb_build_object({fields}) AS row, "
-        "h.deleted, h.revision, h.chunks_revision, h.chunks_version "
+        "h.deleted, h.revision, h.chunks_revision, h.chunks_version, "
+        f"{_PG_SOURCE_DATE} AS source_date "
         "FROM loom.knowledge_heads h "
         "JOIN unnest($2::text[], $3::text[]) AS s(namespace, source_uri) "
         "ON (h.namespace, h.source_uri) = (s.namespace, s.source_uri) WHERE h.org = $1",
@@ -131,7 +318,7 @@ async def heads(org: str, pairs: list[tuple[str, str]]) -> dict[tuple[str, str],
     )
     return {
         (str(r["namespace"]), str(r["source_uri"])): ReadHead(
-            decode_row(r["row"]),
+            _dated(decode_row(r["row"]), r["source_date"]),
             Serving(
                 bool(r["deleted"]),
                 int(r["revision"]),

@@ -25,11 +25,14 @@ def _cands(*pairs: tuple[str, int]) -> list[dict[str, Any]]:
 def test_stage_one_is_the_shape_the_codes_first_read_serves(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from server.core.vectors import quantized_setting
     from server.memory.app.retrieval.chunks import _chunk_candidates_sql
+    from server.settings import settings
 
-    monkeypatch.setattr(quantized_setting, "_quantized_codes_supported", True)
-    sql = _chunk_candidates_sql("AND c.agent = {agent:String}")
+    monkeypatch.setattr(settings, "vector_search_quantized_codes", True)
+    # the namespace condition arrives with the identity terms (`_chunk_identity_pred`)
+    sql = _chunk_candidates_sql(
+        60, "AND (c.namespace = {ls_t0:String}) AND c.agent = {agent:String}"
+    )
     assert "FROM loom.memory_chunks AS c\n" in sql or "FROM loom.memory_chunks AS c " in sql
     assert " FINAL" not in sql
     assert "JOIN" not in sql
@@ -38,7 +41,7 @@ def test_stage_one_is_the_shape_the_codes_first_read_serves(
     assert "vector_search_index_fetch_multiplier" in sql
     for pred in (
         "c.org = {org:String}",
-        "c.namespace = {ns:String}",
+        "(c.namespace = {ls_t0:String})",
         "c.embedding_model = {model:String}",
         "c.tombstoned_at IS NULL",
         "AND c.agent = {agent:String}",
@@ -222,7 +225,11 @@ async def test_neighbor_window_predicates_are_table_qualified_and_deduped() -> N
     # the date joins are present and expose no bare session_id / memory_key
     assert ") AS ss ON ss.ss_session_id = c.session_id" in sql3
     assert ") AS pd ON pd.pd_memory_key = c.parent_memory_key" in sql3
-    assert "(session_id = {ns" not in sql3 and " AND chunk_index BETWEEN" not in sql3
+    # the bare spelling stays inside the parents' own subquery, which joins nothing
+    outer = sql3.replace(
+        sql3[sql3.index("FROM loom.memory_chunks WHERE") : sql3.index("AND NOT (")], ""
+    )
+    assert "(session_id = {ns" not in outer and " AND chunk_index BETWEEN" not in outer
 
 
 # --------------------------------------------------------------------------
@@ -252,12 +259,11 @@ def test_stage_one_inherits_the_multiplier_and_carries_no_thread_pin(
 ) -> None:
     """Stage 1 carries the deployment's codes multiplier, and no `max_threads`
     pin on a no-FINAL scan (the threads follow the marks)."""
-    from server.core.vectors import quantized_setting
     from server.memory.app.retrieval.chunks import _chunk_candidates_sql
     from server.settings import settings
 
-    monkeypatch.setattr(quantized_setting, "_quantized_codes_supported", True)
-    sql = _chunk_candidates_sql("")
+    monkeypatch.setattr(settings, "vector_search_quantized_codes", True)
+    sql = _chunk_candidates_sql(60, "")
     multiplier = float(settings.vector_search_quantized_fetch_multiplier)
     assert f"vector_search_index_fetch_multiplier = {multiplier}" in sql
     assert "max_threads" not in sql

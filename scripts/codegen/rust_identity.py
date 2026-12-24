@@ -18,6 +18,7 @@ AUTHORED_MEMORY = {
     "profile.set",
     "working_memory.set",
     "session.brief_save",
+    "memory.user_corrections.accept",
 }
 
 # The tuple selects a row, a query, or the inputs to a composed read. Explicit
@@ -47,7 +48,7 @@ TARGETED_MEMORY = {
     "memory.evidence",
     "memory.reject",
     "memory.consolidate",
-    "consolidations.list",
+    "memory.consolidate_apply",
     "memory.agents_list",
     "memory.health",
     "memory.stack",
@@ -66,12 +67,14 @@ TARGETED_MEMORY = {
     "session.brief_get",
     "session.brief_list",
     "session.brief_delete",
+    "session.brief_close",
 }
 
 # Optional filters keep server defaults. Required agent fields still get a
 # client default so the typed constructor can omit a caller-supplied agent.
 FILTERED_MEMORY = {
     "memory.ask",
+    "consolidations.list",
     "memory.extraction_status",
     "memory.recall",
     "memory.brief",
@@ -84,6 +87,7 @@ NAMESPACE_FILTERS = {
     "cost.budget_status",
     "cost.agent_summary",
     "audit.list",
+    "audit.reads",
     "ops.health",
     "ops.projection_failures.list",
     "ops.projection_failures.retry",

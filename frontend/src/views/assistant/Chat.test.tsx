@@ -39,7 +39,7 @@ function sse() {
 type Call = {
   url: string;
   init: RequestInit;
-  body: { stream: boolean; messages: { role: string; content: string }[] };
+  body: { stream: boolean; messages: { role: string; content: string; speaker?: string }[] };
 };
 let calls: Call[] = [];
 let answers: Array<() => Response | ReturnType<typeof sse>> = [];
@@ -148,8 +148,8 @@ describe("AssistantChat", () => {
     await waitFor(() => expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument());
     await ask("Since when?");
     expect(calls[1].body.messages).toEqual([
-      { role: "user", content: `${ON_PAGE}Who owns billing?` },
-      { role: "assistant", content: "Ada does." },
+      { role: "user", content: `${ON_PAGE}Who owns billing?`, speaker: "asker" },
+      { role: "assistant", content: "Ada does.", speaker: "assistant" },
       { role: "user", content: `${ON_PAGE}Since when?` },
     ]);
   });
@@ -253,7 +253,12 @@ describe("AssistantChat", () => {
     expect(alert).not.toHaveTextContent(/may have been saved/);
   });
 
-  it("shows an error event after part of the answer, and keeps that part", async () => {
+  // As runtime.error_event sends them: a provider's refusal of the request itself (a 400)
+  // is a configuration's, not retryable; a provider that fails (a 502) is retryable after 5 s.
+  it.each([
+    [400, { category: "configuration", retryable: false }, false],
+    [502, { category: "dependency", retryable: true, retry_after_s: 5 }, true],
+  ])("shows an error event (HTTP %i) after part of the answer, and keeps that part", async (status, cls, retry) => {
     const s = sse();
     answers.push(() => s);
     render(<AssistantChat namespace="team" blocked={null} />);
@@ -261,13 +266,22 @@ describe("AssistantChat", () => {
     await act(async () => {
       s.text("Ada ");
       // The route's one error inside a stream, and nothing after it.
-      s.error({ code: "ASSISTANT_UPSTREAM_FAILED", message: "The native assistant ended the answer with an error" });
+      s.error({
+        code: "ASSISTANT_UPSTREAM_FAILED",
+        message: `the model provider answered HTTP ${status}`,
+        ...cls,
+        status: 503,
+      });
       s.close();
     });
-    // One sentence that says what happened and that the question is kept.
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "The model stopped before the answer finished. Your question is kept.",
+    // What happened, in the server's words, and that the question is kept; no advice to
+    // wait (the alert's Retry offers a retry where one may pass).
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      `The assistant could not finish this answer: the model provider answered HTTP ${status}. Your question is kept.`,
     );
+    expect(alert).not.toHaveTextContent("Try again in");
+    expect(within(alert).queryAllByRole("button", { name: "Retry" })).toHaveLength(retry ? 1 : 0);
     expect(lastAnswer()).toHaveTextContent("Ada");
     // An error inside the stream is the chat's, not the page's: the composer stays.
     expect(screen.getByLabelText("Question")).toBeInTheDocument();
@@ -388,8 +402,10 @@ describe("AssistantChat", () => {
     }));
     const messages = conversation(turns, "now");
     expect(messages).toHaveLength(51);
-    expect(messages[0]).toEqual({ role: "user", content: "q5" });
+    expect(messages[0]).toEqual({ role: "user", content: "q5", speaker: "asker" });
+    expect(messages[49]).toMatchObject({ role: "assistant", speaker: "assistant" });
     expect(messages[49].content).toHaveLength(20_000);
+    // The question carries no label: the server reads it as the asker's.
     expect(messages[50]).toEqual({ role: "user", content: "now" });
   });
 
@@ -535,8 +551,42 @@ describe("AssistantChat", () => {
     expect(useStore.getState().inspectedMemoryKey).toBe("billing/invoices");
     // Read whichever writer filed it, not as the dashboard's own agent.
     expect(useStore.getState().inspectedAgent).toBe("*");
-    await userEvent.setup().click(within(sources).getByRole("button", { name: "spec.pdf § Billing" }));
+    await userEvent.setup().click(within(sources).getByRole("link", { name: "spec.pdf § Billing" }));
     expect(useStore.getState().pendingDocSourceUri).toBe("spec.pdf");
+  });
+
+  // The header moved on while the conversation stayed: its sources are the conversation's
+  // namespace's, and the drawer would read the header's row of the same key.
+  it("opens no source of a conversation about another namespace than the header's", async () => {
+    const s = sse();
+    answers.push(() => s);
+    useStore.setState({ identity: { org: "dev", namespace: "team", agent: "loom-ui" }, inspectedMemoryKey: null });
+    render(<AssistantChat namespace="team" blocked={null} />);
+    await ask("Cite it");
+    await act(async () => {
+      s.text("Fridays [memory:billing/invoices@v3].");
+      s.raw(
+        citationsEvent(
+          [
+            {
+              kind: "memory",
+              text: "[memory:billing/invoices@v3]",
+              verified: true,
+              reason: "",
+              ref: "billing/invoices",
+            },
+          ],
+          "supported",
+        ),
+      );
+      s.done();
+    });
+    const sources = await screen.findByRole("list", { name: "Sources" });
+    expect(within(sources).getByRole("button", { name: "billing/invoices" })).toBeInTheDocument();
+    act(() => useStore.setState({ identity: { org: "dev", namespace: "other", agent: "loom-ui" } }));
+    expect(within(sources).queryByRole("button")).toBeNull();
+    expect(within(sources).getByRole("listitem")).toHaveTextContent(/^1\. billing\/invoices$/);
+    act(() => useStore.setState({ identity: null }));
   });
 
   it("links a verified help citation's row to its section on the docs site", async () => {
@@ -582,7 +632,7 @@ describe("AssistantChat", () => {
       "https://loom.clickhouse.com/docs/guides/tokens-and-grants#revoke-and-rotate",
     );
     expect(docsLink).toHaveAttribute("target", "_blank");
-    expect(docsLink).toHaveAttribute("rel", "noreferrer");
+    expect(docsLink).toHaveAttribute("rel", "noopener noreferrer");
     // Its number takes the keyboard to the row's link.
     await userEvent.setup().click(within(lastAnswer()).getByRole("link", { name: "Source 1" }));
     expect(docsLink).toHaveFocus();
@@ -680,6 +730,81 @@ describe("AssistantChat", () => {
       expect(screen.getByRole("status")).toHaveTextContent(`The answer is complete. ${label}.`);
     }
     expect(await axeViolations(container)).toEqual([]);
+  });
+
+  it("lists what an abstention searched and each leg it did not, and keeps them with the conversation", async () => {
+    const s = sse();
+    answers.push(() => s);
+    const { container } = render(<AssistantChat namespace="team" blocked={null} />);
+    await ask("Who approved the refund?");
+    const legs = [
+      { leg: "memory", state: "searched" },
+      { leg: "conversations", state: "cut_off", reason: "deadline" },
+    ];
+    await act(async () => {
+      s.text("I could not find who approved it.");
+      s.raw(
+        `data: ${JSON.stringify({ object: "loom.citations", id: "msg-1", choices: [], citations: [], support: "none", searched: ["Wiki"], coverage: { complete: false, legs, summary: "" } })}\n\n`,
+      );
+      s.done();
+    });
+    const block = await screen.findByTestId("assistant-abstention");
+    expect([...block.children].map((p) => p.textContent)).toEqual([
+      "Searched: Wiki",
+      "Not searched: conversations (cut off: ran out of time)",
+    ]);
+    expect(useChat.getState().turns.at(-1)?.scope).toEqual({
+      searched: ["Wiki"],
+      coverage: [
+        { leg: "memory", state: "searched", reason: "" },
+        { leg: "conversations", state: "cut_off", reason: "deadline" },
+      ],
+      wrappedUp: false,
+      notChecked: [],
+    });
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  it("says an answer that wrapped up stopped early, and keeps that with the conversation", async () => {
+    const s = sse();
+    answers.push(() => s);
+    const { container } = render(<AssistantChat namespace="team" blocked={null} />);
+    await ask("Who approved the refund?");
+    const notChecked = [
+      { op: "search.query", label: "Searching Wiki" },
+      { op: "knowledge.get", label: "Reading Refund policy" },
+    ];
+    await act(async () => {
+      s.text("Finance approved it.");
+      s.raw(
+        `data: ${JSON.stringify({ object: "loom.citations", id: "msg-1", choices: [], citations: [], support: "unsupported", wrapped_up: true, not_checked: notChecked })}\n\n`,
+      );
+      s.done();
+    });
+    expect(await screen.findByTestId("assistant-wrapped-up")).toHaveTextContent(
+      "I stopped early; not checked: Searching Wiki; Reading Refund policy.",
+    );
+    expect(useChat.getState().turns.at(-1)?.scope).toMatchObject({ wrappedUp: true, notChecked });
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  it.each([
+    { what: "with no call refused after it", fields: { wrapped_up: true, not_checked: [] }, line: "I stopped early." },
+    { what: "from a server that sends no wrap-up", fields: {}, line: null },
+  ])("gives the wrap-up line of an answer $what", async ({ fields, line }) => {
+    const s = sse();
+    answers.push(() => s);
+    render(<AssistantChat namespace="team" blocked={null} />);
+    await ask("Who approved the refund?");
+    await act(async () => {
+      s.text("Finance approved it.");
+      s.raw(
+        `data: ${JSON.stringify({ object: "loom.citations", id: "msg-1", choices: [], citations: [], support: "unsupported", ...fields })}\n\n`,
+      );
+      s.done();
+    });
+    await screen.findByTestId("assistant-support");
+    expect(screen.queryByTestId("assistant-wrapped-up")?.textContent ?? null).toBe(line);
   });
 
   it("names each answer's Why button apart and ties it to its label", async () => {
@@ -790,6 +915,207 @@ describe("AssistantChat", () => {
   });
 });
 
+describe("an answer's cost and time", () => {
+  const ran = { duration_ms: 4100, queue_ms: 3, steps: 2, tool_calls: 1, run_id: "msg-1", outcome: "ok" };
+  const done = (completion: object) => `data: ${JSON.stringify({ object: "loom.done", id: "msg-1", completion })}\n\n`;
+  const step = {
+    op: "memory.search",
+    ok: true,
+    origin: "host_context",
+    duration_ms: 3,
+    phase: "searching",
+    label: "Searching memories",
+  };
+
+  /** One answered turn whose stream carries `events` after its text. */
+  async function answered(...events: string[]) {
+    const s = sse();
+    answers.push(() => s);
+    await ask("When?");
+    await act(async () => {
+      s.text("On Fridays.");
+      for (const e of events) s.raw(e);
+      s.done();
+    });
+    await waitFor(() => expect(useChat.getState().answering).toBe(false));
+  }
+
+  it("shows what an answer that read nothing cost and how long it took, in its row", async () => {
+    const { container } = render(<AssistantChat namespace="team" blocked={null} />);
+    await answered(citationsEvent([], "none"), done({ ...ran, cost_usd: 0.0123, cost_status: "estimated" }));
+    expect(lastAnswer()).toHaveTextContent("Cost $0.0123 (estimated) · Took 4s");
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  it("says a cost Loom could not price is unknown, never $0", async () => {
+    render(<AssistantChat namespace="team" blocked={null} />);
+    await answered(citationsEvent([], "none"), done({ ...ran, cost_usd: null, cost_status: "unknown" }));
+    expect(lastAnswer()).toHaveTextContent("Cost unknown · Took 4s");
+    expect(lastAnswer().textContent).not.toMatch(/\$0/);
+  });
+
+  it("opens the answer's disclosure with the line, before what it read", async () => {
+    render(<AssistantChat namespace="team" blocked={null} />);
+    const read = `data: ${JSON.stringify({ object: "loom.citations", id: "msg-1", choices: [], citations: [], support: "none", steps: [step] })}\n\n`;
+    await answered(read, done({ ...ran, cost_usd: 0.25, cost_status: "reported" }));
+    const line = within(lastAnswer()).getByText("Cost $0.25 · Took 4s");
+    expect(line).not.toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "What it read (1)" }));
+    expect(line).toBeVisible();
+    expect(line.parentElement?.firstElementChild).toBe(line);
+    expect(line.nextElementSibling).toBe(within(lastAnswer()).getByTestId("assistant-steps"));
+  });
+
+  it("shows no line from a server that sends no completion", async () => {
+    render(<AssistantChat namespace="team" blocked={null} />);
+    await answered(citationsEvent([], "none"));
+    expect(lastAnswer()).not.toHaveTextContent("Cost");
+    expect(useChat.getState().turns.at(-1)?.completion).toBeUndefined();
+  });
+});
+
+describe("an answer's steps", () => {
+  /** One step as the stream carries it. */
+  const step = (op: string, label: string, extra: object = {}) => ({
+    op,
+    ok: true,
+    origin: "model_tool",
+    duration_ms: 3,
+    phase: "searching",
+    label,
+    ...extra,
+  });
+  const steps = (...listed: object[]) =>
+    `data: ${JSON.stringify({ object: "loom.step", id: "msg-1", choices: [], steps: listed })}\n\n`;
+
+  it("shows each step's label as the working line, then lists what the answer read", async () => {
+    const s = sse();
+    answers.push(() => s);
+    const { container } = render(<AssistantChat namespace="team" blocked={null} />);
+    await ask("When do deploys freeze?");
+    const searching = step("knowledge.search", "Searching Issues, Wiki");
+    await act(async () => s.raw(steps(searching)));
+    expect(await screen.findByText("Searching Issues, Wiki")).toBeInTheDocument();
+    const writing = {
+      op: "",
+      ok: true,
+      origin: "host",
+      duration_ms: 0,
+      phase: "answering",
+      label: "Writing the answer",
+    };
+    await act(async () => {
+      s.raw(steps(searching, writing));
+      s.text("On Fridays.");
+    });
+    expect(await screen.findByText("Writing the answer")).toBeInTheDocument();
+    const failed = step("knowledge.get", "A read failed", { ok: false, phase: "reading" });
+    await act(async () => {
+      s.raw(
+        `data: ${JSON.stringify({ object: "loom.citations", id: "msg-1", choices: [], citations: [], support: "none", steps: [searching, failed, writing] })}\n\n`,
+      );
+      s.done();
+    });
+    await waitFor(() => expect(useChat.getState().answering).toBe(false));
+    // The server's own step is no read: the list holds the answer's calls.
+    await userEvent.click(screen.getByRole("button", { name: "What it read (2)" }));
+    const list = screen.getByTestId("assistant-steps");
+    expect(
+      within(list)
+        .getAllByRole("listitem")
+        .map((li) => li.textContent),
+    ).toEqual(["Searching Issues, Wiki", "A read failed"]);
+    expect(within(list).getByText("A read failed")).toHaveClass("text-text-muted");
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  /** One answer whose last event lists `listed`, its "What it read" disclosure opened. */
+  async function finished(listed: object[]) {
+    const s = sse();
+    answers.push(() => s);
+    const view = render(<AssistantChat namespace="team" blocked={null} />);
+    await ask("How many incidents mention out of memory?");
+    await act(async () => {
+      s.text("Four.");
+      s.raw(
+        `data: ${JSON.stringify({ object: "loom.citations", id: "msg-1", choices: [], citations: [], support: "none", steps: listed })}\n\n`,
+      );
+      s.done();
+    });
+    await waitFor(() => expect(useChat.getState().answering).toBe(false));
+    await userEvent.click(screen.getByRole("button", { name: /^What it read/ }));
+    return view;
+  }
+  const twoSets = [
+    '-- doc_set oom: {"contains":"out of memory"}',
+    '-- doc_set slow: {"query":"slow"}',
+    "SELECT (SELECT count() FROM docs_oom), (SELECT count() FROM docs_slow)",
+  ].join("\n");
+  const counting = (statement: unknown) =>
+    step("insights.query", "Running a SQL query", { origin: "model_tool", phase: "counting", statement });
+
+  it("shows a SQL query's statement under its label, one comment line per set, and a search's none", async () => {
+    const { container } = await finished([step("knowledge.search", "Searching Wiki"), counting(twoSets)]);
+    const list = screen.getByTestId("assistant-steps");
+    const [searched, ran] = within(list).getAllByRole("listitem");
+    expect(within(searched).queryByTestId("assistant-step-statement")).toBeNull();
+    const code = within(ran).getByTestId("assistant-step-statement");
+    expect(code.textContent).toBe(twoSets);
+    expect((code.textContent ?? "").split("\n").filter((line) => line.startsWith("-- doc_set "))).toHaveLength(2);
+    // The view shows what ran and runs nothing: no control of its own but the copy.
+    expect(
+      within(ran)
+        .getAllByRole("button")
+        .map((b) => b.getAttribute("aria-label")),
+    ).toEqual(["Copy statement of step 2"]);
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  it("keeps a long statement in a box that scrolls, takes focus and copies it whole", async () => {
+    const long = `SELECT count() FROM docs_a WHERE title != '${"x".repeat(20_000 - 50)}'`;
+    const { container } = await finished([counting(long), counting(twoSets)]);
+    const [first, second] = screen.getAllByTestId("assistant-step-statement-region");
+    expect(first).toHaveClass("max-h-80", "overflow-auto");
+    expect(first).toHaveAttribute("tabIndex", "0");
+    expect(first).toHaveAccessibleName("Statement of step 1");
+    expect(second).toHaveAccessibleName("Statement of step 2");
+    const copy = screen.getByRole("button", { name: "Copy statement of step 1" });
+    // The button is outside the box, so it is reached without scrolling it.
+    expect(first.contains(copy)).toBe(false);
+    const user = userEvent.setup();
+    await user.click(copy);
+    expect(await navigator.clipboard.readText()).toBe(long);
+    // Tab moves from the copy button into the box it copies.
+    copy.focus();
+    await user.tab();
+    expect(first).toHaveFocus();
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  it("shows no statement a server sends as anything but text", async () => {
+    await finished([counting(7)]);
+    expect(within(screen.getByTestId("assistant-steps")).getByText("Running a SQL query")).toBeInTheDocument();
+    expect(screen.queryByTestId("assistant-step-statement")).toBeNull();
+  });
+
+  it("shows no step from a server whose steps carry no label", async () => {
+    const s = sse();
+    answers.push(() => s);
+    render(<AssistantChat namespace="team" blocked={null} />);
+    await ask("When?");
+    await act(async () => s.raw(steps({ op: "memory.search", text: "Searched memories", ok: true })));
+    expect(screen.getByText("Answering…")).toBeInTheDocument();
+    expect(screen.queryByText("Searched memories")).toBeNull();
+    await act(async () => {
+      s.text("On Fridays.");
+      s.raw(citationsEvent([], "none"));
+      s.done();
+    });
+    await waitFor(() => expect(useChat.getState().answering).toBe(false));
+    expect(screen.queryByRole("button", { name: /^What it read/ })).toBeNull();
+  });
+});
+
 describe("asking again", () => {
   /** One answered turn: its question, its answer text and the event before [DONE]. */
   async function answered(question: string, text: string, extra = "") {
@@ -830,8 +1156,8 @@ describe("asking again", () => {
     // Ask again goes once the answer starts: the focus is in the question field, not lost.
     expect(screen.getByLabelText("Question")).toHaveFocus();
     expect(calls[2].body.messages).toEqual([
-      { role: "user", content: `${ON_PAGE}Who owns billing?` },
-      { role: "assistant", content: "Ada does." },
+      { role: "user", content: `${ON_PAGE}Who owns billing?`, speaker: "asker" },
+      { role: "assistant", content: "Ada does.", speaker: "assistant" },
       { role: "user", content: `${ON_PAGE}Since when?` },
     ]);
     await act(async () => {

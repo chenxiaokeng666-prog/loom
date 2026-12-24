@@ -22,12 +22,20 @@ it could not read. With no answer at all, a search is the flat concurrent
 fan-out, which searches everything; otherwise a namespace without an answer
 counts as private and is read in the first pass. Under the all_mine fan-out
 cap a failed lookup cuts in plain order.
+
+Under the Postgres authority the misses are read from the registry's Postgres head, and
+a registry notice drops the entry of the namespace it names, or every entry of the org
+for a move that names none (`grant_cache.on_namespace`), so a change made in another
+process is not served once its notice arrived.
 """
 
 from __future__ import annotations
 
 import logging
-import time
+
+from server.core import pg, pg_registry
+from server.core.registry_snapshots import NamedEntries
+from server.core.ttl_cache import TtlCache
 
 log = logging.getLogger(__name__)
 
@@ -35,13 +43,9 @@ log = logging.getLogger(__name__)
 # from memory, short enough that an operator flipping visibility sees search
 # ordering follow within a minute.
 _TTL_S = 60.0
-# Bounded so a hostile or buggy caller cannot grow this without limit. On
-# overflow the whole map is dropped rather than evicting one entry: a miss costs
-# one query and repopulates.
-_MAX_ENTRIES = 5000
 
-# (org, namespace) -> (expires_at_monotonic, visibility)
-_cache: dict[tuple[str, str], tuple[float, str]] = {}
+# (org, namespace) -> visibility
+_cache: NamedEntries[str] = NamedEntries(TtlCache(_TTL_S, name="identity.visibility", maxsize=5000))
 
 
 def reset() -> None:
@@ -56,47 +60,53 @@ async def visibility_map(org: str, namespaces: list[str]) -> dict[str, str]:
     partial map on error rather than raising; a namespace absent from the result
     has no row or could not be read, and the caller decides what that means.
     """
-    now = time.monotonic()
     out: dict[str, str] = {}
     missing: list[str] = []
     for ns in namespaces:
         hit = _cache.get((org, ns))
-        if hit is not None and hit[0] > now:
-            out[ns] = hit[1]
+        if hit is not None:
+            out[ns] = hit
         else:
             missing.append(ns)
 
     if not missing:
         return out
 
-    from server.core.ch import get_client
     from server.observability.otel import traced
 
+    before = _cache.before_read(org)
+    store = "pg" if pg.enabled() else "ch"
     try:
         with traced(
-            "ch.query.namespace_visibility",
+            f"{store}.query.namespace_visibility",
             namespaces=len(missing),
             cached=len(out),
         ):
-            rows = await get_client().query_all(
-                """
-                SELECT namespace, toString(visibility) AS visibility
-                FROM loom.namespaces FINAL
-                WHERE org = {org:String} AND namespace IN {ns:Array(String)}
-                """,
-                params={"org": org, "ns": missing},
-            )
+            if store == "pg":
+                rows = await pg_registry.select(
+                    ("namespace", "visibility"),
+                    "org = $1 AND namespace = ANY($2::text[])",
+                    org,
+                    missing,
+                )
+            else:
+                from server.core.ch import get_client
+
+                rows = await get_client().query_all(
+                    """
+                    SELECT namespace, toString(visibility) AS visibility
+                    FROM loom.namespaces FINAL
+                    WHERE org = {org:String} AND namespace IN {ns:Array(String)}
+                    """,
+                    params={"org": org, "ns": missing},
+                )
     except Exception as e:  # noqa: BLE001 — fail open: callers search every namespace
         log.warning("namespace visibility lookup failed (non-fatal): %s", e)
         return out
 
-    if len(_cache) + len(rows) > _MAX_ENTRIES:
-        _cache.clear()
-
-    expires = time.monotonic() + _TTL_S
     for r in rows:
         ns = str(r["namespace"])
         vis = str(r.get("visibility") or "private")
-        _cache[(org, ns)] = (expires, vis)
+        _cache.put((org, ns), vis, before)
         out[ns] = vis
     return out

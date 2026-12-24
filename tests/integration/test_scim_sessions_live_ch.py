@@ -13,6 +13,7 @@ import pytest
 from server.auth import claims, oauth, oauth_store
 from server.auth.login import SignInUnavailable
 from server.auth.oauth_store import ClickHouseStore, Device, Grant, token_id
+from server.core import org_registry
 from server.core.secrets_at_rest import unseal
 from server.identity.app.claim_release import release_claim
 from server.settings import settings
@@ -74,8 +75,11 @@ class Sessions(ClickHouseStore):
 async def sessions(people: People, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Sessions]:
     store = Sessions(people)
     monkeypatch.setattr(oauth, "store", store)
-    monkeypatch.setattr(settings, "jwt_secret", "unit-native-session-sealing-root")
+    monkeypatch.setattr(settings, "sealing_secret", "native-session-sealing-root-" + "0" * 32)
     monkeypatch.setattr(settings, "oauth_login_provider", "")
+    # A cell's process holds its org registry; the test org is active in it.
+    monkeypatch.setattr(org_registry, "_loaded", True)
+    monkeypatch.setattr(org_registry, "_orgs", {people.org: "active"})
     try:
         yield store
     finally:

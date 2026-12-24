@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
+from server.core import org_registry
 from server.core.datetimes import naive_utc_now_seconds as _now
 from server.llm import customer
 from server.settings import settings
@@ -48,9 +49,7 @@ def due_scope() -> list[tuple[str, str]]:
     restricted ones are skipped by the pass, so they are not in scope."""
     from server.tracker.domain.namespaces import configured_namespaces
 
-    return sorted(
-        (cfg.org, ns) for ns, cfg in configured_namespaces().items() if not cfg.restricted
-    )
+    return [(cfg.org, cfg.namespace) for cfg in configured_namespaces() if not cfg.restricted]
 
 
 @dataclass
@@ -121,7 +120,9 @@ async def _run(
     started = time.monotonic()
     repo = repo or TrackerLinksRepo()
     make = source_factory or tracker_source
-    for ns, cfg in sorted(configured_namespaces().items()):
+    refused = await org_registry.work_refused()
+    for cfg in org_registry.taken(configured_namespaces(), refused, lambda cfg: cfg.org):
+        ns = cfg.namespace
         if cfg.restricted:
             # the table would hold the private record's titles in loom; a
             # restricted namespace answers `not_computed` until a title-free
@@ -162,7 +163,7 @@ async def refit_dupcheck(
     """The weekly refit of tracker.duplicate_check's logistic fit
     for this namespace — due when the stored fit is `tracker_dupcheck_refit_interval_s`
     old; the pass counts fits, the rows fitted, the in-sample AUC and the
-    namespaces skipped (fresh, restricted, no gold, off). Raises only a call the
+    namespaces skipped (every outcome but a stored fit). Raises only a call the
     model-call switch holds (`customer.HOLDS`), on which the pass skips the namespace."""
     from server.tracker.app import dupcheck_fit as df
 

@@ -158,12 +158,19 @@ def unfinished_line(error: BaseException) -> str | None:
 
 @asynccontextmanager
 async def model_command() -> AsyncIterator[None]:
-    """The permanent lifecycle also holds the reversible model-work admission."""
+    """The permanent lifecycle also holds the reversible model-work admission. It first
+    unwraps the key manager's root (`sealing.refresh`), so the saved model configuration,
+    and every stored value the command opens or seals after it, meets the root the server
+    holds."""
+    from server.auth import sealing
+
+    await sealing.refresh()
     async with participant_command():
         keeper: asyncio.Task[SystemExit | KeyboardInterrupt | None] | None = None
         try:
-            await load_active_configuration()
+            # A live override can allow the saved local model server's host.
             loaded = await _adopt_overrides()
+            await load_active_configuration()
             keeper = asyncio.create_task(
                 _keep_overrides(loaded), name="loom-cli-settings-overrides"
             )

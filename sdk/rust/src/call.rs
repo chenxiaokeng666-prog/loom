@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use reqwest::header::HeaderMap;
+use serde_json::Value;
 
-use crate::{Error, RetryPolicy};
+use crate::{session_protection::decode_answer, Error, RetryPolicy};
 
 /// Overrides for one logical call. Unset fields use the client's defaults.
 ///
@@ -40,14 +41,14 @@ impl CallOptions {
         self
     }
 
-    pub(crate) fn validate(&self, replayable: bool) -> Result<(), Error> {
+    pub(crate) fn validate(&self, resendable: bool) -> Result<(), Error> {
         if self.timeout.is_some_and(|timeout| timeout.is_zero()) {
             return Err(Error::Input("call timeout must be positive".into()));
         }
         if let Some(retry) = &self.retry {
             retry.validate()?;
         }
-        if self.idempotency_key.is_some() && !replayable {
+        if self.idempotency_key.is_some() && !resendable {
             return Err(Error::Input(
                 "idempotency_key requires a declared idempotent write".into(),
             ));
@@ -102,6 +103,54 @@ pub struct CallMetadata {
     pub attempts: u64,
     pub hint: Option<String>,
     pub hint_code: Option<String>,
+    /// The answer's `degraded` entries, `provider: effect (kind)` each. Empty when nothing degraded.
+    pub degraded: Vec<String>,
+    /// The request fields this server served the call without. Empty when it applied them all.
+    pub ignored_args: Vec<String>,
+    pub(crate) reply_cut: ReplyCut,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReplyCut {
+    None,
+    Resumable,
+    Unresumable,
+}
+
+/// The notes the transport adds to an op's answer.
+#[derive(Default, serde::Deserialize)]
+struct Notes {
+    #[serde(default)]
+    degraded: Vec<String>,
+    #[serde(default)]
+    ignored_args: Vec<String>,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct PaginationEnvelope {
+    #[serde(default)]
+    truncated: Value,
+    #[serde(default)]
+    cut: Value,
+    #[serde(default)]
+    next_cursor: Value,
+}
+
+impl PaginationEnvelope {
+    fn reply_cut(&self, op: &str) -> ReplyCut {
+        if self.truncated.as_bool() != Some(true) {
+            return ReplyCut::None;
+        }
+        let next = &self.cut["next"];
+        let resumes = self.next_cursor.as_str().is_some_and(|cursor| {
+            next["op"].as_str() == Some(op) && next["arguments"]["cursor"].as_str() == Some(cursor)
+        });
+        if resumes {
+            ReplyCut::Resumable
+        } else {
+            ReplyCut::Unresumable
+        }
+    }
 }
 
 impl CallMetadata {
@@ -116,6 +165,9 @@ impl CallMetadata {
             attempts,
             hint: None,
             hint_code: None,
+            degraded: Vec::new(),
+            ignored_args: Vec::new(),
+            reply_cut: ReplyCut::None,
         }
     }
 
@@ -130,6 +182,21 @@ impl CallMetadata {
         self.rate_limit = rate_limit(headers);
         self.hint = text(headers, "x-loom-hint");
         self.hint_code = text(headers, "x-loom-hint-code");
+    }
+
+    /// Reads the answer's notes, defaulting to none if they cannot be decoded.
+    pub(crate) fn record_notes(&mut self, op: &str, body: &[u8]) {
+        let notes: Notes = serde_json::from_slice(body).unwrap_or_default();
+        self.degraded = notes.degraded;
+        self.ignored_args = notes.ignored_args;
+        self.reply_cut = match op {
+            "knowledge.list" | "conversation.list" | "audit.list" => {
+                decode_answer::<PaginationEnvelope>(body)
+                    .unwrap_or_default()
+                    .reply_cut(op)
+            }
+            _ => ReplyCut::None,
+        };
     }
 }
 
@@ -147,7 +214,9 @@ pub struct CallResult<T> {
 #[non_exhaustive]
 pub struct CallFailure {
     pub error: Error,
-    /// None for validation or encoding failures before dispatch.
+    /// None for validation or encoding failures before dispatch, and for an
+    /// automatic call that session protection refused before any attempt was sent.
+    /// A refused resend carries the metadata of the attempt sent before it.
     pub metadata: Option<Box<CallMetadata>>,
 }
 
@@ -245,6 +314,59 @@ mod tests {
             ("app;dur=bad", None),
         ] {
             assert_eq!(app_duration_ms(raw), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn record_notes_reads_both_lists_and_tolerates_any_body() {
+        let mut metadata = CallMetadata::new("sent", 1);
+        assert!(metadata.degraded.is_empty() && metadata.ignored_args.is_empty());
+        let notes = |metadata: &mut CallMetadata, body: &str| {
+            metadata.record_notes("knowledge.list", body.as_bytes());
+            (metadata.degraded.clone(), metadata.ignored_args.clone())
+        };
+        let text = |items: &[&str]| -> Vec<String> {
+            items.iter().map(|item| (*item).to_owned()).collect()
+        };
+        assert_eq!(
+            notes(
+                &mut metadata,
+                r#"{"results":[],"degraded":["rerank: input_order_kept (ReadTimeout)"],"ignored_args":["future_field"]}"#,
+            ),
+            (
+                text(&["rerank: input_order_kept (ReadTimeout)"]),
+                text(&["future_field"])
+            )
+        );
+        assert_eq!(
+            notes(&mut metadata, r#"{"degraded":["a: b (c)"],"org":"acme"}"#),
+            (text(&["a: b (c)"]), text(&[]))
+        );
+        assert_eq!(
+            notes(
+                &mut metadata,
+                r#"{"ignored_args":["x","y"],"nested":{"degraded":["inner"]}}"#
+            ),
+            (text(&[]), text(&["x", "y"]))
+        );
+        for body in [
+            r#"{"org":"acme"}"#,
+            "{}",
+            "[]",
+            "null",
+            r#""text""#,
+            "7",
+            "not json",
+            "",
+            r#"{"degraded":"x"}"#,
+            r#"{"ignored_args":[1]}"#,
+            r#"{"degraded":["kept"],"ignored_args":[1]}"#,
+            r#"{"degraded":null}"#,
+            r#"{"degraded":["a"],"degraded":["b"]}"#,
+        ] {
+            // Each unreadable body follows a noted one: the lists are replaced, never kept.
+            notes(&mut metadata, r#"{"degraded":["d"],"ignored_args":["i"]}"#);
+            assert_eq!(notes(&mut metadata, body), (text(&[]), text(&[])), "{body}");
         }
     }
 }

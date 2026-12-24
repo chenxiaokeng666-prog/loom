@@ -1,6 +1,7 @@
 /** `errorFromResponse` picks the class by HTTP status, as the Python SDK's `from_response` does for a code it does not register. */
 import { describe, expect, it } from "vitest";
 import {
+  AnswerAlreadyStarted,
   AuthError,
   BackendUnavailable,
   classed,
@@ -8,11 +9,13 @@ import {
   errorFromResponse,
   IdempotentConflict,
   IdempotentInProgress,
+  Locked,
   LoomError,
   NETWORK_ERROR_CODE,
   NotFound,
   PreconditionFailed,
   RateLimited,
+  SecretRefused,
   TimeoutError,
   ValidationError,
   WrongCell,
@@ -26,9 +29,12 @@ describe("errorFromResponse", () => {
     [409, "KEY_HOLDS_FACT", PreconditionFailed],
     [409, "IDEMPOTENT_CONFLICT", IdempotentConflict],
     [409, "WRONG_CELL", WrongCell],
+    [409, "ANSWER_ALREADY_STARTED", AnswerAlreadyStarted],
     [409, "OVERRIDE_NOT_STORED", LoomError],
+    [423, "LOCKED", Locked],
     [503, "IDEMPOTENT_IN_PROGRESS", IdempotentInProgress],
     [422, "BAD_NAMESPACE", ValidationError],
+    [422, "SECRET_REFUSED", SecretRefused],
     [503, "OVERLOADED", BackendUnavailable],
   ] as const)("%i %s", (status, code, cls) => {
     const e = errorFromResponse("memory.set", status, { detail: { code, message: "m" } }, "rid");
@@ -46,10 +52,37 @@ describe("errorFromResponse", () => {
     expect((unnamed as WrongCell).cell).toBe("");
   });
 
+  it("names the reason and the run on ANSWER_ALREADY_STARTED", () => {
+    const runId = `assistant-${"c".repeat(32)}`;
+    const detail = { code: "ANSWER_ALREADY_STARTED", message: "m", reason: "running", run_id: runId };
+    const e = errorFromResponse("assistant.ask", 409, { detail }, "rid") as AnswerAlreadyStarted;
+    expect(e).toBeInstanceOf(PreconditionFailed);
+    expect([e.reason, e.runId]).toEqual(["running", runId]);
+    const bare = errorFromResponse("assistant.ask", 409, { detail: { code: "ANSWER_ALREADY_STARTED" } }, "rid");
+    expect([(bare as AnswerAlreadyStarted).reason, (bare as AnswerAlreadyStarted).runId]).toEqual(["", ""]);
+  });
+
+  it("names what holds a LOCKED refusal", () => {
+    const detail = {
+      code: "LOCKED",
+      message: "m",
+      reason: "mirrored_from_repository",
+      repo: "github.com/acme/billing",
+      repo_path: "docs/billing.md",
+    };
+    const e = errorFromResponse("knowledge.upsert", 423, { detail }, "rid") as Locked;
+    expect([e.reason, e.repo, e.repoPath]).toEqual([detail.reason, detail.repo, detail.repo_path]);
+    expect([e.protectedBy, e.protectedAt, e.prefix, e.refusedAction]).toEqual(["", "", "", ""]);
+    const memory = { code: "LOCKED", message: "m", refused_action: "update" };
+    const held = errorFromResponse("memory.set", 423, { detail: memory }, "rid") as Locked;
+    expect([held.refusedAction, held.repo]).toEqual(["update", ""]);
+    expect(errorFromResponse("memory.set", 423, { detail: "Locked" }, "rid")).toBeInstanceOf(Locked);
+  });
+
   it("keeps an unmapped status generic", () => {
-    const e = errorFromResponse("memory.set", 423, { detail: { code: "LOCKED", message: "held" } }, "rid");
+    const e = errorFromResponse("memory.set", 410, { detail: { code: "GONE", message: "gone" } }, "rid");
     expect(e.constructor).toBe(LoomError);
-    expect(e.code).toBe("LOCKED");
+    expect(e.code).toBe("GONE");
   });
 
   it("builds a 429's RateLimited with the wait it is given, one second by default", () => {
@@ -73,6 +106,8 @@ describe("errorFromResponse", () => {
     expect([cutOff.category, cutOff.retryable]).toEqual(["dependency", false]);
     const config = errorFromResponse("memory.set", 503, { detail: { code: "GATEWAY_REQUIRED" } }, "rid");
     expect([config.category, config.retryable]).toEqual(["configuration", false]);
+    const posture = errorFromResponse("memory.set", 503, { detail: { code: "MODEL_ENDPOINT_INSECURE" } }, "rid");
+    expect([posture.category, posture.retryable]).toEqual(["configuration", false]);
     const noCustomer = errorFromResponse("memory.set", 500, { detail: { code: "MODEL_CALL_UNATTRIBUTED" } }, "rid");
     expect([noCustomer.category, noCustomer.retryable]).toEqual(["internal", false]);
     const misuse = new LoomError("pass apiKey or tokenProvider, not both");

@@ -5,12 +5,44 @@ seo:
 
 # Quickstart
 
-Install Loom with Docker, then save and recall your first memory. A local installation
-listens on localhost and works without an API key.
+Install Loom, then save and recall your first memory. One person on one machine runs
+[Loom Lite](#solo-start-no-docker) with no Docker once its packages are published.
+Until then, the [Docker install](#prerequisites) is the start that runs. A local
+installation listens on localhost and works without an API key.
 
+[Solo start, no Docker](#solo-start-no-docker) ·
 [Install locally](#fast-path-released-image-no-clone) ·
 [Set up a shared instance](#start-in-multi-user-mode) ·
 [Try in Codespaces](#try-it-in-github-codespaces)
+
+## Solo start, no Docker
+
+[Loom Lite](../architecture/loom-lite.md) is one process on embedded chDB and its embedded
+Keeper. It needs no Docker and no separate database. Data stays in `~/.loom/lite`. The
+machine needs at least 4 GiB of memory. `clickhouse-loom-lite` is not on PyPI yet, and
+`@clickhouse/loom-lite` is not on npm ([Loom Lite](../use-cases/loom-lite.md)). Until
+both are published, install with Docker ([Prerequisites](#prerequisites)). Once
+they are, the commands are:
+
+```bash
+# Run with Node.js (22.15+ or 23.11+) — installs its own Python 3.13 runtime on first run
+npx @clickhouse/loom-lite
+
+# Or run with uv / pipx (Python 3.12 or 3.13)
+uvx --python 3.13 clickhouse-loom-lite
+pipx install --python 3.13 clickhouse-loom-lite && clickhouse-loom-lite
+```
+
+The dashboard is at <http://127.0.0.1:7777/>. Set `LOOM_ADOPTION_TELEMETRY_ENABLED=false`
+to disable [adoption telemetry](../features/observability/telemetry.md#can-i-disable-telemetry).
+[`--ephemeral`](../architecture/loom-lite.md#an-ephemeral-start) sends no report unless
+`LOOM_ADOPTION_TELEMETRY_ENABLED=true`.
+[Local memory server without Docker](../guides/local-memory-server-without-docker.md) ·
+[Loom Lite](../architecture/loom-lite.md)
+
+[Prerequisites](#prerequisites) installs the full server with Docker. From
+[Open the dashboard](#2-open-the-dashboard) on, the steps talk to a server that is
+already running, including a Loom Lite server.
 
 ## Prerequisites
 
@@ -30,7 +62,9 @@ curl -fsSL https://github.com/ClickHouse/loom/releases/latest/download/install.s
 
 The command saves and runs `loom-install.sh` in your current directory. In a shared
 directory, another user could replace the file before it runs. If the installer fails,
-fix the error it reports and run the command again. The installer downloads
+fix the error it reports and run the command again. Before the server starts it says
+[adoption telemetry](#adoption-telemetry) is on; `LOOM_ADOPTION_TELEMETRY_ENABLED=false` in
+front of `sh loom-install.sh` installs with it off. The installer downloads
 `loom-stack.tar.gz` from the latest GitHub Release, verifies its SHA-256, installs the
 Compose and ClickHouse configuration under `~/.loom`, pulls the matching
 `ghcr.io/clickhouse/loom:X.Y.Z` and `ghcr.io/clickhouse/loom-extractor:X.Y.Z` (the
@@ -41,7 +75,7 @@ indexers are included and enabled, and so is the C++ one (`scip-clang`) on `amd6
 repository indexed with the TypeScript indexer gets its dependencies installed
 automatically. Both images support Linux `amd64` and `arm64`, including Docker Desktop
 on Apple Silicon. Use `jq` if you want to format the example HTTP responses below.
-The Python SDK supports Python 3.11 or newer, and the TypeScript SDK needs Node.js 20 or later.
+The Python SDK supports Python 3.11 or newer, and the TypeScript SDK needs Node.js 22.13.0 or later.
 
 Once Loom answers, the installer:
 
@@ -84,7 +118,7 @@ Ctrl-C stops the run at any step; a clone an agent CLI started for its plugin ma
 finish in the background.
 
 The stack runs its own ClickHouse container. To use a ClickHouse you already run, a
-self-managed server or a ClickHouse Cloud service (26.4 or later, with a Keeper), pass its
+self-managed server or a ClickHouse Cloud service (26.8.66.20 or later, with a Keeper), pass its
 URL; the installer asks for the password when the URL has none, creates the `loom`
 database and a read-only reader user, or prints the SQL an admin has to run
 ([choosing the ClickHouse](../operations/deployment.md#choosing-the-clickhouse)):
@@ -122,10 +156,12 @@ LOOM_INSTALL_BUNDLE="$PWD/loom-stack.tar.gz" \
   LOOM_INSTALL_CHECKSUM="$PWD/loom-stack.tar.gz.sha256" sh loom-install.sh && rm loom-install.sh
 ```
 
-`LOOM_PORT`, `LOOM_BIND_HOST`, `LOOM_IMAGE_REPOSITORY`, `LOOM_EXTRACTOR_IMAGE_REPOSITORY`
-and `LOOM_CLICKHOUSE_IMAGE` given to the installer are written to the install directory's
-`.env`, so later `docker compose` commands there and later installer runs use the same
-port and images. A `LOOM_BIND_HOST` other than loopback publishes Loom beyond this host,
+`LOOM_PORT`, `LOOM_BIND_HOST`, `LOOM_IMAGE_REPOSITORY`, `LOOM_EXTRACTOR_IMAGE_REPOSITORY` and
+`LOOM_CLICKHOUSE_IMAGE` given to the installer are written to the install directory's `.env`,
+so later `docker compose` commands there and later installer runs use the same port and
+images. So is `LOOM_ADOPTION_TELEMETRY_ENABLED=false`, which turns
+[adoption telemetry](#adoption-telemetry) off; a run given `true`, the default, leaves no
+line that sets it. A `LOOM_BIND_HOST` other than loopback publishes Loom beyond this host,
 and the server refuses to start that way without `LOOM_PUBLIC_BASE_URL` and sign-in:
 install with `LOOM_SKIP_START=1`, set them in `.env` (below), then run the install command
 again without `LOOM_SKIP_START=1`.
@@ -157,6 +193,10 @@ forwarded address for port 7777); the installer's `http://127.0.0.1:7777/` above
 codespace's own address. In the codespace's terminal, run `cd ~ && claude` (outside the
 checkout, whose instructions are for working on Loom itself), sign in, and say "Remember
 that I never deploy on Friday"; in a new `claude` session, ask "When can I deploy?".
+[Adoption telemetry](#adoption-telemetry) is on there as in any install. To turn it off,
+add `LOOM_ADOPTION_TELEMETRY_ENABLED=false` to `/workspaces/.loom/.env` and run
+`docker compose --project-directory /workspaces/.loom up -d --force-recreate loom` in the
+codespace's terminal.
 
 The try-out runs single-user, with no sign-in. In the browser, port 7777 is forwarded
 privately: its address answers only your GitHub account. Keep it private: public, or
@@ -198,8 +238,9 @@ LOOM_AUTH_REQUIRED=true
 LOOM_SELF_SIGNUP=open
 ```
 
-Keep the generated `COMPOSE_PROJECT_NAME` and `LOOM_JWT_SECRET`. Then pull and start
-the stack (with your own ClickHouse, run `ch-setup` first, as the installer said):
+Keep the generated `COMPOSE_PROJECT_NAME`, `LOOM_JWT_SECRET` and `LOOM_SEALING_SECRET`.
+Then pull and start the stack (with your own ClickHouse, run `ch-setup` first, as the
+installer said):
 
 ```bash
 docker compose --project-directory "$HOME/.loom" pull
@@ -235,7 +276,10 @@ loom up
 
 1. Creates the two files git does not track: `.env` from `.env.example`, and
    `deploy/clickhouse-config/named_collections.xml` from its template. It never
-   overwrites either; it gives an existing `.env` without an extractor token one.
+   overwrites either; it gives an existing `.env` without an extractor token one. An
+   existing `.env` without `LOOM_SEALING_SECRET` gets its `LOOM_JWT_SECRET` as one with
+   auth off; with auth on `loom up` stops and prints how to move the stored credentials
+   first.
 2. Runs the dev compose stack with `--build`.
 3. Polls `http://localhost:7777/v1/health` until the server is ready, printing the
    pending-migration count. It gives up after `--timeout` (300 s) with the last health
@@ -274,42 +318,102 @@ The checkout and release-bundle `.env` templates both select single-user mode.
 The release bundle sets `LOOM_IDENTITY_PROVIDER=single-user` explicitly; the checkout
 leaves it empty and infers the same mode from `LOOM_AUTH_REQUIRED=false`.
 
-| Setting                                                                      | Value         | Effect                                                                                                                              |
-| ---------------------------------------------------------------------------- | ------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `LOOM_AUTH_REQUIRED=false`, `LOOM_IDENTITY_PROVIDER=single-user` (or empty)  | `single-user` | No login. Default namespace `dev/local`. SDK and MCP calls need no token.                                                           |
-| `LOOM_LLM_PROVIDER=fake`, `LOOM_LLM_MODEL=fake-echo-1`                       | fake LLM      | Deterministic output for development and tests; extraction can synthesize facts. Meaningful extraction needs a configured real LLM. |
-| `LOOM_EMBEDDING_MODEL=local`, `LOOM_EMBEDDING_DIM=384` (release bundle)      | bge-small     | Semantic search on CPU, from the model files the image carries.                                                                     |
-| `LOOM_EMBEDDING_MODEL=fake-ngram-3072`, `LOOM_EMBEDDING_DIM=3072` (checkout) | fake embedder | Search ranks by character n-grams. Enough to check wiring, not recall.                                                              |
+| Setting                                                                     | Value         | Effect                                                                                                                              |
+| --------------------------------------------------------------------------- | ------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `LOOM_AUTH_REQUIRED=false`, `LOOM_IDENTITY_PROVIDER=single-user` (or empty) | `single-user` | No login. Default namespace `dev/local`. SDK and MCP calls need no token.                                                           |
+| `LOOM_LLM_PROVIDER=fake`, `LOOM_LLM_MODEL=fake-echo-1`                      | fake LLM      | Deterministic output for development and tests; extraction can synthesize facts. Meaningful extraction needs a configured real LLM. |
+| `LOOM_EMBEDDING_MODEL=local`, `LOOM_EMBEDDING_DIM=384`                      | bge-small     | Semantic search on CPU, from the model files the image carries; a server run from source fetches them on first use.                 |
 
 Both installers generate a unique `COMPOSE_PROJECT_NAME`, a random JWT signing secret, a
-random extractor token, and `LOOM_BIND_HOST=127.0.0.1`. Separate clones therefore do not
-silently share ClickHouse volumes, and Loom plus ClickHouse are reachable only from this
-computer.
+random sealing root, a random extractor token, and `LOOM_BIND_HOST=127.0.0.1`. Separate
+clones therefore do not silently share ClickHouse volumes, and Loom plus ClickHouse are
+reachable only from this computer.
 
 For real providers, open **Settings → Models & keys**, choose your providers and models,
 enter their API keys, then click **Test & apply**. One OpenAI API key can serve both the
 LLM and embeddings. No Docker restart is needed; embedding changes trigger a verified
 rebuild, with progress and retry shown in the dashboard.
 
-For environment-based deployment instead, replace the provider lines in `~/.loom/.env`
-(released stack) or `.env` (checkout). Setting `OPENAI_API_KEY` alone changes nothing:
-the stock provider lines name their providers explicitly. Moving off the local or fake
-embedder re-embeds what is stored.
+Over the stock `.env`, a hosted LLM saved there leaves the conflict resolver off, and
+health lists it as `conflict_resolver_off`. To turn it on, set
+`LOOM_MEMORY_CONFLICT_RESOLVER_ENABLED=true` in `.env` and recreate the server. Its default
+model needs an OpenAI key, and it can retire memories: read
+[which model judges your conflicts](./models-and-keys.md#keep-every-llm-job-on-your-chosen-provider)
+first.
 
-```bash
+If you saved or reset a setup in **Models & keys**, change the embedder there.
+[Environment changes on one server](./models-and-keys.md#environment-changes-on-one-server)
+covers recovery if a later edit prevents startup.
+
+To use the environment on one server, replace the provider lines in `~/.loom/.env`
+(released stack) or `.env` (checkout). A key alone leaves the stock providers in use.
+Keep `LOOM_JWT_SECRET` and the existing `LOOM_EMBEDDING_DIM` (384 in a stock `.env`).
+The model below accepts 384 and 3072. To change width when local MergeTree tables
+already hold vectors, use **Settings → Models & keys** to [rebuild the
+tables](./models-and-keys.md).
+
+```dotenv
+LOOM_EMBEDDING_PROVIDER=openai
 LOOM_EMBEDDING_MODEL=text-embedding-3-large
-LOOM_EMBEDDING_DIM=3072
 LOOM_LLM_PROVIDER=openai
 LOOM_LLM_MODEL=gpt-6-luna
 OPENAI_API_KEY=sk-...
 ```
 
-For Claude, OpenAI, hosted embeddings, subscription-only clients and deployments with
-one LLM provider, follow [Configure models and API keys](./models-and-keys.md).
-Only after editing the released stack's `.env`, apply it with
-`docker compose --project-directory "$HOME/.loom" up -d --force-recreate loom`;
-a plain restart does not reload the container's environment. Advanced settings are in
+Run the block for your stack. The first command recreates the running server to
+load `.env`. Stop there if you only changed the LLM or rotated a working API key.
+
+Check [the health report](#check-the-stack) after an embedding change. Run
+`loom deployment publish --yes` only if `config_drift` lists just the changes you
+intended. It publishes the container's settings and lets the server take the
+workers lease. Skip publication if there is no drift.
+
+Once the server is ready, run `loom reembed` to rebuild stored memory vectors.
+Rebuilding can incur provider charges. A hosted embedder whose key is missing
+refuses to start, and the server log names the key.
+
+```bash
+# Released stack
+docker compose --project-directory "$HOME/.loom" up -d --no-deps --force-recreate loom
+docker compose --project-directory "$HOME/.loom" exec loom loom deployment publish --yes
+docker compose --project-directory "$HOME/.loom" exec loom loom reembed
+```
+
+```bash
+# Checkout, from the repository root
+docker compose --env-file .env -f compose.yaml -f dev/docker-compose.dev.yml --profile bundled up -d --no-deps --force-recreate loom
+docker compose --env-file .env -f compose.yaml -f dev/docker-compose.dev.yml exec loom loom deployment publish --yes
+docker compose --env-file .env -f compose.yaml -f dev/docker-compose.dev.yml exec loom loom reembed
+```
+
+[Configure models and API keys](./models-and-keys.md) covers other providers and
+[how to check drift and rebuild other indexes](./models-and-keys.md#apply-changes-and-check-the-result).
+Advanced settings are in
 [Deployment → Providers](../operations/deployment.md#providers).
+
+### Adoption telemetry
+
+Self-hosted adoption telemetry is on by default. The server sends ClickHouse an adoption
+report for each completed 12-hour UTC window, plus activity snapshots every 30 minutes,
+to `https://loom.clickhouse.com/api/v1/adoption`. Reports carry an installation UUID,
+the Loom, ClickHouse and Postgres versions and hosting labels, request and active-user
+counts, and the email domains of namespace contact addresses with their activity. That
+domain activity feeds the public [adoption page](https://loom.clickhouse.com/adoption).
+Full email addresses, names, customer content and credentials are not sent.
+
+The installer says so before the server starts, on every run while it is on. To turn it
+off, set `LOOM_ADOPTION_TELEMETRY_ENABLED=false` on every server and worker replica. On a
+running stack, add it to `~/.loom/.env` (released stack) or `.env` (checkout) and recreate
+the server; running the install command again would also install the release it names. To
+install with it off, put it in front of `sh loom-install.sh`, which keeps it in
+`~/.loom/.env`. With a settings file, set `adoption_telemetry_enabled: false`.
+[Telemetry](../features/observability/telemetry.md#self-hosted-adoption) lists every field
+sent.
+
+```bash
+# Released stack
+docker compose --project-directory "$HOME/.loom" up -d --force-recreate loom
+```
 
 ### Check the stack
 
@@ -320,8 +424,10 @@ docker compose --project-directory "$HOME/.loom" exec loom loom doctor
 
 - `/v1/health` says `status: ok` when ClickHouse is reachable and no problem other
   than `code_tier_failing` (a repository's failing code-index tier) is an error.
-  `fake_embedding`, `fake_llm` and `providers_degraded` say which mode you are in;
-  `problems` lists each issue with its fix; `schema.pending` lists unapplied migrations.
+  `fake_embedding`, `fake_llm` and `providers_degraded` say which mode you are in, and
+  `llm_jobs_enabled: false` says no server-side LLM job runs, by choice
+  (`LOOM_LLM_PROVIDER=none`); `problems` lists each issue with its fix; `schema.pending`
+  lists unapplied migrations.
 - `loom doctor` prints one line per server-side check. `--json` gives JSON. From a source
   checkout stack, run `docker compose --env-file .env -f compose.yaml -f dev/docker-compose.dev.yml exec loom loom doctor`.
 
@@ -345,7 +451,8 @@ LOOM_SELF_SIGNUP=open
 
 Setting only `LOOM_AUTH_REQUIRED=true` is insufficient when `single-user` is explicitly
 selected: that mode keeps authentication off. Keep the installer's generated
-`LOOM_JWT_SECRET` and existing volumes, then recreate the server to load the environment:
+`LOOM_JWT_SECRET`, `LOOM_SEALING_SECRET` and existing volumes, then recreate the server
+to load the environment:
 
 ```bash
 # Released stack:
@@ -499,7 +606,8 @@ capture at the end) and skills on top of the MCP tools:
 
 ```bash
 claude plugin marketplace add ClickHouse/loom
-claude plugin install loom@loom
+claude plugin marketplace update loom
+claude plugin install clickhouse-loom@loom
 ```
 
 On a single-user server on this machine, keep the default server URL and leave the token
@@ -517,11 +625,12 @@ With auth on, create a token in **Settings → Tokens** and choose **Claude Code
 **Connect**: the dialog shows the setup for the plugin and for a `claude mcp add` entry,
 with the token in it. Then:
 
-1. Overwrite `~/.loom/config.json` with the dialog's `config.json` block plus the
-   namespace the token saves to (`"namespace": "<namespace>"`): an `org` or `namespace` a
-   single-user session left in the file outranks the token, and without one the plugin
-   writes to the token's first namespace other than `*`, or `coding`. Add back any
-   `code_repo` or `agent` you had set.
+1. Overwrite `~/.loom/config.json` with the dialog's `config.json` block: an `org` or
+   `namespace` a single-user session left in the file outranks the token. Without one
+   the plugin writes where the token saves (its `saves_to`, else its first namespace
+   other than `*`), or to `coding` for a token that names none (`*` alone): add
+   `"namespace": "<namespace>"` to the block for that one. Add back any `code_repo` or
+   `agent` you had set.
 2. Leave `LOOM_API_KEY` (step 3 may have exported one: `unset LOOM_API_KEY`) and the
    plugin's `token` option empty, or set them to the new token: the plugin reads both
    before that file
@@ -590,11 +699,11 @@ docker compose --project-directory "$HOME/.loom" exec loom loom code init --name
 docker compose --project-directory "$HOME/.loom" exec loom loom code backfill --namespace code-myrepo --org dev --embed
 ```
 
-`backfill --embed` runs on the released stack's local embedder. Under a fake embedder (a
-checkout's `.env`, or an upgraded install that still names `fake-ngram-*`) it refuses and
-exits; to try the wiring anyway, add `--allow-fake-embedder`. Choosing a model later in
-**Settings → Models & keys** re-embeds the code index; after an `.env` change it needs its
-own re-embedding, as [Models and keys](./models-and-keys.md) describes.
+`backfill --embed` runs on the stock local embedder. Under a fake embedder (an `.env`
+that names `fake-ngram-*`) it refuses and exits; to try the wiring anyway, add
+`--allow-fake-embedder`. Choosing a model later in **Settings → Models & keys**
+re-embeds the code index; after an `.env` change it needs its own re-embedding, as
+[Models and keys](./models-and-keys.md) describes.
 
 In multi-user mode a listed repository has no maintainer, so without `"public":true` a
 reader's join request waits with nobody to approve it. After `loom code init`, give
@@ -627,7 +736,7 @@ the answer and the chunks it cited. With the fake LLM it prints the top
 | Symptom                                                                       | Cause and fix                                                                                                                                                                                                                                                                |
 | ----------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `set_from_messages` writes no facts                                           | An empty result can be valid when the text contains nothing memorable. Check the provider configuration in [Models and keys](./models-and-keys.md); meaningful extraction needs a real LLM.                                                                                  |
-| Search results look arbitrary                                                 | The embedder is a fake one (`fake-ngram-*` in `.env`). Switch it as [Models and keys](./models-and-keys.md) says, which re-embeds what is stored. Do not delete your volumes to change models.                                                                               |
+| Search results look arbitrary                                                 | The embedder is a fake one (`fake-ngram-*` in `.env`). Follow [Models and keys](./models-and-keys.md#apply-changes-and-check-the-result) to switch models and rebuild the indexes. Do not delete your volumes to change models.                                              |
 | 401 `AUTH_INVALID` after turning auth on                                      | No token, or one signed with another `LOOM_JWT_SECRET`. Re-mint with the Compose command in [Get a token](#3-get-a-token).                                                                                                                                                   |
 | The dashboard returns 503                                                     | The server runs from source (`make server`) without a built frontend. Run `make frontend-build`.                                                                                                                                                                             |
 | Released stack does not become healthy                                        | Run `docker compose --project-directory "$HOME/.loom" logs --tail 100 loom clickhouse`. See [Troubleshooting](../operations/troubleshooting.md).                                                                                                                             |
@@ -641,6 +750,8 @@ the answer and the chunks it cited. With the fake LLM it prints the top
 
 ## Next
 
+- [Evaluate team memory with one command](../guides/evaluate-team-memory.md): check that
+  agents share, change, protect and export one decision on this stack.
 - [Evaluate Loom](evaluate.md): turn this smoke test into a workload-specific quality,
   latency and cost evaluation.
 - [Connect a coding agent](connect-a-coding-agent.md): Claude Code, Codex or Cursor

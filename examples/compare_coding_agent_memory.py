@@ -25,7 +25,7 @@ from server.auth.jwt import mint_token
 from server.cli.sql_access import _login_check
 from server.code.app.index.gitrepo import auth_env
 from server.code.app.index.repo_registry import refresh_db_repos
-from server.code.app.repo_admin import _register
+from server.code.app.repo_admin import register_local_checkout
 from server.code.store.index import CodeRepo
 from server.code.workers import ingest
 from server.core.ch import get_client
@@ -231,21 +231,14 @@ async def sql_history(org: str) -> list[tuple[Any, ...]]:
 
 async def index_branch(org: str, repo: Path, branch: str, namespace: str) -> str:
     head = git(repo, "rev-parse", branch)
-    await _register(
-        org=org,
-        namespace=namespace,
+    await register_local_checkout(
+        org,
+        namespace,
         repo="example/retry",
-        git_remote=str(repo),
-        provider="local",
+        path=str(repo),
         branch=branch,
-        classification="standard",
-        join_policy="open",
-        github_token="",
-        path_prefixes=[""],
-        exclude=[],
-        remote_head=head,
+        head=head,
         scip_producer="python",
-        exclude_generated=False,
     )
     await refresh_db_repos(force=True)
     await index(org, namespace, head)
@@ -449,7 +442,7 @@ def check_loom_portability(origin: str, org: str, bundle: Path, expected: str) -
             NAMESPACE,
             "export-viewer",
             "viewer",
-            "export-okf",
+            "export",
             "--out",
             str(bundle),
             "--no-evidence",
@@ -462,7 +455,7 @@ def check_loom_portability(origin: str, org: str, bundle: Path, expected: str) -
             target,
             importer,
             "writer",
-            "import-okf",
+            "import",
             str(bundle),
             "--agent",
             importer,

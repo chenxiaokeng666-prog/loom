@@ -1,8 +1,8 @@
-"""The namespaces the MCP transport tells a token to name are exactly the
-named claims the gate lets it read: `readable_named_claims` and
-`authz.check_authorized(VIEWER, ns)` agree for every kind of token. And the
-default an unaddressed call lands in is one the gate lets it write, whenever
-it may write any of its claims."""
+"""`readable_named_claims` lists exactly the named claims the whole gate lets a
+token read: it and `authz.check_authorized(VIEWER, ns)` agree for every kind of
+token here. And the default an unaddressed call lands in is one the gate lets it
+write, whenever it may write any of its claims. A platform admin's default and the
+names it is told leave platform reach out (`test_mcp_default_namespace.py`)."""
 
 from __future__ import annotations
 
@@ -56,11 +56,15 @@ def _grants(monkeypatch: pytest.MonkeyPatch) -> None:
     async def _restricted_set(org: str) -> frozenset[str]:
         return RESTRICTED
 
+    async def _restricted_in_head(org: str, namespace: str | None) -> frozenset[str]:
+        return RESTRICTED  # the same rows, read from the registry head under Postgres
+
     monkeypatch.setattr(grant_cache, "_read", _read)
     monkeypatch.setattr(authz, "grant_role_for", _grant_role_for)
     monkeypatch.setattr(service_accounts, "inheriting_creator", _inheriting_creator)
     monkeypatch.setattr(delegation, "creator_account_active", _active)
     monkeypatch.setattr(nc, "restricted_set", _restricted_set)
+    monkeypatch.setattr(nc, "_restricted_in_head", _restricted_in_head)
 
 
 class _NoRows:
@@ -150,7 +154,8 @@ def test_the_named_claims_are_the_ones_the_gate_lets_the_token_read(kind: str) -
 
 @pytest.mark.parametrize("kind", list(TOKENS))
 def test_the_default_is_one_the_gate_lets_the_token_write(_default_inputs, kind: str) -> None:
-    from server.identity.app.caller_home import caller_org, default_and_readable
+    from server.auth.context import caller_org
+    from server.identity.app.caller_home import default_and_readable
 
     token = TOKENS[kind]
     org = caller_org(token) or ORG
@@ -259,15 +264,25 @@ def test_a_flat_service_account_reads_its_claims_through_its_creator(
     assert set(calls) == {"sa:inherits"}
 
 
-def test_a_platform_admins_claims_name_no_namespace_of_another_org(monkeypatch) -> None:
+@pytest.mark.parametrize("postgres", [False, True])
+def test_a_platform_admins_claims_name_no_namespace_of_another_org(
+    monkeypatch, postgres: bool
+) -> None:
     """Platform authority reaches another org's `team`; the claim's `team` is a namespace
     of the admin's own org, so neither the named claims nor an `all_mine` fan-out there
     takes it as the caller's. A grant held there under the admin's name counts, as it
-    does at the gate."""
+    does at the gate: read on each request by a ClickHouse-only deployment, from the
+    grant map of the org asked for under Postgres."""
+    import server.core.grant_cache as grant_cache
     from server.auth import context
+    from server.core import pg
 
     async def _granted(org: str, subjects: list[str]) -> set[str]:
+        assert not postgres, "the Postgres mode reads no grant of its own"
         return {"docs"} if org == ORG else set()
+
+    async def _read(org: str, subject: str) -> grant_cache.GrantMap:
+        return grant_cache.GrantMap(ranks={"docs": 1} if (org, subject) == (ORG, "alice") else {})
 
     async def _aliases(org: str, subject: str, *, ch: Any = None) -> list[str]:
         return [subject]
@@ -278,6 +293,10 @@ def test_a_platform_admins_claims_name_no_namespace_of_another_org(monkeypatch) 
     assert asyncio.run(_gate_reads(admin, "team"))
     assert asyncio.run(readable_named_claims(admin, ORG)) == []
     assert asyncio.run(readable_named_claims(admin, "other")) == ["team", "home"]
+    # The fixture's map holds alice's grants in every org; this one, only in ORG.
+    grant_cache.clear()
+    monkeypatch.setattr(grant_cache, "_read", _read)
+    monkeypatch.setattr(pg, "enabled", lambda: postgres)
     with acting_as(admin):
         assert asyncio.run(context.resolve_my_namespaces(ORG)) == ["docs"]
 
@@ -290,19 +309,105 @@ def test_a_platform_admins_claims_name_no_namespace_of_another_org(monkeypatch) 
     ],
     ids=["third-party session", "scoped"],
 )
-def test_a_role_only_platform_admin_rollup_in_another_org_hides_no_namesake(
+def test_a_role_only_platform_admin_reads_nothing_in_another_org(
     extra: dict[str, Any],
 ) -> None:
-    """A token holding `platform_admin` that step 8 gives no platform authority reads
-    another org whole by the role (`reads_every_namespace`), and the gate refuses it
-    there by name. Its claim names namespaces of its own org, so that org's rollup hides
-    none of the namespaces that only share a claimed name."""
+    """A token holding `platform_admin` it does not wield counts it as writer: the org-wide
+    rollup reads none of another org, as the gate admits none of its namespaces by the
+    names its claim shares with them."""
     from server.auth import context
 
     admin = _token("alice", ("board", "home"), org="other", roles=(Role.PLATFORM_ADMIN,), **extra)
-    assert context.reads_every_namespace(admin, ORG)
+    assert not context.reads_every_namespace(admin, ORG)
     assert not asyncio.run(_gate_reads(admin, "board"))
     with acting_as(admin):
-        scope = asyncio.run(context.every_namespace_scope(ORG))
-    assert scope.accessible
-    assert not {"board", "home"} & set(scope.params.get("ns_hidden", []))
+        assert not asyncio.run(context.resolve_org_scope(ORG)).accessible
+
+
+def test_a_token_with_a_role_map_never_reads_an_org_whole() -> None:
+    """A token scoped to namespaces reads as a member does, whatever its flat roles and
+    claim: the org-wide rollup reads the namespaces its map lets it read, as the gate
+    reads its role on a namespace from its map, and its subject's grants add none."""
+    from server.auth import context
+
+    claims: dict[str, Any] = {"namespaces": ("*", "team"), "roles": (Role.ORG_ADMIN,)}
+    mapped = _token("alice", **claims, ns_roles=(("team", "viewer"),))
+    assert not context.reads_every_namespace(mapped, ORG)
+    assert not asyncio.run(_gate_reads(mapped, "docs"))
+    with acting_as(mapped):
+        scope = asyncio.run(context.resolve_org_scope(ORG))
+    assert scope.accessible and scope.params == {"ns_list": ["team"]}
+    # No subject changes nothing: a token with a map is never the auth-off caller.
+    with acting_as(_token("", **claims, ns_roles=(("team", "viewer"),))):
+        nameless = asyncio.run(context.resolve_org_scope(ORG))
+    assert nameless.accessible and nameless.params == {"ns_list": ["team"]}
+    # The same claims without the map read the org whole.
+    assert context.reads_every_namespace(_token("alice", **claims), ORG)
+
+
+def test_no_claim_names_the_placeholder() -> None:
+    """A row that belongs to no namespace is filed under `-`, so `-` is no namespace a
+    claim names, with a role map or without: a listing built from the named claims never
+    binds it."""
+    from server.auth import context
+
+    assert context.named_claims(_token("alice", ("-", "team", "", "*")), ORG) == ["team"]
+    mapped = _token("alice", ("-", "team"), ns_roles=(("-", "viewer"), ("team", "viewer")))
+    assert context.named_claims(mapped, ORG) == ["team"]
+    assert asyncio.run(readable_named_claims(mapped, ORG)) == ["team"]
+    with acting_as(mapped):
+        scope = asyncio.run(context.resolve_org_scope(ORG))
+    assert scope.accessible and scope.params == {"ns_list": ["team"]}
+
+
+def test_a_role_map_that_names_only_the_placeholder_reads_no_namespace() -> None:
+    """An empty list of names is no scope at all: the org-wide rollup answers that the
+    caller reads nothing, never the unscoped filter."""
+    from server.auth import context
+
+    with acting_as(_token("alice", ("-",), ns_roles=(("-", "viewer"),))):
+        assert asyncio.run(context.resolve_my_namespaces(ORG)) == []
+        scope = asyncio.run(context.resolve_org_scope(ORG))
+    assert not scope.accessible and (scope.where, scope.params) == ("", {})
+
+
+def test_only_a_server_without_sign_in_takes_the_unscoped_org_filter() -> None:
+    """The org-wide rollup's unscoped filter belongs to a server without sign-in, where no
+    context is bound. A bound context reads by its role or as a member, with a subject or
+    without: a flat one without a subject is a member of nothing."""
+    from server.auth import context
+    from server.core.naming import not_reserved_sql
+
+    with acting_as(_token("", ("team",))):
+        assert asyncio.run(context.resolve_my_namespaces(ORG)) == []
+        nameless = asyncio.run(context.resolve_org_scope(ORG))
+    assert not nameless.accessible and (nameless.where, nameless.params) == ("", {})
+    with acting_as(None):
+        unbound = asyncio.run(context.resolve_org_scope(ORG))
+    assert unbound.accessible and unbound.where == f" AND {not_reserved_sql()}"
+    assert unbound.params == {}
+
+
+@pytest.mark.parametrize(
+    "admin",
+    [
+        _token("", ("*",), roles=(Role.ORG_ADMIN,)),
+        _token("", ("team",), roles=(Role.PLATFORM_ADMIN,)),
+    ],
+    ids=["org admin with a * claim", "platform admin"],
+)
+def test_an_admin_context_without_a_subject_reads_the_org_by_its_role(admin: AuthInfo) -> None:
+    """A bound context that reads the org whole by its role is answered
+    `every_namespace_scope`, with a subject or without: the restricted namespace it holds
+    no grant on is hidden. Only a request with no context bound takes the unscoped filter."""
+    from server.auth import context
+
+    assert context.reads_every_namespace(admin, ORG)
+    with acting_as(admin):
+        scope = asyncio.run(context.resolve_org_scope(ORG))
+        by_role = asyncio.run(context.every_namespace_scope(ORG))
+    assert scope == by_role
+    assert scope.accessible and scope.params["ns_hidden"] == sorted(RESTRICTED)
+    with acting_as(None):
+        unbound = asyncio.run(context.resolve_org_scope(ORG))
+    assert unbound.params == {} and scope.where != unbound.where

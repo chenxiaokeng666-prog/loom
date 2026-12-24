@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
+from server.core import pg
 from server.core.datetimes import naive_utc_now
 from server.memory.app import webhooks
 from server.memory.domain.webhook_events import memory_change
@@ -123,8 +124,14 @@ async def load_run_rows(
 
 
 async def promoted_keys_of(ch: Any, *, org: str, namespace: str, keys: list[str]) -> set[str]:
+    """Those of `keys` the namespace holds a live shared copy of: under the Postgres
+    authority, a live shared head."""
     if not keys:
         return set()
+    if pg.enabled():
+        from server.memory.store import pg_shared
+
+        return await pg_shared.live_keys(org, namespace, keys)
     rows = await ch.query_all(
         """
         SELECT DISTINCT memory_key FROM loom.shared FINAL
@@ -160,7 +167,7 @@ async def apply(
     if memory_ids is not None and not memory_ids:
         return counts
     import server.memory.store as memory_repo
-    from server.memory.app.apply import _mirror
+    from server.memory.app.apply import mirror
 
     now = now or naive_utc_now()
     try:
@@ -186,9 +193,9 @@ async def apply(
         mirrors: list[tuple[Any, dict[str, Any]]] = []
 
         def _update(existing: Any) -> dict[str, Any]:
-            # Drawn after the row is read, so a write that landed before the
-            # read sorts below this version.
-            version = memory_repo.next_version()
+            # Drawn after the row is read, and above it under a clock behind its
+            # writer's, so the revision is the head as a label's or a demotion's is.
+            version = memory_repo.version_over(existing)
             revised.append(memory_change(existing, version))
             if mode == "demote":
                 lowered = demoted_confidence(
@@ -196,9 +203,9 @@ async def apply(
                     factor=demote_factor,
                     floor=demote_floor,
                 )
-                mirrors.append((existing, {"confidence": lowered}))
+                mirrors.append((existing, {"confidence": lowered, "version": version}))
                 return {"confidence": lowered, "version": version}
-            mirrors.append((existing, {"expires_at": expires_at}))
+            mirrors.append((existing, {"expires_at": expires_at, "version": version}))
             return {
                 "expires_at": expires_at,
                 "on_expire": "demote",
@@ -220,9 +227,9 @@ async def apply(
             counts.expiring = n
         await webhooks.announce([("memory.revised", change) for change in revised])
         # The embeddings row is what search reads: mirror the same change, from the head
-        # the write revised (`_mirror` skips a 'high' one, which keeps no vector).
+        # the write revised (`mirror` skips a 'high' one, which keeps no vector).
         for head, change in mirrors:
-            await _mirror(head, **change)
+            await mirror(head, **change)
         log.info(
             "run retention (%s): %d rows acted on, %d retained for run %s in %s/%s",
             mode,

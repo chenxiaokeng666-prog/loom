@@ -32,11 +32,18 @@ LOOM_LANGFUSE_ADMIN_TOKEN=pk-lf-...:sk-lf-...
 
 The token is a `public_key:secret_key` pair, sent as HTTP Basic. A single bearer token
 (no `:`) still works for erasure, but disables trace and score emission; the server logs
-one warning saying so.
+one warning saying so. Loom sends to `LOOM_LANGFUSE_URL` as set and follows no redirect:
+a score posted to an address that answers one counts as failed, so set the address that
+answers. The score post verifies TLS with the roots the erasure and evaluation calls to
+that address use, the client library's bundled public roots: where an authority outside
+them signs the address, set `SSL_CERT_FILE` to a bundle that holds that authority and the
+public roots the other calls of the process need.
 
 Check the result with `GET /v1/health?include=langfuse`: it reports local exporter state
 and, under `scores` and `retrieval_judge`, how many scores were posted, failed or dropped
-(queue full, breaker open). This is not a remote Langfuse readiness probe. The boot log's
+(queue full, breaker open, shutdown). The judge counts apart the searches it drops unjudged
+because `LOOM_LLM_PROVIDER=none` took effect after they were queued
+(`dropped_llm_disabled`). This is not a remote Langfuse readiness probe. The boot log's
 `mode` token includes `langfuse` when both settings are present.
 
 ## Traces
@@ -111,7 +118,10 @@ state with retrieval.
 
 Scores stay off the request path: a bounded queue, drained in the background, drops
 oldest-first when Langfuse is slow and counts the drops. A score is posted only when its
-trace was forwarded (same sampling gate), and sits behind the same breaker.
+trace was forwarded (same sampling gate), and sits behind the same breaker. Work under
+[private work](../../architecture/live-broker.md#private-work), or later in a
+[marked request](../../architecture/live-broker.md#marked-requests), exports no span, so
+it posts no score either.
 
 ## Prompt versions
 

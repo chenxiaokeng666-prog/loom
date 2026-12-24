@@ -11,8 +11,10 @@ from types import SimpleNamespace
 import pytest
 
 import server.memory.store as repo
+from server.core.hashing import served_content_sha256, served_row_value, sha256_value
 from server.memory.api.models_search import _MemorySearchHit
-from server.memory.app.search.payload import _expand_unit_bodies
+from server.memory.app.search.payload import REPLY_REST_CHARS, _expand_unit_bodies
+from server.memory.domain.use_guidance import guidance_for_row
 
 CLIP = "x" * 1200
 
@@ -466,22 +468,74 @@ async def test_the_scan_that_names_next_never_costs_a_copy_its_body(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_a_search_taking_no_budget_scans_no_copy_for_a_hint(monkeypatch):
-    # search.query takes no body_budget_tokens, so a copy its budget cuts is not scanned
-    # for a larger budget it would not name; memory.search scans the same copy to name it.
-    from server.memory.domain.cut_mark import LARGER_BUDGET_NEXT
+@pytest.mark.parametrize(
+    ("chars", "named"), [(None, True), (40_004, False), (40_000 + REPLY_REST_CHARS, True)]
+)
+async def test_a_larger_budget_is_named_only_where_the_reply_holds_the_body(
+    monkeypatch, chars, named
+):
+    # A 10,000-token copy a 200-token budget cuts names the input's larger-budget call with
+    # no reply budget, and under one that holds its 40,000 characters past the rest of the
+    # reply. A reply whose characters / 4 alone would hold it holds no room for the rest:
+    # the copy names none there, and is scanned for nothing.
+    from server.core.read_envelope import NO_BUDGET, ReplyBudget, bind_budget
+    from server.memory.domain.cut_mark import SEARCH_QUERY_LARGER_BUDGET_NEXT
 
     scanned = _scanned_copies(monkeypatch, {"clean": json.dumps("c" * 40_000)})
-    (queried,) = _shared_hits("clean")
-    taking_none = _input(body_budget_tokens=200)
-    taking_none._no_larger_budget = True
-    counts = await _expand_unit_bodies([queried], taking_none)
-    assert scanned == []
-    assert (queried.content_excerpt, queried.body_truncated, queried.next) == (CLIP, True, "")
+    queried = _input(body_budget_tokens=200, _larger_budget_next=SEARCH_QUERY_LARGER_BUDGET_NEXT)
+    (hit,) = _shared_hits("clean")
+    with bind_budget(NO_BUDGET if chars is None else ReplyBudget(chars=chars, bound_by="call")):
+        counts = await _expand_unit_bodies([hit], queried)
+    assert (hit.content_excerpt, hit.body_truncated) == (CLIP, True)
+    assert hit.next == (SEARCH_QUERY_LARGER_BUDGET_NEXT if named else "")
+    assert scanned == ([40_000] if named else [])
     assert counts == (0, 1, 0)
-    (searched,) = _shared_hits("clean")
-    await _expand_unit_bodies([searched], _input(body_budget_tokens=200))
-    assert scanned == [40_000] and searched.next == LARGER_BUDGET_NEXT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("chars", "named"), [(None, True), (48_000, False)])
+async def test_a_larger_budget_under_a_reply_budget_costs_the_body_as_the_reply_writes_it(
+    monkeypatch, chars, named
+):
+    # A copy of 10,000 non-ASCII characters costs 2,500 tokens as the body budget counts
+    # it, which a 48,000-character reply's 10,000 tokens past the rest of it would hold.
+    # The reply writes each character as a 6-character escape, 15,000 tokens, so under a
+    # reply budget the copy names no larger budget and is scanned for none.
+    from server.core.read_envelope import NO_BUDGET, ReplyBudget, bind_budget
+    from server.memory.domain.cut_mark import SEARCH_QUERY_LARGER_BUDGET_NEXT
+
+    scanned = _scanned_copies(monkeypatch, {"wide": json.dumps("界" * 10_000)})
+    queried = _input(body_budget_tokens=200, _larger_budget_next=SEARCH_QUERY_LARGER_BUDGET_NEXT)
+    (hit,) = _shared_hits("wide")
+    with bind_budget(NO_BUDGET if chars is None else ReplyBudget(chars=chars, bound_by="call")):
+        counts = await _expand_unit_bodies([hit], queried)
+    assert (hit.content_excerpt, hit.body_truncated) == (CLIP, True)
+    assert hit.next == (SEARCH_QUERY_LARGER_BUDGET_NEXT if named else "")
+    assert scanned == ([10_000] if named else [])
+    assert counts == (0, 1, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_reply_below_the_body_budget_names_no_larger_budget(monkeypatch):
+    # A reply with 2,000 tokens of room past the rest of it, under a 4,000-token body
+    # budget: the 3,000-token copy first in order takes the budget, and the 1,500-token
+    # copy after it is cut. A fill at the reply's 2,000 tokens would place the second copy
+    # alone, but no larger body budget reaches past the reply, so it names none and its
+    # copy is not scanned for one.
+    from server.core.read_envelope import ReplyBudget, bind_budget
+    from server.memory.domain.cut_mark import SEARCH_QUERY_LARGER_BUDGET_NEXT
+
+    scanned = _scanned_copies(
+        monkeypatch, {"first": json.dumps("f" * 12_000), "second": json.dumps("s" * 6_000)}
+    )
+    queried = _input(_larger_budget_next=SEARCH_QUERY_LARGER_BUDGET_NEXT)
+    first, second = _shared_hits("first", "second")
+    with bind_budget(ReplyBudget(chars=8_000 + REPLY_REST_CHARS, bound_by="call")):
+        counts = await _expand_unit_bodies([first, second], queried)
+    assert scanned == [12_000]
+    assert (first.content_excerpt, first.body_truncated) == ("f" * 12_000, False)
+    assert (second.content_excerpt, second.body_truncated, second.next) == (CLIP, True, "")
+    assert counts == (1, 1, 3_000)
 
 
 @pytest.mark.asyncio
@@ -539,3 +593,106 @@ async def test_a_record_keeps_the_text_read_from_its_own_row(monkeypatch):
         "",
     )
     assert reads == [] and counts == (0, 0, 0)
+
+
+def _reviewed(digest: str):
+    return guidance_for_row(
+        {
+            "status": "active",
+            "requires_review": False,
+            "verified_by": "human:reviewer",
+            "content_sha256": digest,
+            "verified_sha256": digest,
+        },
+        source_state="not_applicable",
+        code_state="not_applicable",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", ["reviewed text", "replacement text"])
+@pytest.mark.parametrize("tier", [False, True])
+async def test_unit_body_keeps_approval_only_for_reviewed_content(monkeypatch, body, tier):
+    hit = _hit("k", excerpt="reviewed text")
+    if tier:
+        hit._row_version = 42
+        hit.score_components["recent_first"] = 1.0
+    else:
+        hit.version = 42
+    digest = served_content_sha256("reviewed text")
+    hit._guidance_content_sha256 = digest
+    hit._guidance_head_version = 42
+    hit.use_guidance = _reviewed(digest)
+    assert hit.use_guidance.next_step == "follow_if_applicable"
+
+    async def fake_get_many(identity, keys, **kwargs):
+        return [SimpleNamespace(memory_key="k", value=body, version=42)]
+
+    monkeypatch.setattr(repo, "get_many_by_keys", fake_get_many)
+    await _expand_unit_bodies([hit], _input())
+    assert hit.content_excerpt == body
+    assert (hit.use_guidance is not None) == (body == "reviewed text")
+
+
+@pytest.mark.asyncio
+async def test_a_body_row_is_compared_by_the_hash_it_stores(monkeypatch):
+    # The head read gives guidance the hash the row stores, so the body row is compared by
+    # the same column: a value whose decoded form hashes otherwise is still that revision.
+    stored = "a" * 64
+    hit = _hit("k", excerpt="clip")
+    hit.version = 7
+    hit._guidance_content_sha256, hit._guidance_head_version = stored, 7
+    hit.use_guidance = _reviewed(stored)
+
+    async def fake_get_many(identity, keys, **kwargs):
+        return [SimpleNamespace(memory_key="k", value={"n": 1}, version=7, content_sha256=stored)]
+
+    monkeypatch.setattr(repo, "get_many_by_keys", fake_get_many)
+    await _expand_unit_bodies([hit], _input())
+    assert hit.content_excerpt == '{"n": 1}' and hit.use_guidance is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("version", "kept"), [(3, True), (4, False)])
+async def test_a_shared_copy_keeps_its_guidance_only_at_the_head_it_was_built_on(
+    monkeypatch, version, kept
+):
+    from server.memory.store import shared as shared_repo
+
+    stored = json.dumps({"b": 1, "a": "café"})  # as written: keys unsorted, an escape
+    # the digest `shared.guidance_heads` gives guidance for this row
+    head_digest = sha256_value(served_row_value({"value": stored}))
+
+    async def fake_shared_values(org, namespace, keys):
+        return {k: (stored, version) for k in keys}
+
+    monkeypatch.setattr(shared_repo, "shared_values", fake_shared_values)
+    hit = _hit("runbook", session_id="-")
+    hit._row_identity = ("_shared", "-", "-")
+    hit._guidance_content_sha256, hit._guidance_head_version = head_digest, 3
+    hit.use_guidance = _reviewed(head_digest)
+    await _expand_unit_bodies([hit], _input())
+    assert hit.content_excerpt == '{"b": 1, "a": "café"}'
+    assert (hit.use_guidance is not None) == kept
+
+
+@pytest.mark.asyncio
+async def test_a_governed_hit_keeps_its_guidance_with_no_second_read(monkeypatch):
+    # A governed hit carried its whole value from the term leg: no body is read here, so
+    # there is no other revision to compare and its guidance stays.
+    from server.memory.store import shared as shared_repo
+
+    async def no_read(*_a, **_k):
+        raise AssertionError("a governed hit reads no body")
+
+    monkeypatch.setattr(repo, "get_many_by_keys", no_read)
+    monkeypatch.setattr(shared_repo, "shared_values", no_read)
+    hit = _hit("term", session_id="-", excerpt="the admin's definition")
+    hit._row_identity = ("_shared", "-", "-")
+    hit.governed = True
+    hit.use_guidance = guidance_for_row({"status": "active", "source_class": "user"})
+    step = hit.use_guidance.next_step
+    counts = await _expand_unit_bodies([hit], _input())
+    assert (hit.content_excerpt, hit.body_truncated) == ("the admin's definition", False)
+    assert hit.use_guidance is not None and hit.use_guidance.next_step == step
+    assert counts[:2] == (1, 0)

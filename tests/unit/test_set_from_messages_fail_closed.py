@@ -48,10 +48,10 @@ def _stub_projections(monkeypatch: pytest.MonkeyPatch) -> None:
 
     import server.identity.app.namespace_ontology as ont
 
-    async def _cold(org, ns):
-        return {}
+    async def _cold(org, ns, **_):
+        return None  # the vocabulary unread: no notes, no fold
 
-    monkeypatch.setattr(ont, "load_namespace_ontology", _cold)
+    monkeypatch.setattr(ont, "snapshot_or_none", _cold)
 
 
 def _input() -> MemorySetFromMessagesInput:
@@ -400,9 +400,7 @@ async def test_a_refused_record_gets_no_evidence_and_no_count(
 
     monkeypatch.setattr(mx, "handle_memory_bulk_set", _fake_bulk)
     monkeypatch.setattr(mx, "_link_written_memories_to_evidence", _link)
-    monkeypatch.setattr(
-        mx, "_account_build", lambda ns, ti, to, written, m: counted.append(written)
-    )
+    monkeypatch.setattr(mx, "_account_build", lambda ti, to, written, m: counted.append(written))
     monkeypatch.setattr("server.memory.app.extract.extract_typed_record_iterative", _fake_typed)
     out = await mx.handle_memory_set_from_messages(
         MemorySetFromMessagesInput(

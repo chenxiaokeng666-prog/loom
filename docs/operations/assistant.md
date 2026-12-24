@@ -1,48 +1,227 @@
 # Native assistant setup
 
 The assistant runs inside Loom and uses the same dashboard, HTTP, MCP and SDK
-interfaces. Authentication, viewer access and a configured model route are required.
+interfaces. Viewer access to the namespace and a configured model route are required;
+with auth off, the single user asks.
 Changing configuration does not verify a provider or authorize a deployment.
 
 ## Configuration
 
 Set `LOOM_ASSISTANT_ENABLED=true`. Select `LOOM_ASSISTANT_PROVIDER` and
 `LOOM_ASSISTANT_MODEL` explicitly. Paid answers require both settings. The `fake`
-provider defaults to `fake-echo-1` for offline verification.
+provider defaults to `fake-echo-1` for offline verification. Both, and
+`LOOM_LOCAL_LLM_BASE_URL`, are [live settings](runtime-settings.md): `loom settings set`
+or **Admin → Settings** changes them for every process while Loom runs, under the same
+checks as at start, so the `local` provider needs its model set first.
+Local model jobs that follow the environment use `LOOM_LOCAL_LLM_BASE_URL` too.
+If **Models & keys** sets a local model server explicitly, changing the live URL
+moves the local assistant while model jobs keep using their saved API root.
 
 | Provider    | Credentials and route                                                                                                          |
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | `anthropic` | Existing Anthropic key or guarded inference gateway; Messages streaming tools                                                  |
-| `openai`    | Existing OpenAI key or guarded inference gateway; chat-completions streaming tools                                             |
+| `openai`    | Existing OpenAI key or guarded inference gateway; Responses API streaming tools                                                |
 | `bedrock`   | Standard AWS credential chain, `LOOM_BEDROCK_REGION`, Converse streaming permission and an explicit model or inference profile |
 | `vertex`    | Google Application Default Credentials, `LOOM_VERTEX_PROJECT`, `LOOM_VERTEX_LOCATION` and an explicit Gemini model             |
-| `local`     | Existing `LOOM_LOCAL_LLM_BASE_URL`, explicit model and verified price reference                                                |
+| `local`     | `LOOM_LOCAL_LLM_BASE_URL` (Ollama's by default) and an explicit model it serves; off the gateway its answers cost nothing      |
 | `fake`      | No credentials, no model network; explicit offline verification only                                                           |
 
 For a route alias, set `LOOM_ASSISTANT_PRICE_MODEL` to the model that supplies its
-verified completion rate.
-When the assistant and the general LLM both use the `openai` provider, their shared
-API root must serve both Chat Completions and Responses.
+verified completion rate. A `local` server you run needs none, and the chat calls an
+answer's tools make to it cost nothing either; an embedding service there, or another
+provider sharing its address, is priced as usual. A `local` route that Loom sends a
+credential or a meter to (a workload token, userinfo in `LOOM_LOCAL_LLM_BASE_URL`,
+`LOOM_INFERENCE_CUSTOMER_HEADER`) or at a host `LOOM_INFERENCE_GATEWAY_HOSTS` lists may be
+billed, so it needs one like any other route. A credential added outside Loom, such as
+mesh mTLS or an egress proxy that injects a key, is yours to declare: set
+`LOOM_ASSISTANT_PRICE_MODEL` for it.
+The `openai` provider answers through the Responses API (`LOOM_OPENAI_BASE_URL` +
+`/responses`), as Loom's other OpenAI calls do: Chat Completions refuses function tools
+beside some reasoning models' default effort. A `local` server answers through Chat
+Completions, so an endpoint that serves only Chat Completions answers as `local`: set
+`LOOM_ASSISTANT_PROVIDER=local` and point `LOOM_LOCAL_LLM_BASE_URL` at it. The `local`
+route sends no `OPENAI_API_KEY` (only an inference workload token, or userinfo in the URL
+as basic auth) and asks for `max_tokens`, so an endpoint that needs a bearer key, or
+forwards to a model that refuses `max_tokens`, has no assistant route. A refused request
+logs the field the provider named (its `error.param`), except a status the identity
+gateway's refusal table claims, which the gateway handles first. For any other non-2xx
+status but a `local` server's 404, the error's message is
+`the model provider answered HTTP <status>`. A 4xx other than 408 and 429 refuses the
+request itself (a field, a key, a model), which the same request meets again, so that
+error is not retryable (`category: configuration`); a 408, a 429 or a 5xx is retryable
+after 5 s. A hosted provider that cannot be reached answers
+`the model provider could not be reached`, also retryable. A `local` server that does not
+answer gives `no model server answers at LOOM_LOCAL_LLM_BASE_URL: start it, or point the
+setting at one`, also retryable; its 404 names the model it does not serve or the base URL's
+path, and is not retryable (`category: configuration`). The person asking reads the
+error's next step, never its message
+([failures and next steps](../architecture/assistant.md#failures-and-next-steps)).
 With `LOOM_ASSISTANT_PROVIDER=vertex`, select a Gemini model such as
 `LOOM_ASSISTANT_MODEL=gemini-3.1-flash-lite`. The general LLM provider
-(`LOOM_LLM_PROVIDER`) is independent. A deployment that requires an inference
-gateway refuses the direct Vertex route. See [Vertex AI setup](../getting-started/models-and-keys.md#vertex-ai)
-for workload and local credentials.
-An unknown price or missing credential refuses an answer. A price reference records
-an estimate from the configured rate, not a provider invoice. A zero ceiling refuses
-calls. Model calls never send temperature by default and do not retry a paid 400 to
-learn which fields an endpoint supports. A provider must support the streaming tool
-contract; an incompatible endpoint fails closed.
+(`LOOM_LLM_PROVIDER`) is independent. Bedrock and Vertex answer only over their direct
+route: while `LOOM_INFERENCE_GATEWAY_REQUIRED`, `LOOM_INFERENCE_TOKEN_URL` or
+`LOOM_INFERENCE_WORKLOAD_TOKEN_MODE=bearer` sends model calls through the gateway, the
+`assistant` readiness check reports `bedrock_requires_direct_route` or
+`vertex_requires_direct_route`. To use Bedrock or Vertex directly, unset those three
+settings (and `LOOM_INFERENCE_TOKEN_AUDIENCE` with the token URL); they cover every model
+call, not only the assistant's. To answer through the gateway instead, set
+`LOOM_ASSISTANT_PROVIDER` to `anthropic` or `openai`, or to `local` with
+`LOOM_LOCAL_LLM_BASE_URL` at a host `LOOM_INFERENCE_GATEWAY_HOSTS` lists; readiness reports
+`local_requires_gateway_host` while it is at another host. That local route is billed, so it
+needs `LOOM_ASSISTANT_PRICE_MODEL` unless its model is priced. See [Vertex AI
+setup](../getting-started/models-and-keys.md#vertex-ai) for workload and local credentials.
+An unknown price or missing credential refuses an answer. With auth off, so does a
+revocation list or signing keyring this process has not read within
+`LOOM_JWT_REVOCATION_MAX_STALE_SECONDS`: each answer's tool calls present a token checked
+against both. The `assistant` readiness check reports it as `revocation_list_unready` or
+`signing_keyring_unready`, and the refusal is retryable on every surface:
+`revocation_list_unready` clears once the process next reads `loom.revoked_tokens`, and
+`signing_keyring_unready` once it reads `loom.signing_keys` (each from Postgres under the
+Postgres authority). The required checks stay ready. A second check, `assistant_provider`,
+registered beside it and never required, reports `provider_failing` while this process's
+last assistant model call failed (a provider's error, or an answer cut at
+`LOOM_ASSISTANT_MAX_OUTPUT_CHARS`); `/v1/health` lists that call's error as
+`provider_failing:<provider>:assistant`. The check reads the record of calls already made
+and makes no model call; the reason refuses no answer, and the next call that succeeds
+clears it. A price reference records an estimate from the configured rate, not a provider
+invoice. `LOOM_ASSISTANT_ANSWER_CEILING_USD` at zero refuses every answer, and the readiness
+check reports `budget_required`. Model calls never send temperature by default and do not
+retry a paid 400 to learn which fields an endpoint supports. A provider must support the
+streaming tool contract; an incompatible endpoint fails closed.
+With `LOOM_ASSISTANT_PROMPT_CACHE` on (the default), the `anthropic` route marks the
+prompt prefix with `cache_control` and the `bedrock` route with cache points
+([prompt caching](../architecture/assistant.md#prompt-caching)). A Bedrock model or
+inference profile without prompt caching can refuse the cache points, which fails every
+answer with `provider_refused`; run such a model with `LOOM_ASSISTANT_PROMPT_CACHE=false`.
+
+`LOOM_ASSISTANT_REASONING_EFFORT` (`low`, `medium` or `high`; unset by default, read at
+start) is the reasoning effort an answer asks for when its request names none; a request
+may ask for more or less ([reasoning effort](../architecture/assistant.md#reasoning-effort)).
+Only the `anthropic` and `openai` providers take one: on any other, the `assistant`
+readiness check reports `effort_unsupported` and answers are refused until it is unset.
+In a rolling upgrade, set it once every replica runs a build that knows it.
+A model that refuses the effort fails the answer that sent it with `provider_refused`.
+Until a restart, Loom then sends that model no effort when the refusal named the field
+and, on the `openai` route, none below the lowest effort a refusal names as supported. An
+answer that asks for a refused effort level sends it again, so a
+`LOOM_ASSISTANT_REASONING_EFFORT` the model does not take fails every answer that uses it
+with `provider_refused`: lower or unset it.
+Reasoning counts toward `LOOM_ASSISTANT_MAX_OUTPUT_TOKENS` (2,048 by default), so with an
+effort set, raise it to the reply plus the reasoning expected before it, or a long
+reasoning turn leaves little room for the answer.
+
+A model turn's tool calls are sent together, at most `LOOM_ASSISTANT_PARALLEL_TOOL_CALLS`
+at a time (4 by default, from 1 to 16, a live setting), under the answer's one cost
+allowance and in call order ([parallel tool calls](../architecture/assistant.md#parallel-tool-calls));
+1 sends them one at a time. An answer's `insights.query` calls go one at a time whatever
+the setting, since the op refuses a statement past `LOOM_CH_ANALYSIS_MAX_CONCURRENT_PER_ORG`.
+
+`LOOM_ASSISTANT_PROVIDER_COMPACTION` (off by default, live) lets the `anthropic` provider
+clear old tool results from its context once a request's input passes an eighth of
+`LOOM_ASSISTANT_MAX_CONTEXT_BYTES` in tokens, 12,500 at the default bound
+([provider-side clearing](../architecture/assistant.md#provider-side-clearing)): citations
+still verify, but each clear rewrites the cached conversation, so cache reads drop. A
+model or gateway that refuses provider-side clearing fails every answer with
+`provider_refused`; run it with `LOOM_ASSISTANT_PROVIDER_COMPACTION=false`.
+
+An answer whose next step would take a hard budget (steps, tool calls, tokens, the
+context bound, cost or time) past `LOOM_ASSISTANT_WRAP_UP_SHARE` of its limit (0.8 by
+default, from 0.5 to 0.95, a live setting) is asked once to answer from what it holds,
+and completes as `ok_partial` with the calls it was refused listed as not checked
+([wrap-up](../architecture/assistant.md#wrap-up)). A lower share leaves more of each
+budget for the answer; the budgets themselves still end an answer that does not fit.
+`loom.assistant.wrap_ups` counts wrap-ups by budget, and `loom.assistant.recoverable`
+counts tool calls refused for their arguments, which the model corrects instead of the
+answer failing.
+
+In a namespace with documents, an answer's system block also holds the source catalogue
+and the namespace's guide ([corpus context](../architecture/assistant.md#corpus-context)),
+each within a live setting:
+
+| Setting                        | Default | Bounds       | Past the bound                                                                       |
+| ------------------------------ | ------- | ------------ | ------------------------------------------------------------------------------------ |
+| `LOOM_ASSISTANT_CATALOG_CHARS` | 12,000  | 1,000–64,000 | item descriptions, then item names, then counts and dates, with a line counting them |
+| `LOOM_ASSISTANT_GUIDE_CHARS`   | 8,000   | 0–32,000     | the guide is cut at a line break, with a note; 0 leaves it out                       |
+
+Both bounds count characters, headings and fences included, so a guide bound too small to
+hold the guide's heading and fence also leaves the guide out. A character takes up to 4
+bytes of UTF-8, so at their defaults the two take 20,000 to 80,000 bytes of
+`LOOM_ASSISTANT_MAX_CONTEXT_BYTES` (100,000 bytes). Every model turn sends the system
+block again: a turn's request is checked against `LOOM_ASSISTANT_MAX_TOKENS` and its cost
+reserved against `LOOM_ASSISTANT_ANSWER_CEILING_USD` by its size in bytes, and the input
+the turn was billed for, cache reads included, counts toward the token bound after it. A
+namespace whose catalogue and guide fill their bounds therefore brings an answer of
+several turns to `token_budget` or `cost_ceiling` sooner: raise the context, token and
+cost bounds before these two. Each process keeps a catalogue and a guide it read for 60
+seconds, so an edit of a source's card or of the guide shows in answers within a minute.
 
 Configure the total deadline, model steps, tool count, context, output, token and
 cost bounds in the [configuration reference](../reference/configuration.md).
 The namespace's assistant share and concurrency limit still apply. Real model
 verification spends budget and needs its owner's authorization.
 
+A request that carries a [turn key](../architecture/assistant.md#turn-keys) is refused
+with a 409 while an answer with the same key from the same caller runs, and for
+`LOOM_ASSISTANT_TURN_KEY_WINDOW_S` seconds (default 3600, 60 to 86400, a live setting)
+after it completes. The window is capped at the 24 hour lifetime of an idempotency row.
+`loom.assistant.duplicate_turns` counts the refused repeats by `state`, and
+`loom.assistant.turn_key_unchecked` the answers that ran because the claim store could not
+answer. A steady rate of the second means the lease store or `loom.idempotency` is
+failing its reads, and repeats run as separate answers until it recovers:
+
+```promql
+sum by (state) (increase(loom_assistant_duplicate_turns_total[1h]))
+sum(increase(loom_assistant_turn_key_unchecked_total[10m])) > 0
+```
+
 Helm's `assistant.nativeEnabled: true` sets the server switch. Put provider credentials in
 the existing release Secret and model settings in `env` or `settingsFile`. Compose
 uses the server's existing environment. No extra database or assistant service is
 created. Network and gateway rules for Loom's own model traffic apply.
+
+## Sizing a corpus deployment
+
+The default bounds fit short answers, and they stay as they are: raising them raises
+what every answer may spend. An answer over indexed documents sends its whole
+conversation again at every model turn, so its last request is its largest, and its
+tokens grow with the square of its rounds of reads. Size the bounds for the answers you
+expect from what one request holds:
+
+- P, the prefix: the instructions and corpus block (about 7 KB), the tool definitions
+  (about 24 KB with SQL and facet counting offered), the catalogue and the guide, within
+  `LOOM_ASSISTANT_CATALOG_CHARS` and `LOOM_ASSISTANT_GUIDE_CHARS`. About 51 KB of ASCII
+  text at the defaults.
+- H, the caller's thread, at most `LOOM_ASSISTANT_HISTORY_SHARE` (0.3) of the context
+  bound; older messages past it are left out and counted in `history_used`.
+- Q, the question, and the K results read so far, each at most
+  `LOOM_ASSISTANT_MAX_TOOL_RESULT_CHARS` (20,000 characters): the planned search's and
+  those of each round.
+
+An answer is asked to wrap up before a turn would take a bound past
+`LOOM_ASSISTANT_WRAP_UP_SHARE` (0.8) of it, so each rule divides by the share:
+
+| Setting                             | At least                                                                                                            |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `LOOM_ASSISTANT_MAX_CONTEXT_BYTES`  | (P + H + Q + the K results) / 0.8, in bytes                                                                         |
+| `LOOM_ASSISTANT_MAX_TOKENS`         | (the tokens of every turn before the last + the last request's bytes + a whole output) / 0.8                        |
+| `LOOM_ASSISTANT_MAX_OUTPUT_TOKENS`  | a cited summary of several documents, about 8,192 visible tokens, plus the reasoning expected when an effort is set |
+| `LOOM_ASSISTANT_ANSWER_CEILING_USD` | the measured p99 of the answers' `cost_usd`, plus the last turn's reservation                                       |
+
+The token check counts the next request by its bytes, a bound on its tokens, and the last
+turn's reservation is its request's bytes at the price's cache-write rate plus a whole
+output. For example, a thread of 30 messages of 1,650 characters (about 50 KB, under the
+history share, 0.3 × 260,000 = 78,000 bytes), a short catalogue and no guide (P about
+31 KB), and five rounds of two 10 KB reads after the planned search: the last of six
+requests is about 192 KB, 16 KB under 0.8 × 260,000. By that turn the answer has used
+about 164,000 tokens, and its check adds the request's 192,000 bytes and 8,192 output
+tokens: about 364,000, under 0.8 × 600,000. A thread of 30 messages of 2,500 characters
+(75 KB) puts the last request at about 218 KB, past 0.8 × 260,000, so that answer is
+asked to wrap up; a context bound of 275,000 holds it. At the defaults the same answer
+reads one round: its thread is cut to 30,000 bytes, the history share of a 100,000-byte
+context bound, and its second turn passes the token share and then the token bound,
+ending on `token_budget`.
+With a catalogue and guide at their bounds, P grows by about 20 KB, so raise the context
+bound by 25,000 or plan on fewer results.
 
 ## Verification
 

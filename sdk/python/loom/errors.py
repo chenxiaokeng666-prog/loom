@@ -54,8 +54,34 @@ class ValidationError(LoomError):
     code = "VALIDATION_FAILED"
 
 
+class SecretRefused(ValidationError):
+    """422 SECRET_REFUSED — a document write's text holds a credential-shaped value and
+    the secret policy that applies to it is `refuse`; nothing was stored. `detail.kinds`
+    names the detector kinds, never the values, and `detail.entry` the refused entry of a
+    bulk write. A ValidationError, so a caller that catches that one still does."""
+
+    code = "SECRET_REFUSED"
+
+
 class AuthInvalid(LoomError):
     code = "AUTH_INVALID"
+
+
+#: The reason of a token exchange refused because the person must approve the bot again.
+DELEGATION_REQUIRED = "delegation_required"
+
+
+class DelegationRequired(AuthInvalid):
+    """`agent.delegation.token_for`: the person has not approved the bot, or their
+    consent ended. Show them `consent_link`, to them alone; '' when the server signed
+    none."""
+
+    reason = DELEGATION_REQUIRED
+
+    def __init__(self, message: str, *, consent_link: str = "") -> None:
+        super().__init__(message)
+        self.consent_link = consent_link
+        self.detail = {"reason": DELEGATION_REQUIRED, "consent_link": consent_link}
 
 
 class AuthInsufficient(LoomError):
@@ -72,15 +98,19 @@ class BackendUnavailable(LoomError):
 
 #: 5xx codes never resent, with their category: a deployment's configuration (the
 #: operator's fix is named in the error, /v1/health or loom doctor), a model call that names
-#: no customer (a server path to fix, not a passing fault), and a write already
-#: committed whose rows are still on their way.
+#: no customer (a server path to fix, not a passing fault), a write already committed
+#: whose rows are still on their way, and a model provider past the server's retry share
+#: (a resend adds to the load the share sheds).
 _NEVER_RETRIED: Mapping[str, ErrorCategory] = {
     "ANALYSIS_UNAVAILABLE": "configuration",
     "ASSISTANT_UNAVAILABLE": "configuration",
     "CODED_WIDTH_MISMATCH": "configuration",
+    "EGRESS_REFUSED": "configuration",
     "GATEWAY_REQUIRED": "configuration",
     "MODEL_CALL_UNATTRIBUTED": "internal",
+    "MODEL_ENDPOINT_INSECURE": "configuration",
     "PUBLICATION_PENDING": "dependency",
+    "RETRY_BUDGET_EXHAUSTED": "dependency",
     "TENANCY_REFUSED": "configuration",
 }
 
@@ -210,6 +240,70 @@ def _fallback_class(e: LoomError) -> tuple[ErrorCategory, bool]:
     return "input", False
 
 
+class PastTimeNotAnswered(LoomError):
+    """A request asked an op for another time (`known_as_of`, `as_of` or `version`) and
+    the answer carries no coverage block for that time: the server that answered did not
+    read the time field, as an older build during a rolling upgrade does not, and served
+    today's state. The answer is not one for the time asked; send the request again.
+    `.fields` names the time fields the request sent."""
+
+    code = "PAST_TIME_NOT_ANSWERED"
+    _sdk_class = ("dependency", True)
+    fields: tuple[str, ...] = ()
+
+    def __init__(self, message: str = "", fields: tuple[str, ...] = ()) -> None:
+        super().__init__(message)
+        self.fields = fields
+
+
+class NotAppliedError(LoomError):
+    """A field the call sent was not applied: the server that answered does not know it,
+    as an older build does during a rolling upgrade. `.fields` names them (`.field` the
+    first); `.stored` is True when the call was a write the server made without them. The
+    SDK raises it on a 2xx answer (`loom._not_applied.check_applied`); retryable only when
+    nothing was stored. `.answer` is that 2xx answer where the caller needs it because the
+    write stands, such as a minted token, which no later call shows again; else None."""
+
+    code = "NOT_APPLIED"
+    fields: tuple[str, ...] = ()
+    stored: bool = False
+    answer: dict[str, Any] | None = None
+
+    def __init__(
+        self,
+        message: str = "",
+        fields: tuple[str, ...] = (),
+        stored: bool = False,
+        answer: Mapping[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.fields = fields
+        self.stored = stored
+        self.answer = dict(answer) if answer is not None else None
+        _set_sdk_class(self, "dependency", not stored)
+
+    @property
+    def field(self) -> str:
+        return self.fields[0] if self.fields else ""
+
+
+class OlderReplicaError(NotAppliedError):
+    """A write sent `expected_revision` and the server that answered did not check it: it
+    stored the write unguarded (an older replica during a rolling upgrade). Read the
+    document back and compare its revision and hash with what you meant to write."""
+
+    code = "GUARD_NOT_APPLIED"
+
+
+class PrivateNotKept(NotAppliedError):
+    """A `memory.set` or `memory.pin` with `private=True` was stored as a memory every reader
+    of its namespace sees: the server that answered keeps no private notes (an older replica
+    during a rolling upgrade). The message names the namespace and the key: delete the memory
+    there, or tell the person it is not private."""
+
+    code = "PRIVATE_NOT_KEPT"
+
+
 class IdempotentConflict(LoomError):
     """An Idempotency-Key was reused with a different request body."""
 
@@ -222,19 +316,69 @@ class PreconditionFailed(LoomError):
     (retry the restore; no hash).
 
     A mismatch carries the server's current hash in `.current_sha256` so a caller
-    can re-read and retry without an extra get round-trip. For `memory.verify` and
-    a definition's `approved_sha256`, read the current text again and attest or
-    approve that: never resend `.current_sha256` unseen (`memory.verify` sends
-    none for a `high` row). Any 409 the SDK has no class for (such as
+    can re-read and retry without an extra get round-trip. It is empty for a row
+    graded `high`, on every op: read the row by key and retry with the hash that
+    read returns. For `memory.verify` and a definition's `approved_sha256`, read
+    the current text again and attest or approve that: never resend
+    `.current_sha256` unseen. Any 409 the SDK has no class for (such as
     `DEFINITION_NAME_TAKEN`) arrives as this class, with no hash: check `.code`.
+
+    A write under a pinned key (`PINNED_CONFLICT`) has `.next` and `.rejected_on` as
+    `Locked` has them for a protected memory: the call that asks a person for the change,
+    or the day a person rejected it. Neither is set when nothing can be asked.
     """
 
     code = "PRECONDITION_FAILED"
     current_sha256: str = ""
+    next: dict[str, Any] | None = None
+    rejected_on: str = ""
 
     def __init__(self, message: str = "", current_sha256: str = "") -> None:
         super().__init__(message)
         self.current_sha256 = current_sha256
+
+
+class Locked(LoomError):
+    """423 LOCKED: nothing was stored because what the call changes is locked. A memory
+    under a lock names `.refused_action`; only its user unlocks it. A memory only a person
+    changes (`.reason == "memory_protected"`) names `.memory_key`, `.version` and
+    `.refused_action`; `.next` is the call (`op` and `arguments`) that asks a person for the
+    change, and None with `.rejected_on` when a person already rejected it. A document a person
+    protected, or an address under a protected prefix (`.reason == "document_protected"`),
+    names `.protected_by`, `.protected_at`, `.refused_action` and `.prefix` (the whole
+    namespace's is '', and `.detail["prefix"]` is None when no prefix covers it): leave
+    it and tell the user. A document mirrored from a repository file names `.repo` and
+    `.repo_path`, the file to edit and commit instead. Each attribute is the error's
+    `detail` field of that name, '' (0 for `.version`, None for `.next`) when it has none:
+    `.reason`, `.protected_by`, `.protected_at`, `.refused_action`, `.prefix`, `.repo`,
+    `.repo_path`, `.memory_key`, `.version`, `.next`, `.rejected_on`."""
+
+    code = "LOCKED"
+    reason: str = ""
+    protected_by: str = ""
+    protected_at: str = ""
+    refused_action: str = ""
+    prefix: str = ""
+    repo: str = ""
+    repo_path: str = ""
+    memory_key: str = ""
+    version: int = 0
+    next: dict[str, Any] | None = None
+    rejected_on: str = ""
+
+
+#: The `detail` fields `from_response` copies onto a `Locked` error as text; `rejected_on`
+#: is set with `next`, for `PreconditionFailed` too.
+_LOCKED_FIELDS = (
+    "reason",
+    "protected_by",
+    "protected_at",
+    "refused_action",
+    "prefix",
+    "repo",
+    "repo_path",
+    "memory_key",
+)
 
 
 class WrongCell(PreconditionFailed):
@@ -247,8 +391,20 @@ class WrongCell(PreconditionFailed):
     cell: str = ""
 
 
+class AnswerAlreadyStarted(PreconditionFailed):
+    """409 ANSWER_ALREADY_STARTED: an assistant answer with this request's turn key is
+    running (`.reason == "running"`) or completed within the server's turn-key window
+    (`"completed"`), and nothing ran. `.run_id` names that answer ('' when the server
+    could not tell): use it rather than asking again."""
+
+    code = "ANSWER_ALREADY_STARTED"
+    reason: str = ""
+    run_id: str = ""
+
+
 ERROR_CODES: dict[str, type[LoomError]] = {
     "VALIDATION_FAILED": ValidationError,
+    "SECRET_REFUSED": SecretRefused,
     "AUTH_INVALID": AuthInvalid,
     "AUTH_INSUFFICIENT": AuthInsufficient,
     "RESOURCE_NOT_FOUND": NotFound,
@@ -261,8 +417,24 @@ ERROR_CODES: dict[str, type[LoomError]] = {
     "IDEMPOTENT_CONFLICT": IdempotentConflict,
     "IDEMPOTENT_IN_PROGRESS": IdempotentInProgress,
     "PRECONDITION_FAILED": PreconditionFailed,
+    "LOCKED": Locked,
+    # Document drafts: one draft too many for an author or a namespace, and a publish of a
+    # draft a newer revision overtook. Both are 409s; `.code` tells them apart.
+    "DRAFT_LIMIT": PreconditionFailed,
+    "DRAFT_OUTDATED": PreconditionFailed,
+    # A private note that was not saved (the token cannot keep one, or the person's own
+    # namespace holds the key for something else) or not moved (the team holds the key).
+    "PRIVATE_UNAVAILABLE": AuthInsufficient,
+    "KEY_IN_USE": PreconditionFailed,
+    "KEY_TAKEN": PreconditionFailed,
+    # A change asked of a person: a memory an agent may change itself, a queue that is
+    # full, and a decision on a memory that changed since (`.detail["current"]` is it now).
+    "NOT_PROTECTED": PreconditionFailed,
+    "CHANGE_REQUEST_LIMIT": RateLimited,
+    "MEMORY_MOVED": PreconditionFailed,
     "WRONG_CELL": WrongCell,
-    # ClickHouse refused to store an override: no precondition, and not retried.
+    "ANSWER_ALREADY_STARTED": AnswerAlreadyStarted,
+    # The store refused an override: no precondition, and not retried.
     "OVERRIDE_NOT_STORED": LoomError,
 }
 
@@ -278,6 +450,7 @@ _STATUS_CLASSES: dict[int, type[LoomError]] = {
     409: PreconditionFailed,
     412: PreconditionFailed,
     422: ValidationError,
+    423: Locked,
 }
 
 
@@ -326,4 +499,15 @@ def from_response(
     if isinstance(err, WrongCell):
         err.org = str(err.detail.get("org") or "")
         err.cell = str(err.detail.get("cell") or "")
+    if isinstance(err, AnswerAlreadyStarted):
+        err.reason = str(err.detail.get("reason") or "")
+        err.run_id = str(err.detail.get("run_id") or "")
+    if isinstance(err, Locked):
+        for name in _LOCKED_FIELDS:
+            setattr(err, name, str(err.detail.get(name) or ""))
+        err.version = int(err.detail.get("version") or 0)
+    if isinstance(err, Locked | PreconditionFailed):
+        err.rejected_on = str(err.detail.get("rejected_on") or "")
+        following = err.detail.get("next")
+        err.next = following if isinstance(following, dict) else None
     return err

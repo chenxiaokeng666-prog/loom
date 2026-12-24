@@ -9,9 +9,16 @@ the first two keep identifiers and digests and drop the text, and the third
 gains one row per request, or per granted namespace for a token mint — the
 same shape as `memory.sensitive_read`, per request rather than per row.
 
-Every check here is `is_restricted_cached`: synchronous, no I/O, answered
+Those writers check `is_restricted_cached`: synchronous, no I/O, answered
 from the snapshot the caller's own authorization (or classification read)
 filled a moment earlier in the same request.
+
+A stored reference to another namespace (a copy's source, a citation, a stated
+source) is named in an answer only to a caller who reads that namespace as a
+viewer, whether it is restricted or not: `reads_named_namespace` asks for one
+name and `named_namespaces` for several. Both make the viewer check, which can
+read the caller's grants, and a restricted namespace that passes leaves the
+audit row a read of it leaves.
 """
 
 from __future__ import annotations
@@ -19,13 +26,20 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from typing import Any
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any, Final
 
-from server.core.background import register_deferred_task
+from server.core.background import bounded_gather, register_deferred_task
+
+if TYPE_CHECKING:
+    from server.auth.jwt import AuthorizationClaims
 
 log = logging.getLogger(__name__)
 
 EVENT_TYPE = "namespace.restricted_access"
+# not a setting: the viewer checks `named_namespaces` runs side by side; the ClickHouse
+# pool bounds the total
+_CHECKS_AT_ONCE: Final = 8
 
 
 def digest_text(text: str) -> str:
@@ -71,7 +85,7 @@ async def drain(timeout_s: float = 5.0) -> int:
 
 
 async def note_restricted_access(
-    auth: Any,
+    auth: AuthorizationClaims | None,
     *,
     op: str,
     org: str | None,
@@ -88,7 +102,11 @@ async def note_restricted_access(
     round trip, up to `ch_batched_insert_wait_max_ms` of batching, and the part
     write. `restricted_audit_inline=false` writes it beside the request instead
     (same row, same hash, drained at shutdown) and accepts losing it to a
-    SIGKILL."""
+    SIGKILL.
+
+    The row of a call about a private note is filed with the call's other rows
+    (`request_work.filed_in`), since the team reads its own audit log, and names the
+    restricted namespace in its subject."""
     if auth is None or not org or not namespace:
         return False
     try:
@@ -97,24 +115,35 @@ async def note_restricted_access(
 
         if not is_restricted_cached(str(org), str(namespace)):
             return False
+        from server.auth.context import process_caller
+        from server.core import request_work
         from server.memory.domain.trust import actor_for
         from server.observability import audit
 
+        filed = request_work.filed_in()
+        row_org, row_namespace = filed or (str(org), str(namespace))
+        roles, counted = auth.roles, auth.wielded_roles
         write = audit.emit(
             EVENT_TYPE,
-            org=str(org),
-            namespace=str(namespace),
-            actor=actor_for(
-                str(getattr(auth, "subject", "") or "-"),
-                is_service_account=bool(getattr(auth, "is_service_account", False)),
-            ),
+            org=row_org,
+            namespace=row_namespace,
+            actor=actor_for(auth.subject or "-", is_service_account=process_caller(auth)),
             subject={
                 "op": op,
                 "transport": transport,
-                "token_id": str(getattr(auth, "token_id", "") or ""),
-                "roles": [r.name.lower() for r in getattr(auth, "roles", ())],
+                "token_id": auth.token_id,
+                # a delegation token: the bot that reads as the subject
+                **({"act": auth.act} if auth.act else {}),
+                "roles": [r.name.lower() for r in roles],
+                # The roles the checks counted, where they differ from the minted ones: a
+                # platform_admin the token does not wield counts as writer, so no platform
+                # authority admitted the request.
+                **(
+                    {"wielded_roles": [r.name.lower() for r in counted]} if counted != roles else {}
+                ),
                 # a mint: the token subject the namespace was granted to
                 **({"granted_to": granted_to} if granted_to else {}),
+                **({"restricted": str(namespace)} if row_namespace != str(namespace) else {}),
             },
         )
         if settings.restricted_audit_inline:
@@ -127,8 +156,56 @@ async def note_restricted_access(
         return False
 
 
+async def reads_named_namespace(org: str, namespace: str, *, op: str, transport: str) -> bool:
+    """Whether the current principal reads `namespace` as a viewer: the one gate for a
+    namespace a reference names. A refusal that could not be verified marks the request,
+    since it decides what the reference answers. A restricted namespace that passes leaves
+    one audit row: the transport's gate wrote the row of the scope it admitted, and this
+    writes the row of any other."""
+    from server.auth import authz
+    from server.auth.context import current_auth
+    from server.core import request_work
+
+    if not await authz.row_in_scope(org, namespace, authz.Role.VIEWER):
+        return False
+    if (org, namespace) != request_work.admitted_scope():
+        await note_restricted_access(
+            current_auth(), op=op, org=org, namespace=namespace, transport=transport
+        )
+    return True
+
+
+async def named_namespaces(
+    org: str, namespaces: Iterable[str], *, op: str, transport: str
+) -> frozenset[str]:
+    """The namespaces among `namespaces` that an answer may name to the current
+    principal: those it reads as a viewer (`reads_named_namespace`), each distinct one
+    asked once, `_CHECKS_AT_ONCE` at a time. A check that fails or cannot be verified
+    leaves its namespace out and marks the request, and a failure logs the error's class,
+    so it withholds a name and never fails the answer."""
+    from server.auth.fail_closed import note_answered_unverified
+    from server.core.errors import LoomServerError
+
+    async def named(namespace: str) -> bool:
+        try:
+            return await reads_named_namespace(org, namespace, op=op, transport=transport)
+        except LoomServerError as e:
+            note_answered_unverified()
+            log.warning(
+                "%s: the caller's reach of a namespace the answer names could not be "
+                "checked (%s); the name is withheld",
+                op,
+                type(e).__name__,
+            )
+            return False
+
+    asked = sorted({ns for ns in namespaces if ns})
+    verdicts = await bounded_gather(_CHECKS_AT_ONCE, (named(ns) for ns in asked))
+    return frozenset(ns for ns, ok in zip(asked, verdicts, strict=True) if ok)
+
+
 async def note_restricted_grants(
-    auth: Any, *, op: str, org: str, namespaces: list[str], granted_to: str
+    auth: AuthorizationClaims | None, *, op: str, org: str, namespaces: list[str], granted_to: str
 ) -> None:
     """The row of each restricted namespace a token mint granted `granted_to`,
     written concurrently."""
@@ -162,7 +239,9 @@ __all__ = [
     "EVENT_TYPE",
     "digest_text",
     "drain",
+    "named_namespaces",
     "note_restricted_access",
     "note_restricted_grants",
     "note_worker_access",
+    "reads_named_namespace",
 ]

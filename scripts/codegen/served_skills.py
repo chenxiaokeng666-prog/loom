@@ -66,57 +66,120 @@ class Served:
 SERVED: dict[str, dict[str, Served]] = {
     "loom-memory": {
         "SKILL.md": Served(
-            # The line that names the namespace comes from the plugin's hooks.
-            drop_sections=("## A file rule meant for the team",),
             replace=(
+                (  # the section it points to is not served: the plugin's hooks name the namespace
+                    '- A rule the user states for everyone about a file: "Team file rules" in\n'
+                    "  `reference.md`.\n",
+                    "",
+                ),
                 (
-                    "The plugin's hooks already capture tool calls, errors, the session summary\n"
-                    "and every conversation turn (the Stop hook). Never write the conversation\n"
-                    "yourself. This skill is",
+                    "The plugin's hooks already capture every turn of the session: never write\n"
+                    "the conversation yourself. This skill is",
                     "This skill is",
                 ),
                 (
-                    "with nothing to read first; a Loom\ndefect is `improve-loom-for-my-repo`.",
-                    "with nothing to read first.",
+                    "with nothing\nto read first; a Loom defect is `improve-loom-for-my-repo`.",
+                    "with nothing\nto read first.",
+                ),
+                (  # `loom_decision_record` is a tool only in the coding listing
+                    "(`decision.record` is the tool\n`loom_decision_record`)",
+                    "(`memory.set` is the tool\n`loom_memory_set`)",
+                ),
+                (  # no session start names the trunk or, under Codex, the run
+                    "trunk code namespace (the session\n"
+                    "start names it, else `primary_namespace` on its `code.repos` entry); if that\n"
+                    "write is refused for your role (`AUTH_INSUFFICIENT`), record it again "
+                    "without\n`namespace`, in this session's. Name `run_id` only when the session "
+                    "start gives\nyou one.\n",
+                    "trunk code namespace\n"
+                    "(`primary_namespace` on its `code.repos` entry); if that write is refused "
+                    "for\nyour role (`AUTH_INSUFFICIENT`), record it again without `namespace`, "
+                    "in this\nsession's. Name `run_id` only for a run your `run.begin` returned.\n",
                 ),
                 (
-                    "The primer's `<namespace_guide>` is",
-                    "`context.pack`'s `<namespace_guide>` is",
+                    "the primer's `<namespace_guide>`",
+                    "`context.pack`'s `<namespace_guide>`",
+                ),
+                (  # no capture runs for an MCP client: only a pin decides
+                    "The user decides it\n  by saying so, which the session's capture adopts, or"
+                    " by pinning it.",
+                    "The user decides it\n  by pinning it.",
+                ),
+                (  # no session start asks about out-of-date memories: the agent does
+                    "add it\n  to the question about out-of-date memories that this session "
+                    "already asks, and\n  send `memory.verify` when the person says keep.",
+                    "add it\n  to the one question you ask the user about out-of-date memories, "
+                    "and send\n  `memory.verify` when they say keep.",
+                ),
+                (  # capture review and suggestions are reviewed through the plugin's script
+                    '- Memories and suggestions waiting for review: "Review" in reference.md.\n',
+                    "",
+                ),
+                (
+                    "at task end, to review or hold memories.",
+                    "and at task end.",
+                ),
+                (  # the `loom:` switches are read by the plugin's prompt hook
+                    "If the user asks you not to remember something or not to use memory, give\n"
+                    "them the switches to type: `loom: off-record` keeps the rest of the session\n"
+                    "out of Loom (`loom: on-record` resumes); `loom: no-recall` skips memory for\n"
+                    "one prompt. You cannot switch it yourself; it is off only when a line\n"
+                    'starting "Loom: off the record" says so.\n\n',
+                    "",
                 ),
             ),
         ),
         "reference.md": Served(
-            drop_sections=("## Team file rules",),
+            drop_sections=("## Team file rules", "## Review: memories waiting for review"),
             replace=(
                 (
                     "run `namespace.audit` and the\n"
                     "`loom-optimize` skill — it plans the rework, waits for the owner, and keeps\n"
-                    "every old key readable through a redirect. You do not have to go looking:\n"
+                    "every old key readable through a redirect. You do not have to go looking\n"
+                    "in a session whose token reads the whole namespace:\n"
                     "when the namespace is being used as an object store, `context.pack` carries\n"
                     "a `namespace_health` block at session start and the plugin's Stop hook\n"
                     "(`loom-namespace-health`) hands you one line at session end\n"
-                    "naming the critical codes — both point at `/loom-optimize`.",
+                    "naming the critical codes (a session narrowed to one user or session gets\n"
+                    "neither) — both point at `/loom-optimize`.",
                     "run `namespace.audit`. You do not have to go looking:\n"
-                    "when the namespace is being used as an object store, `context.pack` carries\n"
-                    "a `namespace_health` block.",
+                    "when the namespace is being used as an object store, a `context.pack` that\n"
+                    "reads the whole namespace carries a `namespace_health` block; one narrowed\n"
+                    "to one user or session carries none.",
                 ),
                 (" The plugin's `LOOM_PROJECT_SCOPE=tag` mode relies on this.", ""),
+                (  # no hook opens the run
+                    "`run_id` is left out in Claude Code; in Codex it is that of the session's "
+                    "start line.",
+                    "`run_id` is that of a run your `run.begin` returned.",
+                ),
                 (
                     "The plugin's Stop hook (`loom-validate-gate`) runs that call\n"
                     "for you, scoped to the keys this session wrote, and blocks your first stop\n"
                     "with any error or warning finding that names them — read the block as a\n"
                     "compiler error: fix the named key (same key, `memory.set`; a conflict "
                     "between two rows is\n"
-                    "resolved by the owner in the dashboard's Review queue, since\n"
-                    "`conflicts.resolve` is not on MCP), or say in your report why you left it. "
-                    "The second stop\n"
+                    "settled by the namespace's owner: in a namespace you own or administer, call\n"
+                    "`conflicts.resolve`; in any other, or where the call is refused "
+                    "(`OP_NOT_ON_MCP` from a\n"
+                    "server that does not serve it over MCP), leave it to the owner's Review "
+                    "queue in the\n"
+                    "dashboard), or say in your report why you left it. The second stop\n"
                     "passes; `info` findings never block. A sibling hook "
                     "(`loom-namespace-health`) audits the namespace's usage once per session "
                     "and blocks\n"
-                    "the first stop with one line only when a finding is critical; it is not\n"
+                    "the first stop with one line only when a finding is critical (never in a\n"
+                    "session narrowed to one user or session, whose audit is refused); it is not\n"
                     "about your keys but about how the namespace is being used — answer it by\n"
                     "running `/loom-optimize`, not by rewriting rows by hand.\n\n",
-                    "",
+                    "Fix the key a finding names (same key, `memory.set`; a conflict between "
+                    "two rows is\n"
+                    "settled by the namespace's owner: in a namespace you own or administer, call\n"
+                    "`conflicts.resolve`; in any other, or where the call is refused "
+                    "(`OP_NOT_ON_MCP` from a\n"
+                    "server that does not serve it over MCP), leave it to the owner's Review "
+                    "queue in the\n"
+                    "dashboard), or say in your report why you left it.\n\n",
                 ),
                 (
                     "the primer's `<namespace_guide>`\nsection)",
@@ -136,16 +199,18 @@ SERVED: dict[str, dict[str, Served]] = {
                     "",
                 ),
                 (
-                    " Follow this routing even\n"
-                    "without hooks. A hook may supply evidence or redirect a local lookup; "
-                    "reuse that\n"
-                    "evidence when it answers the question.\n\n"
-                    "If a hook or the current prompt",
+                    " Follow this routing even without hooks.\n\nIf a hook or the current prompt",
                     "\n\nIf the current prompt",
                 ),
                 (
                     "when the\n  session primer says your checkout is behind, report them",
                     "when your\n  checkout is at another commit, report them",
+                ),
+                (" A\n  `Loom:` line after an answer names files you changed.", ""),
+                (
+                    "(Claude Code needs no `run_id`; under Codex pass the run id from the "
+                    "session's context)",
+                    "(pass `run_id`: the id your `run.begin` returned)",
                 ),
             ),
         ),
@@ -153,15 +218,37 @@ SERVED: dict[str, dict[str, Served]] = {
             replace=(
                 (
                     "\n> When this plugin is installed, the `loom-code-shunt` PreToolUse hook "
-                    "enforces\n"
-                    "> the substitutions below mechanically: a whole-file `Read` (> 350 lines), a\n"
-                    "> tree-wide `Grep`, or a bulk `cat`/`rg` inside an indexed repo is denied "
-                    "with a\n"
-                    "> reason naming the op to call. Targeted reads (`offset`/`limit`, a single "
-                    "file)\n"
-                    "> and your own modified files always pass. `LOOM_CODE_SHUNT=off` disables "
-                    "it.\n\n",
+                    "answers\n"
+                    "> two kinds of call from the index inside an indexed repo by default: a "
+                    "whole-file read\n"
+                    "> of a file over 800 lines (`Read`, or `cat`, `bat`, `less`, `more`, `nl` "
+                    "or `tac` in\n"
+                    "> the shell) is refused with the file's declarations, and a one-file grep "
+                    "for a symbol\n"
+                    "> (`Grep`, or `grep` in the shell) with its definition, once per symbol "
+                    "per session.\n"
+                    "> It answers only for files unchanged since the indexed commit: files "
+                    "your checkout\n"
+                    "> changed, targeted reads (`head`, `tail`, `sed -n` slices), tree-wide "
+                    "greps, shell\n"
+                    "> commands of several parts and anything the index does not answer in "
+                    "full run. The\n"
+                    "> refusal is the result, not an error; the identical call again runs. "
+                    "With\n"
+                    "> `LOOM_SHUNT_READ_CAP` set, a ranged read longer than the cap is refused "
+                    "with the\n"
+                    "> declarations in its span, at most twice per file per session. A\n"
+                    "> `loom_code_rename_plan` call runs with the files your checkout changed "
+                    "since the\n"
+                    "> indexed commit added to its `changed_paths`, so the plan leaves them "
+                    "alone.\n"
+                    "> `LOOM_CODE_SHUNT=off` or `git config loom.codeShunt off` turns it off.\n\n",
                     "",
+                ),
+                (" The code hook answers\n  only for files unchanged since `as_of`.", ""),
+                (
+                    " (the code hook adds the files your checkout changed as `changed_paths`)",
+                    ", and the files your checkout changed as `changed_paths`",
                 ),
             ),
         ),
@@ -174,7 +261,7 @@ _PLUGIN_ONLY: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"hook", re.IGNORECASE), "a hook"),
     (re.compile(r"plugin", re.IGNORECASE), "the plugin"),
     (re.compile(r"LOCAL-FIRST"), "the plugin's local-first mode"),
-    (re.compile(r"/loom[-:]"), "a slash command"),
+    (re.compile(r"/clickhouse-loom:|/loom[-:]"), "a slash command"),
     (re.compile(r"\b(?:LOOM|CLAUDE)_[A-Z]"), "a client environment variable"),
     (re.compile(r"!`"), "a `!` command"),
     (re.compile(r"(?<![\w`<])@[\w./~]"), "an `@` file reference"),

@@ -36,6 +36,12 @@ _FIELDS = Settings.model_fields
 # own tests (test_identity_mode, test_llm_provider_inference,
 # test_default_namespace*).
 _CROSS_CHECKED = {
+    # 0 or at least 2, so its sweep value 1 is refused (test_pg_connection_budget.py).
+    "workers_child_pg_pool_max_size",
+    # 0 or at least 31, so its sweep value is refused (test_usage_window.py).
+    "retention_memory_usage_events_days",
+    # 0 or at least 7, so its sweep value 1 is refused (test_tasks_pg_mode.py).
+    "retention_ended_tasks_days",
     # Its sweep value would exceed half the pass deadline (test_conflict_resolver.py).
     "memory_conflict_resolver_burst_seconds",
     # Checked against each other (test_model_calls_switch.py).
@@ -45,10 +51,17 @@ _CROSS_CHECKED = {
     "jwt_public_keys_json",
     # Read with the issuer and the federated keys (test_sharing.py).
     "jwt_end_user_issuers_json",
+    # Read with the token issuers (test_settings_security_events.py).
+    "auth_security_event_transmitters_json",
     "llm_model",
     "llm_provider",
-    # Names and URLs checked by a model validator (test_rerank_names.py).
+    # Names and URLs checked by a model validator (test_rerank_names.py), and the token
+    # and options entries checked by it (test_rerank_outcome.py).
     "rerank_endpoints_json",
+    "rerank_endpoint_tokens_json",
+    "rerank_endpoint_options_json",
+    # Refuses the team and second-process settings the sweep sets (test_chdb.py).
+    "storage",
     # URLs checked by a model validator (test_knowledge_extractors.py).
     "document_extractor_url",
     "document_extractors_json",
@@ -98,14 +111,32 @@ def _bounded(f: FieldInfo, value: float) -> bool:
     return True
 
 
-# Strings of one fixed form (a field pattern), given a valid value of that form.
+# Values of one fixed form (a field pattern, or a number range with a gap), given a valid
+# value of that form.
 _VALID = {
+    "embedding_max_input_tokens": 8192,  # 0 or at least 64
+    "admission_share_background": 0.9,  # at least admission_share_batch's sweep value, 0.75
     "cell_router_token": "lcr_" + "0" * 128,
     "router_operator_sha256": "0" * 64,
     "router_operator_token": "lco_" + "0" * 128,
+    "smtp_url": "smtps://mail.example:465",
+    "mail_from": "Loom <loom@mail.example>",
     # The four other code_git_proxy_* settings load only beside it, and the bundle for
     # the proxy's own certificate only beside an https one.
     "code_git_proxy_url": "https://proxy.example:8443",
+    # Each host needs a reason.
+    "model_endpoint_insecure_allowed": '{"emb.internal": "lab model server"}',
+    # Pinned aliases only.
+    "local_rerankers": "jina-v1-turbo",
+    # ClickHouse identifiers.
+    "ch_profile_analyst": "analyst_work",
+    "ch_profile_live": "live_work",
+    # s3:<named collection> or disk:<backup disk>.
+    "backup_destination": "s3:loom_backups",
+    # Exactly two distinct ordinary namespace names.
+    "security_canary_namespaces": '["probe-canary-a", "probe-canary-b"]',
+    # Absolute directories or ones under ~/.
+    "code_local_roots": "/srv/probe-code",
 }
 
 

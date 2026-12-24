@@ -1,5 +1,5 @@
-// The Guardrails page's reads and writes: a pattern's sweep, what extraction may store,
-// and whether the org's content may reach a model at all.
+// The never-save patterns' sweep (Settings › Memory), and the Guardrails page's reads and
+// writes: what extraction may store, and whether the org's content may reach a model at all.
 import { post } from "../api";
 import type { Identity, RequestOpts } from "../api";
 
@@ -13,16 +13,20 @@ export async function sweepBlacklistPattern(
   return post("/v1/blacklist.sweep", { org: id.org, namespace: id.namespace, pattern_id: patternId });
 }
 
-// ===== Extraction policy (org admin) =====
+// ===== Extraction policy (the org admin's to set; a namespace's admins read their own) =====
 
 export type PolicyScope = "org" | "namespace";
 
-/** The fields of `server/memory/api/models_extraction_policy.py::ExtractionPolicyOutput` the page reads. */
+/** The fields of `server/memory/api/models_extraction_policy.py::ExtractionPolicyOutput` the dashboard reads. */
 export interface ExtractionPolicy {
   /** This scope's rules; "" when none is set. */
   policy: string;
   updated_by: string;
   updated_at: string | null;
+  /** What extraction in the scope runs under: the org's rules, then the namespace's. */
+  effective: string;
+  /** The org's own rules; "" when none is set. Absent from a server one release behind. */
+  org_policy?: string;
 }
 
 function policyBody(id: Scope, scope: PolicyScope) {

@@ -63,9 +63,9 @@ Check which evidence the agent applied to the current order.
 
 1. **Check what the model received.** Record the memory keys returned by search and
    compare them with the evidence your application passes to the model.
-2. **Check what the agent relied on.** Inspect the answer or action for the rule the
-   agent applied to the order. [Run history](../features/runs.md#recalled-is-not-relied-on)
-   separates recalled keys from `memories_used`, which records what the agent reports using.
+2. **Check what the agent used.** Inspect the answer or action for the rule the
+   agent applied to the order. [Run history](../features/runs.md#served-is-not-used)
+   separates the keys a run was served from `memories_used`, which records what the agent reports using.
 3. **Check the outcome.** Grade the decision against the approved policy. To measure
    the effect of memory, [compare runs with and without saved lessons](../getting-started/evaluate.md#compare-coding-agents-with-and-without-memory)
    using the same model, tools, policy revision, and acceptance criteria.
@@ -91,8 +91,8 @@ shared volume.
 - **One engine.** Under the default ClickHouse authority, vector search, lexical search,
   the graph walk, filters, audit and erasure are SQL over the same rows, with no second
   store to keep in step. The cost is that every read is a query, not a key-value hit.
-  Under the Postgres authority, point reads (by key or id, outside an `as_of` replay)
-  are answered from Postgres.
+  Under the Postgres authority, point reads of today's state (by key or id) are answered
+  from Postgres.
 - **A write is a new version.** The memory tables are `ReplacingMergeTree(version)` read
   with `FINAL`. A revision, tombstone, pin or restore inserts a new version row.
 
@@ -125,7 +125,7 @@ flowchart LR
 3. **Read.** `memory.search` runs several legs (vector, lexical, entity graph, verbatim
    chunks, session digests), fuses them, ranks, and returns hits or abstains.
    `memory.ask` writes a grounded answer; `context.pack` builds a budgeted prompt block.
-4. **Feed back.** A run that names the memories it relied on (`run.complete`
+4. **Feed back.** A run that names the memories it used (`run.complete`
    `memories_used`, or `memory.outcome`) credits them; a bad outcome records harm. This
    becomes a bounded, decaying ranking term. It never deletes a row or ranks it below
    its relevance.
@@ -146,6 +146,35 @@ One row is one version of one memory.
 | Time       | `created_at`, `updated_at`, `valid_at`, `valid_to`, `invalid_at`, `expires_at`  | When it was written, when it was true, when it left service   |
 | Provenance | `actor`, `source_class`, `content_sha256`, `verified_by`, `verified_sha256`     | Who wrote it, how Loom learned it, whether anyone attested it |
 | Guards     | `lock_mode`, `lock_until`, `sensitivity`, `on_expire`                           | Which writes it refuses and how it is read                    |
+
+A value that is a JSON object is served with every string it holds as written. A string
+that reads as a date or a time (`2024-1-1`, `2025-02-30`, a date with spaces around it)
+is stored and served as that string: no op answers it in another spelling, and
+`memory.aggregate` groups and filters a string field by its text. Such a string leaves
+the hash `memory.get` serves, which `if_match_sha256` takes, equal to the one the write
+answered.
+
+An op reads the object from the row's text. Three reads take it from the row's JSON column
+instead: the [SQL views](../reference/sql-surface.md#sql_v1_memories), the `value_json`
+field of `namespace.snapshot`, and an op's read of a row whose text is no object (an
+import that keeps an object beside a string value). The column of a row stored with
+ClickHouse's date inference on holds such a string as a date or a time, and a version
+written without a new value (a lock, a verification, a delete) copies the column's
+rendering, so those reads render it in ClickHouse's spelling (`2024-01-01`, `2025-03-02`)
+until `memory.set` stores the key's value again. A row whose string that spelling changes
+holds no embedding row from the build that stored it, and `memory.search` and
+`context.pack` return it once its embedding row is written, as a `memory.set` of its key
+does. A build that stores rows with the inference on serves an object from the
+column, and a version it writes without a new value copies that rendering into the row's
+text: such a row holds ClickHouse's spelling in its text as well, and every read serves it
+in that spelling until `memory.set` stores its value again. Loom parses a value it stores
+with the inference off ([rolling upgrades](../architecture/rolling-upgrades.md)).
+
+A version written without a new value (a lock or an unlock, a verification, a touch, a
+delete, a restore) carries the row's text byte for byte: the spacing and key order its
+writer stored, a whole float as `1.0`, a null member. A row whose text was written by a
+build that copies the served value holds the object as ClickHouse renders it, and keeps
+that text until `memory.set` stores the key's value again.
 
 The full column list is in the [schema reference](../reference/schema.md). A searchable
 memory also has a row in `loom.memory_embeddings`: vectors for the value and the key,
@@ -198,6 +227,9 @@ stored and found (`server/memory/domain/memory_types.py`):
 
 - **Reflections are hidden** from unfiltered search and `memory.ask`: a lesson about a
   process is not a claim about the world.
+- **Development knowledge.** A `requirement`, `hypothesis` or `experiment` row, and a
+  `decision` while it is set aside, carries its kind and status in `kind_state`
+  ([development knowledge](#development-knowledge)).
 - **A `procedural` write** whose value is not a procedure body (a non-empty `situation`
   and at least two `steps`) is stored as `semantic`, tagged `retyped_from:procedural`,
   and the response says so in `retyped_from`.
@@ -206,6 +238,189 @@ stored and found (`server/memory/domain/memory_types.py`):
   unset the server detects credential shapes, card numbers, US Social Security
   numbers and stated PINs (`high`), and email, phone and IBAN shapes (`medium`)
   (`LOOM_MEMORY_SENSITIVITY_AUTODETECT`).
+
+## Development knowledge
+
+A team that builds software keeps more than facts: what it must deliver, what it believes
+and means to test, what it tried and what happened, and what it chose. Loom stores each as
+a memory row whose `memory_type` is its kind, with a record of its fields and links to the
+rows it rests on or is evidence about. A person or an agent can then ask why a decision
+was made, what showed its premise wrong, and what rests on a row before changing it.
+[Development knowledge](../use-cases/development-knowledge.md) follows one example from a
+hypothesis to a settled note.
+
+| Kind          | Holds                                                                                                                  | Status                                                                                          | Written by           |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | -------------------- |
+| `requirement` | What is required, why, where it comes from (a customer, a regulation, the team, a document) and when it does not apply | none: current until it is set aside                                                             | `requirement.record` |
+| `hypothesis`  | A claim the team expects to test, what would show it wrong, and why it should hold                                     | `open`, `supported` or `refuted`                                                                | `hypothesis.record`  |
+| `experiment`  | What was tried, under which conditions, the result, and each hypothesis it tests with its outcome                      | `planned` or `done`                                                                             | `experiment.record`  |
+| `decision`    | A choice, its reasons and the options rejected ([decisions](../features/tasks-and-decisions.md#decisions))             | `proposed` or `decided` (`kind_state.status`; the row's `stage` reads `undecided` or `decided`) | `decision.record`    |
+
+An assumption nobody has tested yet is a hypothesis. An approach the team tries is a
+decision: `proposed` while it is tried, `decided` once it is adopted. The fields of each
+record are in the [operations reference](../reference/operations.md), and the record ops,
+`memory.set_aside` and `memory.chain` are experimental
+([status](../reference/status.md#operations)).
+
+A read serves a row's kind and state as `kind_state` on `memory.get`, `memory.get_by_id`,
+`memory.list`, `memory.search`, `memory.for_file`, `memory.stack`, `context.pack` and
+`namespace.worklist`: `kind`, `status`, `status_by` and `status_on` (what set a
+hypothesis's status, and the day), and `set_aside` with its reason, note and day while the
+row is set aside. A decision carries `kind_state` only while it is set aside; its stage
+stays in `stage`, which reads `undecided` for a proposed decision. A row of no kind
+carries none, so a namespace that records no kinds serves no `kind_state` at all.
+
+Three questions are kept apart, and only the third ever moves from one row to another:
+
+| Question                                                               | Answered by                                            | Changes through                                              |
+| ---------------------------------------------------------------------- | ------------------------------------------------------ | ------------------------------------------------------------ |
+| What does the evidence say?                                            | a hypothesis's status                                  | an experiment's evidence link, or its writer's stated status |
+| Is the team still pursuing it?                                         | set aside, with a reason, on any of the four kinds     | `memory.set_aside`                                           |
+| Has something it rests on changed since a person last stood behind it? | an [upstream note](#when-what-a-fact-rests-on-changes) | a change upstream; a person settles it                       |
+
+The words a reader meets mean:
+
+| Word                       | Means                                                                                           | Applies to                                       |
+| -------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------ |
+| Refuted                    | an experiment (or the hypothesis's own writer) showed it wrong                                  | hypotheses only                                  |
+| Set aside                  | no longer pursued, may still be right, with a reason and no successor; `restore` brings it back | requirements, hypotheses, experiments, decisions |
+| Superseded                 | replaced by a named newer row (`supersedes`)                                                    | any row                                          |
+| Contradicted               | two rows that cannot both hold: a conflict a person resolves in the Review queue                | any row                                          |
+| (contradicted by the user) | a person said in a session that the row is wrong                                                | any row                                          |
+| Upstream changed           | something this row rests on changed; a person decides whether it still holds                    | any row with `depends_on` or `derived_from`      |
+
+### Status from evidence
+
+A hypothesis's status is the latest of its assessments: its writer's `status` on
+`hypothesis.record`, and each `supports`, `validates` or `refutes` link into it from an
+experiment that is done, whether `experiment.record`, `memory.link` or an accepted
+[suggestion](../features/memory/link-suggestions.md) wrote it. `supports` and `validates`
+set `supported`, `refutes` sets `refuted`, `tests` sets nothing, and the same links from a
+row that is not an experiment are evidence the chain shows and set no status. `status_by`
+names the experiment's key, or `writer`. An experiment counts for a hypothesis row only
+when every reader of that row can read the experiment. Every write that changes the
+evidence sets the status again
+([recorded requirements, hypotheses and experiments](../features/tasks-and-decisions.md#recorded-requirements-hypotheses-and-experiments)).
+Only a hypothesis is ever refuted.
+
+### Set aside, not refuted
+
+A row the team stopped pursuing is set aside, not refuted and not deleted: an approach
+dropped for its cost while it still worked, a requirement out of scope, a decision whose
+premise changed. `memory.set_aside` takes `memory_key`, a `reason` and a `note` of one line
+(cut to 300 characters), and `memory.set_aside` with `restore: true` takes the row back.
+The status stays beside the set-aside, and a restore removes only the set-aside.
+Recording the row again never restores it.
+
+| `reason`     | When                                                      | Label words            |
+| ------------ | --------------------------------------------------------- | ---------------------- |
+| `priority`   | objectives or priorities changed                          | `priorities changed`   |
+| `constraint` | a commercial, cost, technical or time limit               | `a constraint`         |
+| `scope`      | it is out of scope                                        | `out of scope`         |
+| `premise`    | something it rests on changed; the note is that row's key | `a premise changed`    |
+| `other`      | none of these; the note is required                       | the note's first words |
+
+It sets aside the namespace's row at the key and the caller's own. A key whose rows are
+all another person's answers 403 `AUTH_INSUFFICIENT` with reason `not_permitted`, a key
+with no row the caller can read answers 404 as missing, and a row of no kind answers 422
+`VALIDATION_FAILED` with reason `not_a_kind`. The note is served to every reader of the
+row and copied to its vector rows, so a note a blacklist pattern matches is refused (422
+`BLACKLISTED`), and so is one that reads as a secret (422 `VALIDATION_FAILED`, reason
+`note_sensitive`);
+[`memory.redact`](../features/memory/history-and-provenance.md#scrubbing-history-memoryredact)
+drops the note from every version it rewrites.
+
+### Labels
+
+A refuted or set-aside row stays findable, since an idea that failed is worth finding
+again. Every printed line that serves one carries its label:
+`(refuted by exp:latency-run, 14 Dec)`,
+`(refuted by its writer, 14 Dec)`,
+`(set aside: priorities changed, 14 Dec)` or
+`(set aside: a constraint, "infra budget cut", 15 Dec)`.
+A line carries one label. Only an out-of-date or contradicted label takes the place of
+these, and a row both refuted and set aside prints the refuted one. The legend printed
+with the lines says what each label asks of the reader:
+
+- refuted: "an experiment showed this hypothesis wrong: don't build on it, and read
+  memory.chain before reviving it";
+- set aside: "the team stopped pursuing this for the reason shown, though it may still be
+  right: don't treat it as current, and ask the user before reviving it".
+
+A refuted or set-aside row's `use_guidance` is `inspect_only`, with reason
+`evidence_refuted` or `not_pursued`. A search serves it below current rows of equal
+relevance, moved as a memory whose code changed is
+(`LOOM_MEMORY_SEARCH_CODE_CHANGED_PLACES`, `score_components.not_current_places`).
+`memory.search` and `loom_search` move an undecided row, and one that applies elsewhere than
+where the caller works, the same way
+([what is settled here ranks first](retrieval-and-ranking.md#what-is-settled-here-ranks-first)).
+Session start, with a query or without, both sections of `memory.stack` (pinned rows
+included), profiles, the lessons a code read shows, the rows a review brief lists and the
+decisions a drafted document (`code.draft_doc`) lists or counts as undecided leave it out;
+`memory.for_file` prints a refuted or set-aside decision or constraint on one capped line,
+never whole, and never marks it `binding`. An open or supported hypothesis and a current
+requirement are served like any memory, with their kind and status.
+
+### Notes and the cascade
+
+When a row becomes refuted or set aside, each row resting on it through `depends_on` or
+`derived_from` gets an upstream note, `refuted` or `set_aside`, whose `cause` names the
+experiment, `writer`, or the set-aside reason and note
+([when what a fact rests on changes](#when-what-a-fact-rests-on-changes)). The note is a
+question for a person, never an invalidation: the resting row keeps its text, status and
+label until someone settles the note. Still holds (the note's `keep_call`) and Still true
+(`memory.verify`) settle it and stop there. Editing the resting row, or setting it aside
+with reason `premise` and the upstream's key as its note (the dashboard's **Set this aside
+too**), settles it and raises a note one link further. A refutation therefore moves one
+link at a time, each at a person's pace, and no read follows more than one link. The
+upstream returning to `open` or `supported`, or being restored, clears its notes. A row
+set aside for that premise stays set aside, and since its note names the upstream's key,
+it gets a `reinstated` note that asks whether to bring it back: `memory.set_aside` with
+`restore: true` does, and Still holds keeps it set aside. Either settles the note.
+
+### How the state is stored
+
+The state is server-owned tags on the row. `kind-status:`, `kind-status-by:` and
+`kind-status-on:` hold a status, what set it and its day; `set-aside:`, `set-aside-on:`
+and `set-aside-note:` hold a set-aside's reason, day and note. Only the record ops, a
+status recompute, `memory.set_aside`, an accepted suggestion and `memory.move` (which
+carries the row's own state) write them. Every other write keeps the stored row's tags
+under those prefixes, in exact case, and drops a caller's tag under one in any case. A
+stored tag under one in another case (`Kind-Status:refuted`) reads as nothing and goes at
+the row's next write.
+
+- **A move.** `memory.move` carries a row's state to its new key. A moved hypothesis keeps
+  its status, while the evidence links into it stay at the old key, so a chain read from
+  the new key shows none of them.
+- **A row typed by `memory.set`.** A row `memory.set` types `hypothesis` or `experiment` is
+  a kind too: a hypothesis with no stated status reads its key's evidence, else `open`, and
+  an experiment reads `done`. An open hypothesis or a done experiment gains no label and
+  keeps its rank. Like a recorded one, a row typed `requirement`, `hypothesis` or
+  `experiment` is judged against no row under another key, and conflicts only through a
+  `contradicts` link
+  ([conflicts and refusal](../features/memory/conflicts-and-refusal.md#how-a-write-is-judged)).
+
+### The model behind it
+
+Each part of the model takes one idea from an established model of experiments, claims,
+arguments or changing documents, and none of its vocabulary:
+
+- **EXPO**, an ontology of scientific experiments: an experiment tests zero or more
+  hypotheses with an outcome for each, so `experiment.record` takes one outcome per tested
+  hypothesis.
+- **Micropublications**, a model of scientific claims: a claim is published with the
+  evidence that supports it and the evidence that challenges it, each attributed, so every
+  status names what set it and every link names its author.
+- **AIF**, the Argument Interchange Format: a relation between two claims is itself a
+  claim with an author, so `refutes` attacks one claim while `contradicts` says that two
+  claims cannot both hold, and only an asserted `contradicts` makes two kind rows conflict.
+- **OMDoc**, a format for mathematical documents whose change management tracks the
+  dependencies between knowledge items: a change marks what depends on it for review, one
+  dependency at a time, rather than invalidating it.
+
+[`memory.chain`](../features/tasks-and-decisions.md#decisions) reads the links of these rows
+up to four links away, why a row holds and what rests on it, one sentence per link, and
+`loom memory chain` prints them.
 
 ## Status
 
@@ -238,18 +453,22 @@ Five operations cover the memory lifecycle:
 A searchable `memory.set` runs these checks in order:
 
 1. **Lock and pin guards** on the row under the key. `memory.lock` (`read_only` or
-   `no_delete`) answers 423 `LOCKED`. A changed value under a pinned key is 409
+   `no_delete`) answers 423 `LOCKED`. A changed value under a key that a pinned row holds,
+   the writer's own or another agent's or session's of the same user and scope, is 409
    `PINNED_CONFLICT`. A byte-identical restatement passes every guard.
 2. **Blacklist.** A value matching a registered pattern is 422 `BLACKLISTED`; in a bulk
-   write the entry is skipped. Replicas cache patterns and poll a one-row version table
-   (`loom.blacklist_version`), so a new pattern reaches every replica within seconds.
+   write the entry is skipped. Replicas cache patterns and learn of a change from a
+   one-row version table (`loom.blacklist_version`) under ClickHouse-only, or from the
+   blacklist's cache generations under the Postgres authority, so a new pattern reaches
+   every replica within seconds.
 3. **Precondition.** `if_match_sha256` makes the write land only if the live row's hash
    still matches; otherwise 409 `PRECONDITION_FAILED`. The current hash rides every
    `memory.get`, `memory.get_by_id` and `memory.set` response (`content_sha256`).
 4. **Restatement.** A value byte-identical to the live row writes a new version that
    carries the live row's `reinforcement_count + 1`. The bulk path (`memory.bulk_set`,
    used by `set_from_messages`) treats any live row with the same hash in
-   `(org, namespace, agent, user_id)` as the fact (`LOOM_MEMORY_BULK_DEDUP_SCOPE=identity`).
+   `(org, namespace, agent, user_id)` as the fact (`LOOM_MEMORY_BULK_DEDUP_SCOPE=identity`),
+   unless it is tagged with other repositories than the entry's.
 5. **Peer search and verdict.** Active rows of the same `memory_type` whose embedding is
    close to the new value are **peers**, compared closest first; a write that names its
    `user_id` takes them from that user's rows only
@@ -262,9 +481,10 @@ A searchable `memory.set` runs these checks in order:
    - under `newest_wins`, a peer that states the same subject and predicate with a
      different object → `refines`: the peer is retired, unless its `valid_at` is later
      than the new row's, which answers `conflict`;
-   - cosine at or above the duplicate threshold with the same content words and no
-     differing value (a number, time, amount or unit; "27:10" / "26:30") →
-     `duplicate`;
+   - cosine at or above the duplicate threshold with the same content words, no
+     differing value (a number, time, amount or unit; "27:10" / "26:30") and the same
+     negations ("supports resumable uploads" / "does not support resumable uploads"
+     differ; "doesn't" and "does not" count as the same negation) → `duplicate`;
    - cosine at or above the conflict threshold but different → `conflict`, both rows
      `conflicted`;
    - no close peer → `clear`.
@@ -279,8 +499,12 @@ carries `conflict_verdict`, up to five `peers`, and a `next` hint.
 - **Thresholds.** With `LOOM_ADAPTIVE_THRESHOLDS` on and a real embedder, the conflict
   and duplicate thresholds come from the embedder's own similarity distribution at boot
   (`server/memory/app/embedder_calibration.py`). The scalars `LOOM_CONFLICT_THRESHOLD`
-  (0.85) and `LOOM_DUPLICATE_THRESHOLD` (0.97) are the fallback. A namespace or memory
-  type can pin its own; `calibration.get` reports which is in force.
+  (0.85) and `LOOM_DUPLICATE_THRESHOLD` (0.97) are the fallback. A namespace's
+  `conflict_threshold`, and a duplicate threshold stored on its row, outrank calibration
+  and the scalars, and a memory type's `dedup_threshold` outranks the namespace's
+  `conflict_threshold`, calibration and `LOOM_CONFLICT_THRESHOLD` for the conflict
+  threshold; `calibration.get` reports what calibration or the scalars give a namespace
+  and which tier set it.
 - **The conflict resolver.** Cosine says two statements are about the same thing, not
   whether they agree. A leader-only worker judges each write with a close peer after it
   lands, one LLM call per row: it retires the older row of an update it is sure of under
@@ -297,10 +521,11 @@ carries `conflict_verdict`, up to five `peers`, and a `next` hint.
 details, the policies, the Review queue and `conflicts.resolve` are in
 [conflicts and refusal](../features/memory/conflicts-and-refusal.md).
 
-**Pins protect what the user said.** A pinned row is never replaced by a write that does
-not itself pin, by key or by a close value under another key. To change it, use
-`memory.update` (keeps the pin) or `memory.pin` (re-pins). `memory.for_file` lists
-pinned rows first; no other read orders by the pin.
+**Pins protect what the user said.** A write that does not itself pin never replaces a
+pinned row nor puts another text beside it, whatever agent writes it: by key, or by a close
+value under another key. An agent that is refused keeps following the pinned memory and
+tells its user what it would change. `memory.for_file` lists pinned rows first; no other
+read orders by the pin.
 
 **Consolidation keeps lineage.** `memory.consolidate` (and the consolidation worker, when
 a namespace opts in) merges fragments about one subject into canonical rows with
@@ -319,7 +544,8 @@ stateDiagram-v2
     [*] --> proposed: memory.set(proposed=true)
     active --> conflicted: a later close write
     conflicted --> active: conflicts.resolve (revise, allow)
-    conflicted --> tombstoned: conflicts.resolve (contract, or peer revised)
+    conflicted --> superseded: conflicts.resolve (peer revised)
+    conflicted --> tombstoned: conflicts.resolve (contract)
     proposed --> active: memory.proposal_decide (accept)
     proposed --> conflicted: memory.proposal_decide (accept, contradicted on trial)
     proposed --> rejected: memory.proposal_decide (reject)
@@ -328,25 +554,33 @@ stateDiagram-v2
     active --> superseded: newer write (newest_wins, refines, conflict resolver)
     superseded --> active: memory.restore
     active --> tombstoned: memory.delete, blacklist sweep, expiry
-    tombstoned --> active: memory.restore (automatic retirement, no refusal)
+    tombstoned --> active: memory.restore (automatic delete or withdrawn version, no refusal), back at the status before the delete
 ```
 
 Every arrow is a new version; the old one stays in `loom.memory_versions`.
 
 ## Tags, entities and files
 
-- `tags` are free labels (`case:1234`, `kind:evidence`). A search filters on them
-  (`tags`), boosts with them (`tags_soft`), or sinks them (`demote_tags`). A namespace's
+- `tags` are free labels (`case:1234`, `kind:evidence`). A search filters on them (`tags`,
+  any one or with `tags_every` every one), leaves out rows carrying them (`exclude_tags`),
+  boosts with them (`tags_soft`), or sinks them (`demote_tags`). A namespace's
   `tag_registry` can attach retention, dedup and conflict policy to a tag. Tags keep the
   case they were written in: `memory.list` and `knowledge.list` match them in any case,
   and every other tag filter, `memory.search` and `memory.apply` included, matches them
   exactly.
-- A `kind:<name>` tag names the row's kind. `memory.search` can serve the named kinds
-  first (`kinds_first`) and a `kind:summary` row by its head (`short_summaries`); see
+- Tags under `kind-status:`, `kind-status-by:`, `kind-status-on:`, `set-aside:`,
+  `set-aside-on:` and `set-aside-note:` hold a development-knowledge row's state, and only
+  the server writes them: a caller's tag under one is dropped
+  ([how the state is stored](#how-the-state-is-stored)).
+- A `kind:<name>` tag names a search kind (`kind:summary`), not a development-knowledge
+  kind, which is the row's `memory_type`. `memory.search` can serve the named kinds first
+  (`kinds_first`) and a `kind:summary` row by its head (`short_summaries`); see
   [kinds](../features/memory/search-and-ask.md#kinds).
 - `entities` are the named things the value mentions, stored in the canonical form search
   reads them in (lowercased; articles, possessives and punctuation dropped; the head noun
-  singular), so `Billing Services` and `billing service` are one entity. A writer may pass
+  singular), so `Billing Services` and `billing service` are one entity. A name keeps a
+  final "s" that is not a plural ending: `Texas`, `Tomas` and `Kubernetes` stay as written
+  (see [the entity graph](../features/entity-graph.md)). A writer may pass
   them; otherwise the `entity_extractor` worker fills them. They drive the entity boost
   and the [entity graph](../features/entity-graph.md).
 - `files` are repository paths the memory is about; `memory.for_file` serves them before
@@ -366,7 +600,53 @@ can be exceeded. The answer also names the rows the block prints, each with its 
 (`printed`): a reader that keeps what a session was already given, as the coding plugins
 do, takes a line the session holds out and adds no block that holds nothing new. A team
 row, a decision and a constraint are marked `binding`, and the reader leaves those in
-under every file. The MCP result leaves `printed` out, since `rendered` holds the lines.
+under every file; a refuted or set-aside one is held to the budget as the other rows are,
+and is not `binding`. The MCP result leaves `printed` out, since `rendered` holds the lines.
+
+With `include_taken_up: true` the lookup also reads the memory namespaces the caller
+[took up](../features/namespaces-and-sharing.md#what-a-session-is-given-from-other-namespaces),
+beyond `namespace` and `extra_namespaces`: the server resolves them for each request, so
+the request names none. It reads the first three in one statement, for the accepted rows
+whose `files` name the path, and keeps at most two of each; resolving the namespaces and
+reading them are each bounded at 0.5 s. A row tagged `repo:<id>` is read only for a
+request that carries that tag; a row with no `repo:` tag is read by its path. These rows
+follow every other row in `hits`, on top of `top_k`, and each prints on one line after
+the other rows' lines:
+
+```text
+- Team rule (namespace "team-pay", by lee, 3 days ago) [constraint]: Payments code never logs card data. [id: rules/no-card-data]
+```
+
+The line names the namespace and the author, and its value is cut at 220 characters, a
+decision or constraint included: `memory.get` with the namespace and the id on the line
+reads the row whole. The lines are outside `token_budget` and never left out, so they
+add at most six lines, and the other rows print the lines they print without the flag,
+with one addition, below. A row the caller wrote in a taken-up namespace that the lookup
+already answers as one of their own rows from another namespace is answered once, on
+that row's line, with its place, its budget and its links to code. Its hit also says
+which row of another writer it supersedes there (`supersedes_key`, `supersedes`,
+`supersedes_kind`) when the answer carries that row. The addition is for a newer row and
+the older row it supersedes when one is the caller's own and the other is on a taken-up
+line. The older row's line says `superseded by <key>`, with the author on a taken-up
+line. A taken-up newer row says `supersedes rule by <author>`, as above any older row.
+The older rule never reads as current, whichever rows `token_budget` leaves out. A
+taken-up row is read by its `files` alone, so its line shows no code state. The taken-up
+namespaces after the third are named in `namespaces_skipped`. The removal footer's call
+names the namespace to delete in: `namespace="<namespace>"` for the rows of an extra
+namespace alone, `namespace=<the namespace its line names>` when every team row is a
+taken-up one, and `namespace=<the namespace its line names, else "<namespace>">` when
+the block holds both. A token narrowed to one user or session is served no taken-up row.
+When the read of what the caller took up fails or passes its bound, `degraded` names
+`taken_up_unread`; when the read of the namespaces does, it names `taken_up_dropped`;
+the other rows are served either way. The coding plugins send the flag with every
+lookup; from a shell it is
+`loom call memory.for_file path=src/payments/charge.py include_taken_up:=true`.
+
+With or without the flag, up to two of the caller's own
+[private notes](../features/namespaces-and-sharing.md#private-notes) about the namespace that name the
+file follow the other rows, on lines of the same form that say `(private)`. When their read
+fails or passes its bound, `degraded` names `private_notes_unread` and the other rows are
+served.
 
 A [fix record](../features/memory/extraction.md#the-fix-record) states its cause first,
 in the present tense, and what was changed after it, in its "Fixed in" clause. When the
@@ -438,7 +718,8 @@ Each line:
   `decision`). Two typed decisions the check linked each keep their place in the block,
   with no such note, since each decision key is its own decision. When the budget or the
   ceiling leaves out any row that supersedes others, in any namespace, every row it
-  supersedes is left out with it, so an older row never reads as current.
+  supersedes is left out with it, so an older row never reads as current; a taken-up line
+  is never left out and names the row that supersedes it instead.
 
 ## Memories linked to code
 
@@ -488,6 +769,24 @@ follows them as soon as its ingest pass ends:
 | `changed`    | Its text changed after the memory was written (`changed_since` names the commit), renamed or not.                  |
 | `unresolved` | Its name is gone and a new definition in its place may be it, but none certainly is. Served, with a review signal. |
 | `missing`    | The code is gone: nothing new took its place. The link keeps its place, so a revert finds it again.                |
+
+`changed_since` is the commit on the indexed branch that changed or removed the code; for
+merged work, the merge. When a pass covers several commits, the worker reads the versions
+of the file between them, under each name the file had. Code changed more than once names
+the first change after the last version that held the text the link was last read with, so
+a change reverted and made again names the second one. The worker reads at most 32 versions
+for a link and 256 in a pass, where a version of a file that several links share counts
+once, but for links to the file itself. Past either bound, or when a version does not
+parse, `changed_since` is the newest commit that changed the file. A removal found in the
+versions before the one that does not parse still names its own commit. When git cannot
+read the history it is the indexed head.
+
+What a name became is looked for among definitions of its own kind: a constant or a class
+added to the file leaves no doubt about a function, while a function and a method, or a
+class and an interface, may become each other. A link whose only doubt is what else the
+file now holds is settled by the commit that removed its code. When that commit added
+nothing there that could be its new form, the link reads `missing`, whatever later commits
+added.
 
 A link to a file follows the lines of that file that hold a name the memory cites: the
 last part of each name above, of four or more characters, as a whole word. A name on
@@ -572,28 +871,49 @@ are, which cannot show that the definitions that left it `unresolved` are gone: 
 is followed when that read finds the one definition that is it, and stays `unresolved`
 otherwise, as over a range that is not searched.
 
+The link worker starts no git for a repository whose git mirror is not on its host
+(still cloning, or `LOOM_GIT_HISTORY=none`): the repository's links stay at the commit
+they were last checked at, memories written since wait to be linked, and a pass on a host
+that has the mirror takes both up. The pass outcome names what it left alone under
+`skipped`, the linking or the recheck of that repository with the reason, the first five
+of a pass.
+
 The `memory_code_links` worker's pass outcome counts in `wide_ranges` the ranges past 32
-files its own pass followed, not those a `code.refresh` call followed first. A `missing`
-link comes back only when its own name does. A definition moved to another file under its
-own name with an edit is followed there when its text is close to the one the link last
-read. A new definition left where it was stops that search only when it may be the old
-one under a new name: an export list or an unrelated function added beside it does not. A
-name gone from its file is looked for in the files changed since its last check as the
-mirror holds them, beside the index, so a definition moved by a commit the index has not
-taken in whole (past `code_ingest_max_files_per_commit`) is followed when the link is
-rechecked. When `memory_code_links_mirror_naming_files` or more of those files name it,
-or more than `memory_code_links_mirror_changed_files` changed under the entry's prefixes,
-or the diff cannot be read, or the paths are more than git takes in one command or
-searches in its time, the mirror adds nothing and the index decides. When git cannot run
-the search, or a definition it finds cannot be fingerprinted, a live link the index's
-namesakes do not settle is `unresolved`. Files the ingest would not index (outside the
-entry's `path_prefixes`, refused by its denylist, over the byte cap, binary) add no
-definition; a generated file, which the ingest declares without searching its text, does.
-A file the parser fails on keeps its links as they were until it parses. When the
-fingerprint rules change, every link is re-hashed from the commits its hashes were taken
-at. When its old text is gone from git, a link that matched it takes the text the next
-check finds and a changed one stays `changed`; one whose old text no longer parses keeps
-its last state, and the worker reports it.
+files its own pass followed, not those a `code.refresh` call followed first. It counts in
+`since_walks` the changes whose versions it read to find `changed_since` or the commit
+that changed a called function, and in `since_capped` those it gave their file's newest
+commit because they had more versions than it may read. `deps_marked` counts the
+functions, methods and constants recorded as changed on a memory whose linked code calls
+or reads them ([called code that
+changed](../architecture/memory-architecture.md#called-code-that-changed)), and
+`deps_cleared` those taken off again, as by a revert. `deps_hubs` counts the ones that
+changed since the head of the pass before and were left out because
+`code_symbol_uses_hub_fan_in` or more definitions outside tests use them, `deps_cut` the
+symbols with more call sites than the pass reads (200), once a pass in each direction
+(their callers and their callees), and `deps_unparsed` the file versions that did not
+parse.
+
+A `missing` link comes back only when its own name does. A definition moved to another
+file under its own name with an edit is followed there when its text is close to the one
+the link last read. A new definition left where it was stops that search only when it
+may be the old one under a new name: an export list or an unrelated function added
+beside it does not. A name gone from its file is looked for in the files changed since
+its last check as the mirror holds them, beside the index, so a definition moved by a
+commit the index has not taken in whole (past `code_ingest_max_files_per_commit`) is
+followed when the link is rechecked. When `memory_code_links_mirror_naming_files` or
+more of those files name it, or more than `memory_code_links_mirror_changed_files`
+changed under the entry's prefixes, or the diff cannot be read, or the paths are more
+than git takes in one command or searches in its time, the mirror adds nothing and the
+index decides. When git cannot run the search, or a definition it finds cannot be
+fingerprinted, a live link the index's namesakes do not settle is `unresolved`. Files
+the ingest would not index (outside the entry's `path_prefixes`, refused by its
+denylist, over the byte cap, binary) add no definition; a generated file, which the
+ingest declares without searching its text, does. A file the parser fails on keeps its
+links as they were until it parses. When the fingerprint rules change, every link is
+re-hashed from the commits its hashes were taken at. When its old text is gone from git,
+a link that matched it takes the text the next check finds and a changed one stays
+`changed`; one whose old text no longer parses keeps its last state, and the worker
+reports it.
 
 After a rename a memory's text still says the old name until it is revised, by the link
 pass where the swap is certain ([below](#a-memorys-text-after-a-rename)), whether or not
@@ -665,7 +985,8 @@ definition, under any of the link's last 16 names, with the text the memory was 
 against: a release branch that still has the old text reads `fresh` after trunk changed
 it, and one that has code trunk removed still gets its lesson. Where the branch's files
 cannot be read (a host with `LOOM_GIT_HISTORY=none` has no git mirror), a lesson carries
-trunk's last state.
+trunk's last state, and its `use_guidance` is decided with the code state unknown, so it
+never reads `follow_if_applicable`.
 
 The links are read where the code is:
 
@@ -691,7 +1012,10 @@ The links are read where the code is:
   commit that put its code in a changed, unresolved or missing state) when one is known, and
   `supersedes_key` when it replaces an older row, and `code_moved` (its links to code in the
   file that is now at another path or symbol than it was written against) when there are
-  any; a row another row read for the answer supersedes is not served. `lessons_left_out`
+  any; a row another row read for the answer supersedes is not served. These rows' links
+  are checked against the trunk only: on an answer from another branch, a row that check
+  found `fresh` or `moved` reads `code_state: "unknown"` with no `rev` or `code_moved`, and
+  a `changed`, `unresolved` or `missing` row reads as on trunk. `lessons_left_out`
   counts the rows the cap, a cut or that rule left out. A decision or constraint is served
   whole or left out. The read runs after the answer, never enters the search memo, and is
   skipped for `include_lessons: false`, with `code_result_lessons` off, or for a token
@@ -715,6 +1039,10 @@ The links are read where the code is:
   where the deployment's default scope is `all_mine` and the call carries a `repo:`
   tag, also the rows the caller wrote in their other namespaces
   ([reading several namespaces](identities-and-namespaces.md#reading-several-namespaces)).
+  It reads the links of the repository an `extra_namespaces` entry names, else of the
+  one the first `repo:` tag names, else of the addressed namespace when that is a code
+  namespace. A call that names no repository, or one that is not indexed, shows no link
+  state.
   A line whose code changed, was not found again or went says so and
   names the first indexed commit at which it read so, and a line whose code is now at
   another path or symbol says where (each hit lists those links as `code_moved`);
@@ -726,8 +1054,8 @@ The links are read where the code is:
   written against, or of one that names no code. A row of a review brief's `rationale`
   carries the `memory.for_file` line, so its `line` shows no state for a `fresh` link
   either; its `code_state` field holds the state of every row.
-- `memory.get` returns the links as `code` (each with its lines, any `suggestion`, and
-  `was_path` and `was_symbol` when the code moved); `memory.search` hits
+- `memory.get` and `memory.bulk_get` return the links as `code` (each with its lines, any
+  `suggestion`, and `was_path` and `was_symbol` when the code moved); `memory.search` hits
   read from a memory's own row carry its worst link as `code_state` and, when that is
   `changed`, `unresolved` or `missing`, the commit that put it there, when one is known,
   as `code_changed_since`, and the links now at another path or symbol as `code_moved`
@@ -738,6 +1066,21 @@ The links are read where the code is:
   and leaves `memory_ask_code_staleness` on, `memory.ask` gives its synthesis a note of
   the memories whose code moved, changed or went, with the same clause for a link now at
   another path or symbol.
+- `memory.get` and the lessons of a code answer also name what the linked code calls or
+  reads that changed since the memory was written: up to five functions, methods and
+  constants in `dependencies_changed` (`path`, `symbol`, and in `changed_since` the
+  indexed commit that changed it), the number of the others in `dependencies_changed_more`,
+  and the whole as a sentence in `dependencies_note`: "Code it relies on changed:
+  `apply_pricing_rules` in `billing/rules.py`, commit 9b5c03f. Read it before you rely on
+  this note." It is apart from `code_state`, which keeps its value, and no memory is ranked
+  down or left out for it: where a token cap bounds the lessons, the three fields take the
+  room that the lessons leave. While linked code is `changed`, `unresolved` or `missing`,
+  that mark comes first and the three fields are left out. `memory.get` goes by all of the
+  memory's links, and a lesson by those its own `code_state` is about. The changes are
+  those of the trunk, so a lesson on another branch's answer carries none. The index does
+  not hold every call and read
+  ([what counts](../architecture/memory-architecture.md#called-code-that-changed)), so a
+  read without the fields does not say that nothing changed.
 - Each of those reads says of a memory that names code which state it is in, the commit
   its link was anchored at (`code_rev` on a search hit, `rev` on a line or a lesson) and
   a day, under a label that says which day it is (a `memory.for_file` line and a
@@ -769,6 +1112,23 @@ The links are read where the code is:
   `memory.for_file` block and a `context.pack` memory block whose lines show no state
   print no sentence. A review brief's `note` explains the `code_state` field of its
   rows, so a section whose rows are all `fresh` keeps it.
+- `memory.get`, `memory.bulk_get`, `memory.get_by_id` and each entry of `memory.list` carry
+  the worst state of the memory's links as `code_state` and, when that is `changed`,
+  `unresolved` or `missing`, the commit that put it there, when one is known, as
+  `changed_since`, with no `rev` and no day. A memory with no link the caller may see
+  carries neither field, and nothing says that a link was left out. One statement reads the
+  links of a whole page, and none runs when no row names an indexed repository. All but
+  `memory.get` read them only when a ClickHouse pool slot is free and wait at most 250 ms:
+  with no free slot, past that wait, or when the read fails, the rows are served without a
+  state and `degraded` names `code_links_dropped`. A read at another time, a `count_only`
+  list, an `unchanged` answer and `procedure.list` read no link.
+- The first page of a `memory.list` also carries the caller's own
+  [private notes](../features/namespaces-and-sharing.md#private-notes) about the namespace, in
+  `private_entries` apart from `entries`. An `unchanged` answer carries them too: it says
+  only that the namespace's own memories did not change, and a saved note does not move
+  `namespace_version`, so a client that polls with `known_version` reads `private_entries`,
+  `private_total` and `private_namespace` on every answer. When the notes could not be read
+  in time, or the reply has no room for them, `degraded` names `private_notes_unread`.
 - A link compares a memory with the repository as indexed. What a coding session wrote
   of code as it was before a change the session then made (the cause of a bug it fixed,
   its fix record) is marked for a second comparison, which only the caller can make: a
@@ -779,6 +1139,18 @@ The links are read where the code is:
 - `namespace.validate` lists memories whose code changed, was not found again or is
   gone, in the repositories the caller may read, and the edits that bring a memory's
   text up to a rename its link followed.
+- `memory.verify` says that a memory is still true and clears its `changed`, `unresolved`
+  and `missing` marks: every read, the ranking and `namespace.validate` then take those
+  links as `fresh`, until the code changes again. The changed code in
+  `dependencies_changed` goes with them
+  ([still true](../features/memory/history-and-provenance.md#still-true)).
+- A memory that calls a PR or issue unfinished ("until #4127 lands") is out of date once
+  the item merges or closes after the text was written, until its writer rewrites it or
+  keeps it with `memory.verify`, and so is one that calls work on a branch unfinished once a
+  PR from that branch merges. `memory.get` serves each PR, issue and branch the text names
+  as `events`, with its state; `namespace.validate` lists the out-of-date memories as
+  `event_stale` and `memory.health` counts them, in the repositories the caller may read
+  ([out-of-date memories](../architecture/memory-architecture.md#memories-made-stale-by-an-event)).
 
 A memory with no link carries no link state: a read marks it `unlinked` when its text
 names a file by its path, and serves it without a label otherwise. `namespace.validate`
@@ -797,6 +1169,35 @@ given), and only in an org that indexes a repository; a raw tool observation, wh
 never linked, is not counted. How far each repository's links trail its
 index is a gauge, and a health warning when it lasts
 ([monitoring](../operations/monitoring.md#what-to-alert-on)).
+
+### Memories a PR or issue made out of date
+
+A memory that calls a PR or issue unfinished ("until #4127 lands", "PR #4130 is not merged
+yet") is out of date once the item merges or closes after the text was written. The wording
+that counts is "until … lands", "in progress", "draft" and "not merged"; "waiting on",
+"blocked by", "still open" and "TODO" do not count. One that calls work on a branch
+unfinished ("in progress on branch feat/auth-tokens") is out of date once
+a PR from that branch merges after the text was written, and its label reads
+`(out of date: branch feat/auth-tokens merged in PR #4127 2026-12-09)`. Every read
+that serves it labels its line, for example `(out of date: PR #4127 merged 2026-12-09)`,
+under one legend line that says what the label asks: `memory.search` and its reader
+block, the `loom_search` text, `context.pack` (its startup listing, memories, decisions,
+`memory_stack` and `other_namespaces` sections), `memory.stack` and `memory.for_file`.
+A hit, entry or row in JSON carries the item as `event`, and its `use_guidance` asks
+for a recheck (`next_step: recheck_source`, reason `event_recheck_needed`). The label
+stays until the writer rewrites the memory or keeps it with `memory.verify`; a pin
+keeps it.
+
+On a server with sign-in, a labelled memory the caller did not write names its writer
+(`by=<writer>`), and the legend adds that a line with `by=` is a teammate's: the agent
+tells the user about it and never changes it. A server without sign-in has one user, so
+every memory is that user's and the legend never adds this.
+
+Only repositories Loom indexes with PR history, and that the caller may read, label a
+memory. A read that cannot reach the items in time serves its lines unlabelled and
+names `use_guidance: event_state_unknown` in `degraded`; one that cannot read the branches
+serves only the branch lines unlabelled and names `event_refs: branch_state_unknown`
+([out-of-date memories](../architecture/memory-architecture.md#memories-made-stale-by-an-event)).
 
 ### A memory's text after a rename
 
@@ -970,6 +1371,117 @@ read, and no high-sensitivity memory; a link whose code also changed is listed u
 `code_links_stale`. Neither the memory's key, tags, entities and concepts nor a line
 number written in its text is edited, and `files` only by the link pass's own revision.
 
+## When what a fact rests on changes
+
+A memory can rest on another: a decision on the assumption it was made under, a summary on
+the note it was derived from. `memory.link` with `depends_on` or `derived_from` records that,
+from the resting key (`from_key`) to its upstream (`to_key`), and `decision.record` writes a
+`depends_on` edge for each key it names. When the upstream changes after the resting memory
+was written or last confirmed, every read that serves the resting memory says so: the
+memory has an upstream note. Other relations raise none. A run's reflection edges raise
+none, and a writer that records lineage it does not want watched writes `related_to` with a
+label instead.
+
+The note compares what the upstream key held when the resting row last stood behind it
+with what it holds now:
+
+| What happened at the upstream key                                                                                   | Note                                                    |
+| ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| New content on a row (a write, an update, an amend, `decision.record` again, `decision.outcome` on a decision)      | `revised`                                               |
+| A row live now that was not live then: another writer's new row, or a write after the key's rows went               | `revised`, unless it restates a claim the key held then |
+| The first write of a key that had no memory history when the edge was written                                       | none; later changes count                               |
+| Superseded, by a row at this key or another, or by the peer a `conflicts.resolve` `revise` keeps                    | `superseded`, naming the row that replaced it           |
+| Rejected, marked a duplicate or deleted                                                                             | `retired`, naming the row that replaced it when one did |
+| `expires_at` or `valid_to` passed (an expiry that lowers the row's confidence serves the same text and raises none) | `expired`                                               |
+| Restored to the claim it held then                                                                                  | clears the note                                         |
+| A hypothesis refuted, or a requirement, hypothesis, experiment or decision set aside                                | `refuted` or `set_aside`, with its `cause`              |
+| Returned to open or supported, or restored after a set-aside                                                        | clears a `refuted` or `set_aside` note                  |
+| The same, for a resting row set aside for it (reason `premise`, the upstream's key as its note)                     | `reinstated`                                            |
+| Whitespace, tags that keep a row's state, pins, locks, verification, redaction, a move without a new value          | none                                                    |
+
+A `refuted` or `set_aside` note follows the upstream row's state, not its text. Its `cause`
+says why: `experiment` with the `experiment_key` of the experiment that refuted a
+hypothesis, `writer` for a status its writer stated, or `set_aside` with the `reason` and
+`note` given to `memory.set_aside`. The order of the edge and the state does not matter: an
+edge first declared to a row already refuted or set aside raises the note too, unless the
+resting row's own writer declared it, since that writer chose to rest on the row as it was.
+A decision counts as set aside only through `memory.set_aside`.
+
+A `reinstated` note goes the other way. A requirement, hypothesis, experiment or decision
+set aside with reason `premise` and the upstream's key as its note (what **Set this aside
+too** writes) reads one when that upstream stops being refuted or set aside after the row
+last stood behind it, which its set-aside counts as. It names who ended the state and
+carries no `cause`. A row set aside for another reason or another key reads none, and a
+note cut at 300 characters matches no longer key. The row's printed lines keep its
+set-aside label, which wins over an upstream one. `namespace.worklist` does not find a
+decision upstream restored from a set-aside, so a note on one shows only on the row's
+reads.
+
+One hop counts: a change two links away raises nothing. An edge belongs to a key pair, so
+every writer's row at the resting key rests on it. A read that cannot check in time serves
+the memory without a note and names `upstream_unavailable` in `degraded`. Under the Postgres
+memory authority, a read that finds an upstream write ClickHouse does not hold yet first
+waits for it, up to `LOOM_PG_PROJECTION_WAIT_MS`, and reads again. Past-time reads carry no
+note.
+
+Readers see the note as `upstream_changes` on `memory.get` (the changed upstream row, the
+change, when and by whom, the row that replaced it as `successor`, and `keep_call`, the call
+that settles it), as `upstream_changed` and `upstream_change` on a search hit, which ranks
+it below the next few results as a code change does, and as an `(upstream changed: …)`
+label on printed lines. `namespace.worklist` lists the notes under the kind
+`upstream_changed`, one group per changed upstream; an entry whose resting row is a
+requirement, hypothesis, experiment or decision names its kind in `dependent_kind`, and its
+own state in `dependent_state` when it is refuted or set aside.
+
+### Settling a note
+
+A note is settled per edge or per row:
+
+- **Per edge.** Re-affirming the edge (`memory.link` with `reaffirm: true`, the entry's
+  `keep_call`) says the resting memory still holds after the change. It reaches every row
+  at the resting key, other writers' rows included, and keeps the edge's declaring author
+  and the time it was first declared (`declared_at`).
+  When the upstream was replaced at another key, adding `successor_key` copies the edge
+  once, under the author of its newest live row, to the row that replaced it, so its next
+  change is watched, and removes every author's row of it from the old key; while another
+  writer's row at the old key is live, the old edge stays too (`kept_old_edge`).
+  Re-linking the edge settles it as well, and so does removing it (`tombstone: true`) once
+  no other author's row holds it (`other_authors` is 0); a re-link of a live edge keeps
+  its `declared_at`, as `decision.record` does when it writes a `depends_on` edge again.
+- **Per row.** Revising the resting row or verifying it (`memory.verify`, or a confirm
+  through `decision.review` on a decision) settles every note on that row and moves no
+  edge, so an edge whose upstream was replaced at another key is re-pointed first. A change
+  in whitespace only settles nothing. Setting a requirement, hypothesis, experiment or
+  decision aside (`memory.set_aside`) settles every note on it and lists them in its
+  `notes_settled`; its own dependents then get a `set_aside` note, so the change moves one
+  hop each time a row is set aside. A hypothesis's refutation settles its notes the same
+  way, from the refutation on. A row already set aside, or a refuted hypothesis, which
+  stays refuted, settles nothing more that way and raises no new note. Restoring the row
+  brings back the notes the set-aside settled and ends its `reinstated` notes, which
+  `memory.set_aside` with `restore: true` lists in its `notes_settled`, and nothing else.
+  Re-affirming the edge settles a `reinstated` note too, and the row stays set aside.
+
+Every edge write that settles a note lists it in `notes_settled`, with each row it cleared.
+A read in the next few seconds may still show the note while replicas catch up:
+`notes_settled` is the confirmation. `memory.link` and `decision.record` also answer
+`upstream_not_live` for an edge to a key with no live row (with the key that replaced it,
+where one did), and `upstream_unknown` (`memory.link`) or `depends_on_unknown`
+(`decision.record`) when no memory was ever written at the key, which is likely a typo. A
+`memory.move` without a new value carries the edges out of the old key to the new one with
+their write and declaration times, so it neither raises nor settles a note.
+
+An agent that reads a note reads the upstream first and asks the user before keeping or
+changing the resting memory; it settles the edge with the entry's `keep_call` only when the
+memory still holds. In the dashboard, the Review queue's Upstream changes tab and the memory
+drawer's Upstream changes section do the same
+([dashboard](../features/dashboard.md#upstream-changes)).
+
+Limits: a note is not kept once the upstream's history is gone, so an upstream erased by an
+erasure or dropped by the retention TTL reads as never written. Edges join keys of one
+namespace. A bulk revision clears a row's notes without listing them. An edge's write
+time and a verification's time are stored to the second, so an upstream change in the
+same second as either counts as one the resting memory saw.
+
 ## Time
 
 | Column            | Axis   | Meaning                                                                                 |
@@ -978,21 +1490,40 @@ number written in its text is edited, and `files` only by the link pass's own re
 | `valid_to`        | world  | When the fact stopped being true. A read drops a row past its `valid_to`.               |
 | `temporal_anchor` | world  | The date the fact is about (an event date), set by extraction.                          |
 | `created_at`      | record | When Loom wrote the row.                                                                |
+| `version`         | record | The stamp of the write, in nanoseconds, which a read at a record time compares.         |
 | `invalid_at`      | record | When Loom retired the row (supersession).                                               |
 | `tombstoned_at`   | record | When the writer deleted it.                                                             |
 | `expires_at`      | record | When the row leaves the served set, if its writer or the namespace owner set an expiry. |
 
-An `as_of` read replays one axis. `as_of_basis="valid_time"` (the default) asks what was
-true at T: rows whose best world date (`valid_at`, else `temporal_anchor`, else
-`created_at`) is at or before T. `as_of_basis="knowledge_time"` asks what Loom had
-learned by T: rows written by T and not retired, deleted or invalidated by T.
+A read with no time field returns the current state. A read with a time field answers
+from the version history, about one clock or both:
+
+| Request carries | Question                                                                |
+| --------------- | ----------------------------------------------------------------------- |
+| `known_as_of`   | What would a read with no time field have returned at that record time? |
+| `as_of`         | What does Loom hold now about that world time?                          |
+| both            | What did Loom hold at that record time about that world time?           |
+
+`as_of_basis="knowledge_time"` on `memory.search` and `memory.ask` makes `as_of` a
+record time, the same as `known_as_of`. The world time of a version is its `valid_at`,
+else its `temporal_anchor`, else the key's first write, each of those two only when it
+is before the version's `valid_to`; with neither, the version held from an unknown time
+until that end. Each item says which it rests on (`valid_basis`: `stated`, `anchor` or
+`first_write`), and `stated_dates_only` leaves out the two stand-ins. Every past-time
+answer carries a coverage statement that says what could be reconstructed. Content
+removed on request or by a retention window is not returned, and access is checked as
+of now ([past-time reads](../features/memory/past-time-reads.md)).
 
 Under `newest_wins`, a templated substitution retires the peer only if the peer's
-`valid_at` is not later than the new row's, so a backfill of old facts does not retire
-current ones. This is valid time plus a retirement stamp, not a bi-temporal model:
-supersession, not exclusion by date, decides which of two rows is current. A full
-interval model would need every writer to state when each fact ended, which agents
-rarely know.
+`valid_at` is not later than the new row's (a new row with a `valid_to` and no start is
+dated a second before it), so a backfill of old facts does not retire current ones.
+Supersession decides which of two rows is current; the dates decide which row answers
+for a past world time. An earlier revision answers for a date before a later revision's
+start. A revision with the same start replaces the earlier one for every date. A
+revision that ended never lets an older one resume after it: a date past its end
+answers `ended`. Loom keeps one stated start and at most one end for a memory, not a
+history of intervals, because writers rarely know when a fact ended. A correction of a
+bounded past span is the explicit `memory.amend`.
 
 ## Versions and history
 
@@ -1005,6 +1536,12 @@ view on every insert. `memory.history` reads every version of a key;
 `namespace.rollback` returns every head in a namespace to its version at a point in time;
 `memory.redact` scrubs a historical value and keeps its audit entry. `content_sha256` on
 each version is what `if_match_sha256` compares and what an attestation binds to.
+
+A past-time read takes its content from this mirror, never from the current table:
+`memory.get` with `known_as_of` or an exact `version`, `memory.list`, `memory.search`
+and `memory.ask` at an instant, and `memory.changes` for what was added, revised,
+retired, deleted or restored between two record times. `memory.history` takes a period
+(`since`, `until`).
 
 ## Provenance
 
@@ -1023,8 +1560,14 @@ The server stamps two columns on every write and never takes them from the body:
 | `external`     | Declared by the writer as outside content: a tool result, a page, a document. |
 
 A request may only declare a downgrade (`derived`, `external` or `imported`); anything
-else is a 422. Text an agent copies from its environment is what an attacker controls,
-so `memory.ask` keeps unattested `external` rows out of its synthesis
+else is a 422. `memory.set_from_messages` takes one for every fact it extracts: the
+sessions `loom ingest-transcript --extract` imports declare `imported`. It refuses the
+field while `LOOM_MEMORY_EXTRACT_DECLARED_SOURCE_CLASS` is off (the default; turn it on
+once every replica and extraction worker runs a build that takes it), and refuses
+`imported` while the namespace does not record conversations, since the imported turns
+would be refused too. Text an agent
+copies from its environment is what an attacker controls, so `memory.ask` keeps
+unattested `external` rows out of its synthesis
 (`LOOM_MEMORY_ASK_EXCLUDE_UNVERIFIED_EXTERNAL`, default on), and
 `LOOM_MEMORY_SEARCH_TRUST_WEIGHT` can lift asserted and attested rows in ranking.
 
@@ -1050,7 +1593,7 @@ so `memory.ask` keeps unattested `external` rows out of its synthesis
 | The resumable state of one line of work                    | **Session briefs**, `session.brief_*`               | A brief is restored by choice, never ranked into another task's answer.                             |
 | A document, spec or runbook; anything over a few kilobytes | **Knowledge**, `knowledge.add` / `knowledge.upsert` | Documents are chunked by heading; a memory is embedded from an excerpt of at most 1,200 characters. |
 | A chat turn log                                            | **Conversations**, `conversation.*`                 | Turns are evidence, not beliefs; `memory.recall` reads the turns an extraction used.                |
-| Data with identity and exact fields (a PR, a ticket)       | **Records**, `memory.record.*`                      | Records fold field by field and filter exactly.                                                     |
+| Data with identity and exact fields (a PR, a ticket)       | **Records**, `memory.record.*`                      | Records fold field by field (a kind's record is restated whole) and filter exactly.                 |
 | Always-loaded persona or preferences                       | **Profile**, `profile.*`                            | Fetched by label every time; ranking it against questions wastes the slot.                          |
 
 For documents: store the document in knowledge and write one short memory under a
@@ -1062,8 +1605,14 @@ ahead of the durable sections, so an agent sees its own state first.
 Loom deletes only what its writer asked for. No memory table has a default TTL and no
 sweep retires rows by age. A row leaves the served set when its writer deletes or
 supersedes it, when its writer gave it an expiry (`ttl_seconds`, `valid_to`), or when the
-namespace owner or operator configured a retention window. `memory.restore` reverses an automatic
-tombstone within 14 days when no permanent refusal exists.
+namespace owner or operator configured a retention window. One exception: a row declared
+derived from a mined decision and written since it was mined is purged with that decision
+when a provider's terms remove the decision's source
+([terms causes](../architecture/decision-lineage.md#terms-causes)).
+`memory.restore` reverses an automatic tombstone, or the tombstone of a version withdrawn
+by `memory.delete_version` with `withdraw_version`, within 14 days when no permanent
+refusal exists. A retention window covers a key's version history with the key, and a
+past-time read returns nothing that was removed on request or by a window.
 [Retention and erasure](../features/memory/retention-and-erasure.md) covers the settings
 and the erasure saga.
 
@@ -1078,8 +1627,12 @@ In March a user says "I live in Delhi"; in June, "I moved to Berlin."
   Delhi row close but different and marks both `conflicted`, linked by `conflict_with`.
   The namespace policy decides what follows (see
   [how a write is judged](#how-a-write-is-judged)).
-- **"Where did they live in April?"** An `as_of` read answers it, by when the fact was
-  true or by what Loom knew at that date ([time](#time)).
+- **"Where did they live in April?"** `memory.get` with `as_of` set to an April date
+  answers by when the fact was true, with `known_as_of` by what Loom had recorded then,
+  and with both by what Loom then held about April ([time](#time)).
+- **"We had the dates wrong."** `memory.amend` corrects what the memory says about a
+  bounded past span. The current value's text stays, and its stated start moves to the
+  span's end when the span overlaps it.
 - **"Who said so?"** `actor` and `source_class` record the writer and how the fact
   arrived; `memory.evidence` returns the turns an extracted fact came from.
 - **A bad import.** `namespace.rollback` returns every head in the namespace to its

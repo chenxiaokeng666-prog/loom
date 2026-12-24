@@ -8,18 +8,33 @@ cross-cutting tables); handlers are dispatch+adapt only.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Final
 from urllib.parse import urlsplit
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
+from server.auth import authz, machines
+from server.auth.authz import unwielded_note
+from server.clients._http import new_client
+from server.core import bot_quota, pg
 from server.core.ch import set_query_tag
-from server.core.errors import AuthInsufficientError
+from server.core.error_summary import error_summary
+from server.core.errors import (
+    AuthInsufficientError,
+    BackendUnavailableError,
+    LoomServerError,
+    NamespaceNotFoundError,
+    PreconditionFailedError,
+    ValidationError,
+)
+from server.core.listed_names import quoted_name
 from server.core.logging_config import log_value
-from server.core.naming import RESERVED_REFUSED, is_reserved_name
+from server.core.naming import RESERVED_REFUSED, is_reserved_name, sent_name_refusal
 from server.core.paths import MIGRATIONS_DIR
 from server.erasure.app.backends import ErasureBackendError, LangfuseBackend
 from server.insights.app.admin_models import (
@@ -29,6 +44,11 @@ from server.insights.app.admin_models import (
     BudgetSetOutput,
     BudgetViolationsInput,
     BudgetViolationsOutput,
+    CanaryRemoveOutput,
+    CanaryResultsInput,
+    CanaryResultsOutput,
+    CanaryRunOutput,
+    ClickHouseFloor,
     ConsumerRow,
     ConsumersInput,
     ConsumersOutput,
@@ -43,6 +63,9 @@ from server.insights.app.admin_models import (
     PromptsEvaluateOutput,
     RatelimitSetInput,
     RatelimitSetOutput,
+    RequestAlert,
+    RequestAlertsInput,
+    RequestAlertsOutput,
     SchemaStatusOutput,
     SettingChange,
     SettingRow,
@@ -52,6 +75,15 @@ from server.insights.app.admin_models import (
     SettingsHistoryOutput,
     SettingsListInput,
     SettingsListOutput,
+    SettingWarning,
+    TenantInflightSetInput,
+    TenantInflightSetOutput,
+    TenantQuotaListInput,
+    TenantQuotaListOrg,
+    TenantQuotaListOutput,
+    TenantQuotaSetInput,
+    TenantQuotaSetOutput,
+    TenantQuotaStanding,
     TokenMintInput,
     TokenMintOutput,
     WorkersStatusOutput,
@@ -90,23 +122,74 @@ async def require_org_admin(request: Request) -> AuthInfo | None:
 
 async def _verified_admin(request: Request, needed: Role) -> AuthInfo | None:
     """A per-namespace admin (a flat `admin` role, or a scoped token's
-    `ns_roles`) is not deployment or org authority and never passes."""
-    from server.auth.bearer import missing_bearer, verify_bearer_header
+    `ns_roles`) is not deployment or org authority and never passes. The gate
+    judges the identity the op transports run the call as
+    (`gateway.effective_auth`), and a call acting for another subject counts as
+    writer here, so it never passes either: an admin route acts and records under
+    the caller's own name. A verified caller refused a setting change is told the
+    setting it named is a platform setting."""
+    from server.auth.bearer import missing_bearer, refused_acting_for, verify_request_bearer
+    from server.auth.gateway import effective_auth
 
-    info = await verify_bearer_header(request.headers.get("Authorization"))
+    info = await verify_request_bearer(request)
     if not settings.auth_actually_required():
         return None
     if info is None:
         raise missing_bearer()
+    try:
+        acting = effective_auth(info, request.headers.get("X-Loom-On-Behalf-Of") or "")
+    except PermissionError as e:  # a subject no trusted caller may act for
+        raise refused_acting_for(e) from e
+    # effective_auth returns the bearer itself unless a trusted caller's header names a subject.
+    if acting is not info:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "AUTH_INSUFFICIENT",
+                "message": f"this admin endpoint requires the {needed.name} role, and a call"
+                " acting for another subject counts as WRITER here",
+            },
+        )
     if info.has_ns_roles() or not info.has_role(needed):
         raise HTTPException(
             status_code=403,
             detail={
                 "code": "AUTH_INSUFFICIENT",
-                "message": f"this admin endpoint requires the {needed.name} role",
+                "message": unwielded_note(
+                    await _platform_setting_refusal(request, needed)
+                    or f"this admin endpoint requires the {needed.name} role",
+                    authz.wielding_admits(info),
+                    info,
+                ),
             },
         )
     return info
+
+
+def _admin_actor(info: AuthInfo | None) -> str:
+    """The actor an admin route records: the verified subject, or with auth off the single
+    user's."""
+    from server.auth.single_user import single_user_subject
+
+    return info.subject if info is not None else (single_user_subject() or "dev-admin")
+
+
+async def _platform_setting_refusal(request: Request, needed: Role) -> str:
+    """The refusal of a settings change (`admin_settings_set`, the endpoint the request
+    was routed to) that names a setting of this build: that setting, a platform
+    setting; '' for any other request, and for a body that names none. The body read
+    here is the one the handler reads: Starlette keeps it."""
+    from server.settings import Settings
+
+    if needed is not Role.PLATFORM_ADMIN or request.scope.get("endpoint") is not admin_settings_set:
+        return ""
+    try:
+        name = (await request.json()).get("name")
+    except (ValueError, AttributeError):
+        return ""
+    if not isinstance(name, str) or name not in Settings.model_fields:
+        return ""
+    return f"{name} is a platform setting: changing it requires the PLATFORM_ADMIN role"
 
 
 # Router-level dependencies run the gate before every handler, so no admin
@@ -123,7 +206,7 @@ org_admin_router = APIRouter(dependencies=[Depends(require_org_admin)])
 
 def _raw_event_diagnostics(auth: AuthInfo | None) -> bool:
     """Missing auth, including auth-off admin routes, grants no raw private evidence."""
-    return auth is not None and auth.has_role(Role.PLATFORM_ADMIN) and not auth.has_ns_roles()
+    return auth is not None and auth.has_role(Role.PLATFORM_ADMIN)
 
 
 @admin_router.get("/v1/admin/schema.status")
@@ -134,15 +217,22 @@ async def admin_schema_status() -> SchemaStatusOutput:
     Missing and extra objects are the differences between the expected and live sets.
     """
 
+    from server.core.schema import link_queue_view
     from server.core.schema.journal import live_objects
     from server.core.schema.migrate_lease import RUNNER_TABLES
     from server.insights.domain.analysis import EVENT_VIEWS
 
     expected = live_objects(MIGRATIONS_DIR.glob("*.sql")) if MIGRATIONS_DIR.exists() else set()
-    expected.update(RUNNER_TABLES, EVENT_VIEWS)
+    expected.update(RUNNER_TABLES)
+    if settings.ch_users_per_statement():
+        # The analyst user's setup writes them, and only where it runs.
+        expected.update(EVENT_VIEWS)
 
     # Skip internal MV inner_id.* tables — repo helper filters them.
     present = set(await admin_repo.list_loom_tables())
+    if pg.enabled() and link_queue_view.VIEW not in present:
+        # The Postgres authority drops it once the code-link worker's first pass has run.
+        expected.discard(link_queue_view.VIEW)
     missing = sorted(expected - present)
     extra = sorted(present - expected)
     return SchemaStatusOutput.model_validate(
@@ -156,40 +246,151 @@ async def admin_schema_status() -> SchemaStatusOutput:
     )
 
 
+async def _add_anchor_repositories(
+    merged: dict[str, dict[str, Any]], auth: AuthInfo | None
+) -> None:
+    """`repositories` under the document anchor worker's entry: each trunk's last pass,
+    failing first, then by lag, of the orgs `admitted_orgs` passes `auth` in (every org
+    with auth off). Absent when it cannot be read, or one org's decision cannot."""
+    from server.knowledge.app import anchor_pass
+
+    entry = merged.get("code_doc_anchors")
+    if entry is None:
+        return
+    readable = None if auth is None else (lambda orgs: admitted_orgs(auth, orgs))
+    try:
+        entry["repositories"] = await anchor_pass.repository_rows(readable)
+    except Exception as e:  # noqa: BLE001 — the status answers without the repositories
+        # The 503 of a per-org decision that cannot be read lands here too: worker health
+        # answers, and no repository is listed for an org that was not decided.
+        log.warning("workers.status: anchor repositories not read (%s)", type(e).__name__)
+
+
+async def _add_public_counts(
+    merged: dict[str, dict[str, Any]], store_rows: list[dict[str, Any]]
+) -> None:
+    """Add what a worker's passes counted to its entry of `merged`: `counts`, the counts
+    on the stored row of its newest pass (`status.PUBLIC_COUNTS`), and for the
+    retirement of source copies `counts_28d`, the reading of its passes over 28 days.
+    Both come from `loom.worker_status`, never from this process's registry, so they
+    read the same on every replica and after a restart. A key is absent when no stored
+    pass carries a count, and `counts_28d` when it cannot be read."""
+    from server.workers import status_store
+    from server.workers.status import PUBLIC_COUNTS, stored_public_counts
+
+    freshest = status_store.freshest_rows(store_rows)
+    for name in PUBLIC_COUNTS:
+        counts = stored_public_counts(name, str((freshest.get(name) or {}).get("detail") or ""))
+        if name in merged and counts:
+            merged[name]["counts"] = counts
+    worker = status_store.COUNTS_READING_WORKER
+    if worker not in merged:
+        return
+    try:
+        reading = await status_store.counts_reading(worker)
+    except Exception as e:  # noqa: BLE001 — the status answers without the reading
+        log.warning("worker_status: counts reading not read (%s)", type(e).__name__)
+        return
+    if reading["passes"]:
+        merged[worker]["counts_28d"] = reading
+
+
+async def _serves_pass_text(auth: AuthInfo | None) -> bool:
+    """Whether `workers.status` serves `auth` the text a pass wrote, which can name any
+    org: where every org admits it (`every_org_admits`). Not while that cannot be read."""
+    try:
+        return await every_org_admits(auth)
+    except Exception as e:  # noqa: BLE001 — the status answers without the text
+        # The 503 of a per-org decision that cannot be read lands here too: worker health
+        # answers, and no text is served for an org that was not decided.
+        log.warning("workers.status: pass text not served (%s)", type(e).__name__)
+        return False
+
+
 @admin_router.get("/v1/admin/workers.status")
-async def admin_workers_status() -> WorkersStatusOutput:
-    """Snapshot of each background worker's config + most recent run summary.
+async def admin_workers_status(
+    auth: Annotated[Any, Depends(require_admin)] = None,
+) -> WorkersStatusOutput:
+    """Each background worker's configuration, state and most recent pass.
+    `outside_mode` names the mode a disabled worker runs under when this process is not
+    in it. A switched-on worker whose purpose needs an LLM reads `effective` false with
+    `disabled_reason` `llm_disabled` while LOOM_LLM_PROVIDER=none.
 
     The union of this process's registry and the latest `loom.worker_status` row per worker
     from ClickHouse, freshest report first — under blue/green the web tier runs no worker, so
     without the store this read would say "no workers" while the workers colour runs them all.
-    `store` says what the table contributed.
+    `store` says what the table contributed. A worker whose passes declare counts
+    carries the newest stored pass's in `counts`, and the retirement of source copies
+    its 28-day reading in `counts_28d`.
+
+    Every row carries `state`, one of `status_store.WORKER_STATES` as `worker_state` reads
+    the merged row at this answer's time, and `description`, the sentence
+    `registry.worker_descriptions` gives the worker (null for a worker this build has no
+    sentence for). A row whose fresher report is a stored pass carries that pass's six
+    counts: `items_planned`, `items_done`, `rows_written`, `llm_calls`, `spent_usd` and
+    `partial_failures`.
+
+    `repositories` under the document anchor worker lists the repositories of the orgs
+    the caller may read, and is absent while one org's decision cannot be read.
+
+    A pass runs for every org, so the text it wrote can name any of them: `last_error`,
+    `namespace` and the strings of `last_outcome` and `detail` are served where every org
+    of the namespace directory, and on a cell every org the cell holds, admits the subject
+    the token acts for, and with auth off. Any other caller, and every token caller while
+    the orgs or one org's decision cannot be read, gets each row without `last_error` and
+    `namespace`, with `last_outcome` and `detail` cut to their numbers and flags;
+    `last_error_kind`, the state and the counts are served to every caller.
     """
+    from server.core.datetimes import utc_now
     from server.workers import status_store
-    from server.workers.registry import worker_meta
-    from server.workers.status import get_registry
+    from server.workers.registry import RUNS_UNDER_TEXT, worker_descriptions, worker_meta
+    from server.workers.status import get_registry, shown_worker_row
 
     snapshot = get_registry().snapshot()
     store_rows = await status_store.latest_rows()
+    # The first read of a process parses every worker's source file.
+    descriptions = await asyncio.to_thread(worker_descriptions)
 
     # Decorate every known worker with its config even if it has never run, so
     # callers can distinguish "disabled" from "enabled but hasn't fired yet."
     out: dict[str, dict[str, object]] = {}
     for name, m in worker_meta().items():
-        enabled = bool(m["enabled"])
+        enabled = m["enabled"]
         reason = None if enabled else "disabled_by_setting"
         # off by its own LOOM_*_ENABLED switch or by the plane switch it also requires
         detail = None if enabled else "A setting turned this worker off, or the plane it needs."
+        mode = m["outside_mode"]
+        if mode == "cell":
+            detail = f"Runs only {RUNS_UNDER_TEXT[mode]}; this process is not on a cell."
+        elif mode:
+            here = RUNS_UNDER_TEXT[pg.authority()]
+            detail = f"Runs only {RUNS_UNDER_TEXT[mode]}; this deployment runs {here}."
+        effective = enabled
+        if enabled and m["llm_off"]:
+            # The supervisor runs no pass while LOOM_LLM_PROVIDER=none (`needs_llm`).
+            effective, reason = False, "llm_disabled"
+            detail = "Calls an LLM, and LOOM_LLM_PROVIDER=none runs no server-side LLM job."
         base: dict[str, object] = {
             "enabled": enabled,
-            "effective": enabled,
+            "effective": effective,
             "interval_seconds": m["interval_seconds"],
             "idle_interval_seconds": m["idle_interval_seconds"],
             "disabled_reason": reason,
             "disabled_detail": detail,
+            "outside_mode": mode,
+            "description": descriptions.get(name) or None,
         }
         out[name] = {**base, **snapshot.get(name, {})}
     merged = status_store.merge_status(out, store_rows)
+    await _add_public_counts(merged, store_rows)
+    await _add_anchor_repositories(merged, auth)
+    # One clock read for the whole answer, so two rows are never judged at two times.
+    now = utc_now()
+    for row in merged.values():
+        row["state"] = status_store.worker_state(row, now)
+    if not await _serves_pass_text(auth):
+        # After the state, which reads the whole row.
+        merged = {name: shown_worker_row(row) for name, row in merged.items()}
     return WorkersStatusOutput.model_validate(
         {
             "workers": merged,
@@ -209,35 +410,77 @@ async def admin_workers_status() -> WorkersStatusOutput:
 # ============================================================
 
 
-def _refuse_reserved(namespace: str | None) -> None:
+def refuse_unsendable_namespace(namespace: str | None) -> None:
+    """A namespace name past the bound a call may send (`naming.sent_name_refusal`) is a
+    422 that names the field and two sizes, for every caller of an admin route that takes
+    one, before a statement, a stored override or a limiter map holds the name."""
+    if namespace and (reason := sent_name_refusal("namespace", namespace)):
+        raise ValidationError(f"`namespace`: {reason}", field="namespace")
+
+
+def _refuse_unserved(namespace: str | None) -> None:
     """These reads run outside the gate (with auth off, for anyone), so they refuse a
-    mirror's or a code store's name themselves; their statements leave both out besides."""
+    mirror's or a code store's name themselves, whose rows their statements leave out
+    besides, and a name past the bound a call may send (422), before a statement holds it."""
     if namespace and is_reserved_name(namespace):
         raise AuthInsufficientError(RESERVED_REFUSED)
+    refuse_unsendable_namespace(namespace)
 
 
 @admin_router.post("/v1/admin/audit.summary")
-async def admin_audit_summary(input: AuditSummaryInput) -> AuditSummaryOutput:
-    """Aggregate audit_log by event_type in a window."""
-    _refuse_reserved(input.namespace)
+async def admin_audit_summary(
+    input: AuditSummaryInput, auth: Annotated[Any, Depends(require_admin)] = None
+) -> AuditSummaryOutput:
+    """Aggregate audit_log by event_type in a window, over the orgs the caller may read;
+    a namespace the body names is counted only where the caller may read it.
+
+    A call that names no namespace counts every row, those of restricted namespaces
+    included, and asks for no restricted set. A call that names a namespace counts none
+    of an org's rows of it where it is restricted and the caller may not read it, as for
+    a namespace with no audit rows, and answers 503 when the restricted set of an org it
+    counts cannot be read."""
+    _refuse_unserved(input.namespace)
+    if input.org:
+        await admit_org(auth, input.org, "read the audit of")
     rows = await admin_repo.audit_summary(
         input.since_seconds,
         org=input.org,
         namespace=input.namespace,
     )
-    total = sum(int(r["cnt"]) for r in rows)
+    if not input.org:
+        readable = set(await admitted_orgs(auth, (r["org"] for r in rows)))
+        rows = [r for r in rows if r["org"] in readable]
+    if input.namespace:
+        # A count keyed by nothing inside a namespace is whole; one the body names is the
+        # namespace's own, and a caller the restricted gate refuses there counts none.
+        hidden = set(await hidden_namespaces(auth, (r["org"] for r in rows)))
+        rows = [r for r in rows if (r["org"], input.namespace) not in hidden]
+    by_type: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        t = by_type.setdefault(
+            r["event_type"],
+            {
+                "event_type": r["event_type"],
+                "cnt": 0,
+                "first_ts": r["first_ts"],
+                "last_ts": r["last_ts"],
+            },
+        )
+        t["cnt"] += int(r["cnt"])
+        t["first_ts"] = min(t["first_ts"], r["first_ts"])
+        t["last_ts"] = max(t["last_ts"], r["last_ts"])
     return AuditSummaryOutput.model_validate(
         {
             "rows": [
                 {
-                    "event_type": r["event_type"],
-                    "count": int(r["cnt"]),
-                    "first_ts": r["first_ts"].isoformat(),
-                    "last_ts": r["last_ts"].isoformat(),
+                    "event_type": t["event_type"],
+                    "count": t["cnt"],
+                    "first_ts": t["first_ts"].isoformat(),
+                    "last_ts": t["last_ts"].isoformat(),
                 }
-                for r in rows
+                for t in sorted(by_type.values(), key=lambda t: (-t["cnt"], t["event_type"]))
             ],
-            "total": total,
+            "total": sum(t["cnt"] for t in by_type.values()),
             "since_seconds": input.since_seconds,
         }
     )
@@ -247,10 +490,18 @@ async def admin_audit_summary(input: AuditSummaryInput) -> AuditSummaryOutput:
 async def admin_events_tail(
     input: EventsTailInput, auth: Annotated[Any, Depends(require_admin)] = None
 ) -> EventsTailOutput:
-    """Recent rows from `loom.agent_events` for live debugging."""
-    _refuse_reserved(input.namespace)
+    """Recent rows from `loom.agent_events` for live debugging, of the orgs and
+    namespaces the caller may read.
+
+    The rows of a restricted namespace the caller may not read are left out before
+    `limit` is applied, so a call that names one answers as for a namespace with no
+    events. A restricted set that cannot be read in an org the call reads answers 503."""
+    _refuse_unserved(input.namespace)
+    orgs = await _orgs_to_read(
+        auth, input.org, "read the events of", lambda: admin_repo.event_orgs(input.since_seconds)
+    )
     filters: dict[str, str | bool] = {}
-    for key in ("org", "namespace", "agent", "operation"):
+    for key in ("namespace", "agent", "operation"):
         val = getattr(input, key)
         if val:
             filters[key] = val
@@ -259,6 +510,8 @@ async def admin_events_tail(
     rows = await admin_repo.events_tail(
         input.since_seconds,
         input.limit,
+        orgs=orgs,
+        hidden=await hidden_namespaces(auth, orgs),
         filters=filters,
         operator=_raw_event_diagnostics(auth),
     )
@@ -276,6 +529,8 @@ async def admin_events_tail(
                     "error_code": r["error_code"],
                     "request_id": r["request_id"],
                     "trace_id": r["trace_id"],
+                    "pack_tokens": r["pack_tokens"],
+                    "pack_sections": r["pack_sections"] or None,
                 }
                 for r in rows
             ],
@@ -291,15 +546,24 @@ async def admin_events_tail(
 
 @admin_router.post("/v1/admin/budget.violations")
 async def admin_budget_violations(
-    input: BudgetViolationsInput,
+    input: BudgetViolationsInput, auth: Annotated[Any, Depends(require_admin)] = None
 ) -> BudgetViolationsOutput:
-    """Aggregate recent `budget.violated` events (loom.events)
-    for ops alerting."""
+    """Aggregate recent `budget.violated` events (loom.events): a sampled
+    per-namespace drill-down of the requests over their latency budget, in the orgs and
+    namespaces the caller may read.
+
+    The events of a restricted namespace the caller may not read are left out before
+    they are counted or `limit` is applied. A restricted set that cannot be read in an
+    org the call reads answers 503."""
     since_seconds = input.since_seconds
+    orgs = await _orgs_to_read(
+        auth,
+        input.org,
+        "read the budget violations of",
+        lambda: admin_repo.budget_violation_orgs(since_seconds),
+    )
     rows = await admin_repo.budget_violations(
-        since_seconds,
-        input.limit,
-        org=input.org,
+        since_seconds, input.limit, orgs=orgs, hidden=await hidden_namespaces(auth, orgs)
     )
 
     total = sum(int(r["violations"]) for r in rows)
@@ -347,23 +611,35 @@ async def admin_consumers(
 ) -> ConsumersOutput:
     """Per-consumer calls, error rate, p50, spend and outcome feedback over
     each requested window — read-only aggregates over
-    agent_events and code_search_outcome, joined by consumer name."""
+    agent_events and code_search_outcome, joined by consumer name, of the orgs and
+    namespaces the caller may read.
+
+    The requests, outcome feedback and tagging of a restricted namespace the caller may
+    not read are left out before they are counted. A restricted set that cannot be read
+    in an org the call reads answers 503."""
     from server.observability.budgets import get_overrides
 
+    # The longest window reads every org a shorter one does.
+    orgs = await _orgs_to_read(
+        auth,
+        input.org,
+        "read the consumers of",
+        lambda: admin_repo.consumer_orgs(max(input.windows_seconds)),
+    )
+    hidden = await hidden_namespaces(auth, orgs)
+    operator = _raw_event_diagnostics(auth)
     windows: list[ConsumersWindow] = []
     for since in input.windows_seconds:
         rows, outcomes = await asyncio.gather(
-            admin_repo.consumers(
-                since, input.limit, org=input.org, operator=_raw_event_diagnostics(auth)
-            ),
-            admin_repo.consumer_outcomes(since, input.limit, org=input.org),
+            admin_repo.consumers(since, input.limit, orgs=orgs, hidden=hidden, operator=operator),
+            admin_repo.consumer_outcomes(since, input.limit, orgs=orgs, hidden=hidden),
         )
         # Tagged / untagged per token identity; additive, so a
         # failed read leaves the window's rows intact.
         tagging_rows: list[dict[str, Any]] = []
         try:
             tagging_rows = await admin_repo.consumer_tagging(
-                since, input.limit, org=input.org, operator=_raw_event_diagnostics(auth)
+                since, input.limit, orgs=orgs, hidden=hidden, operator=operator
             )
         except Exception as e:  # noqa: BLE001 — the split is additive
             log.warning("admin/consumers: tagging read failed (non-fatal): %s", e)
@@ -465,14 +741,18 @@ async def admin_budget_set(input: BudgetSetInput) -> BudgetSetOutput:
     installs for that consumer only; {consumer, op, clear: true} removes it.
     """
     from server.core import runtime_overrides as ro
+    from server.core.governance_fields import UNREAD
     from server.core.numbers import parse_budget_value
-    from server.observability.budgets import get_overrides, stored_ms
+    from server.observability.budgets import fallback_ms, get_overrides, stored_ms
 
     set_query_tag("admin.budget_set")
     overrides = get_overrides()
+    # The budget in force with no such override, which a governance record compares with.
+    fallback = fallback_ms(input.op, consumer=input.consumer or "")
+    default = UNREAD if fallback is None else fallback
     if input.consumer:
         if input.clear:
-            await ro.clear(ro.BUDGET_CONSUMER, (input.consumer, input.op or "*"))
+            await ro.clear(ro.BUDGET_CONSUMER, (input.consumer, input.op or "*"), default=default)
             overrides.clear_for_consumer(input.consumer, input.op)
             return BudgetSetOutput(ok=True, cleared=True, op=input.op, consumer=input.consumer)
         value: int | str | None = input.budget if input.budget is not None else input.budget_ms
@@ -493,7 +773,7 @@ async def admin_budget_set(input: BudgetSetInput) -> BudgetSetOutput:
                 },
             )
         # Stored first: a failed write changes no process.
-        await ro.put(ro.BUDGET_CONSUMER, (input.consumer, input.op or "*"), value)
+        await ro.put(ro.BUDGET_CONSUMER, (input.consumer, input.op or "*"), value, default=default)
         overrides.set_for_consumer(input.consumer, input.op, value)
         return BudgetSetOutput(
             ok=True,
@@ -503,7 +783,7 @@ async def admin_budget_set(input: BudgetSetInput) -> BudgetSetOutput:
             budget_ms=value if isinstance(value, int) else None,
         )
     if input.clear:
-        await ro.clear(ro.BUDGET_OP, (input.op,))
+        await ro.clear(ro.BUDGET_OP, (input.op,), default=default)
         overrides.clear(input.op)
         return BudgetSetOutput.model_validate({"ok": True, "cleared": True, "op": input.op})
     if input.budget_ms is None:
@@ -520,7 +800,7 @@ async def admin_budget_set(input: BudgetSetInput) -> BudgetSetOutput:
         raise HTTPException(
             status_code=422, detail={"code": "VALIDATION_FAILED", "message": str(e)}
         ) from e
-    await ro.put(ro.BUDGET_OP, (input.op,), input.budget_ms)
+    await ro.put(ro.BUDGET_OP, (input.op,), input.budget_ms, default=default)
     overrides.set(input.op, input.budget_ms)
     return BudgetSetOutput.model_validate(
         {"ok": True, "op": input.op, "budget_ms": input.budget_ms}
@@ -528,17 +808,28 @@ async def admin_budget_set(input: BudgetSetInput) -> BudgetSetOutput:
 
 
 @admin_router.post("/v1/admin/ratelimit.set")
-async def admin_ratelimit_set(input: RatelimitSetInput) -> RatelimitSetOutput:
-    """Install a per-(namespace|org) rate-limit override.
+async def admin_ratelimit_set(
+    input: RatelimitSetInput, info: Annotated[Any, Depends(require_admin)] = None
+) -> RatelimitSetOutput:
+    """Install a per-(namespace|org) rate-limit override, or a bot's own quota.
 
-    Body shapes (exactly one of namespace / org, plus op_class):
+    Body shapes (exactly one of namespace / org, plus op_class, or org with subject):
       {namespace, op_class, capacity, rate}     — install
       {namespace, op_class, clear: true}        — remove
       {org,       op_class, capacity, rate}     — install (org-tier)
       {org,       op_class, clear: true}        — remove (org-tier)
+      {org, subject, rate_per_s?, burst?, daily_requests?, daily_cost_usd?}
+                                                — install a bot's own quota
+      {org, subject, clear: true}               — remove it
+
+    A namespace override names no org: it applies to the namespace of that name in every
+    org. It is installed or removed with auth off, or by a caller every org of the
+    namespace directory, and on a cell every org the cell holds, admits; any other caller
+    answers 403 `AUTH_INSUFFICIENT`, the same for every name, and the orgs or a decision
+    that cannot be read answer 503. An org override is decided in the org its body names.
     """
     from server.core import runtime_overrides as ro
-    from server.core.ratelimit import Limit, get_limiter
+    from server.core.ratelimit import DEFAULT_LIMITS, DEFAULT_ORG_LIMITS, Limit, get_limiter
 
     set_query_tag("admin.ratelimit_set")
     ns = input.namespace or ""
@@ -551,15 +842,39 @@ async def admin_ratelimit_set(input: RatelimitSetInput) -> RatelimitSetOutput:
                 "message": "exactly one of `namespace` or `org` required",
             },
         )
+    if input.subject is not None:
+        return await _set_bot_quota(input, info, org)
+    if any(getattr(input, f) is not None for f in _QUOTA_FIELDS):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "VALIDATION_FAILED",
+                "message": "`rate_per_s`, `burst`, `daily_requests` and `daily_cost_usd` "
+                "set a bot's quota and need `subject`",
+            },
+        )
+    if not input.op_class:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "VALIDATION_FAILED", "message": "op_class required"},
+        )
     if org:
-        # A cell sets limits only for an org it holds (a platform admin places none).
-        from server.auth import tenancy
-
-        await tenancy.ensure_held(org, None)
+        # A cell sets limits only for an org it holds, after the gate's subject check.
+        await admit_org(info, org, "set a rate limit for")
+    elif not await every_org_admits(info):
+        # The message is one for every name: it tells nothing of which org holds it.
+        raise AuthInsufficientError(
+            "a namespace's rate limit applies to that name in every org, and an org "
+            "refuses the subject this token acts for: set the limit of an org instead"
+        )
     limiter = get_limiter()
+    # The op class's limit with no override, which a governance record compares with.
+    defaults = DEFAULT_LIMITS if ns else DEFAULT_ORG_LIMITS
+    fallback = defaults.get(input.op_class, defaults["default"])
+    default = {"capacity": fallback.capacity, "rate": fallback.rate}
     if input.clear:
         if ns:
-            await ro.clear(ro.RATELIMIT_NAMESPACE, (ns, input.op_class))
+            await ro.clear(ro.RATELIMIT_NAMESPACE, (ns, input.op_class), default=default)
             limiter.clear_namespace_limit(ns, input.op_class)
             return RatelimitSetOutput.model_validate(
                 {
@@ -570,7 +885,7 @@ async def admin_ratelimit_set(input: RatelimitSetInput) -> RatelimitSetOutput:
                     "op_class": input.op_class,
                 }
             )
-        await ro.clear(ro.RATELIMIT_ORG, (org, input.op_class))
+        await ro.clear(ro.RATELIMIT_ORG, (org, input.op_class), default=default)
         limiter.clear_org_limit(org, input.op_class)
         return RatelimitSetOutput.model_validate(
             {
@@ -581,6 +896,11 @@ async def admin_ratelimit_set(input: RatelimitSetInput) -> RatelimitSetOutput:
                 "op_class": input.op_class,
             }
         )
+    # An install refuses a namespace name past the bound a call may send. The clear above
+    # asks no bound, so an override stored under a longer name can be removed. With a
+    # governance journal store a clear that lowers the limit is recorded first, under its
+    # whole key: a record past `governance_journal.BODY_MAX_BYTES` raises, the override stays.
+    refuse_unsendable_namespace(ns)
     if input.capacity is None or input.rate is None:
         raise HTTPException(
             status_code=422,
@@ -591,7 +911,7 @@ async def admin_ratelimit_set(input: RatelimitSetInput) -> RatelimitSetOutput:
         )
     value = {"capacity": input.capacity, "rate": input.rate}
     if ns:
-        await ro.put(ro.RATELIMIT_NAMESPACE, (ns, input.op_class), value)
+        await ro.put(ro.RATELIMIT_NAMESPACE, (ns, input.op_class), value, default=default)
         limiter.set_namespace_limit(
             ns,
             input.op_class,
@@ -607,7 +927,7 @@ async def admin_ratelimit_set(input: RatelimitSetInput) -> RatelimitSetOutput:
                 "rate": input.rate,
             }
         )
-    await ro.put(ro.RATELIMIT_ORG, (org, input.op_class), value)
+    await ro.put(ro.RATELIMIT_ORG, (org, input.op_class), value, default=default)
     limiter.set_org_limit(
         org,
         input.op_class,
@@ -625,15 +945,234 @@ async def admin_ratelimit_set(input: RatelimitSetInput) -> RatelimitSetOutput:
     )
 
 
+# A bot quota's fields, and the bounds in force with none, which a governance record
+# compares with.
+_NO_QUOTA: Final = dataclasses.asdict(bot_quota.DEFAULT)
+_QUOTA_FIELDS: Final = tuple(_NO_QUOTA)
+
+
+async def _set_bot_quota(input: RatelimitSetInput, info: Any, org: str) -> RatelimitSetOutput:
+    """Install or remove the bot's own quota (`server.core.bot_quota`), in the org the body
+    names, which must hold the bot."""
+    from server.core import runtime_overrides as ro
+    from server.core.ratelimit import get_limiter
+
+    if not org or input.op_class or input.capacity is not None or input.rate is not None:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "VALIDATION_FAILED",
+                "message": "`subject` takes `org` and the quota fields only",
+            },
+        )
+    await admit_org(info, org, "set a bot quota for")
+    name = str(input.subject).removeprefix("sa:")
+    bot = await machines.get(name, active_only=False)
+    if bot is None or bot["org"] != org:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "code": "NOT_FOUND",
+                "message": f"no bot {quoted_name(name)} in org {quoted_name(org)}",
+            },
+        )
+    key = (org, name)
+    out: dict[str, Any] = {"ok": True, "scope": "subject", "key": name, "op_class": ""}
+    out["subject"] = machines.subject(name)
+    if input.clear:
+        await ro.clear(ro.RATELIMIT_SUBJECT, key, default=_NO_QUOTA)
+        get_limiter().set_bot_quota(org, name, None)
+        return RatelimitSetOutput.model_validate({**out, "cleared": True})
+    sent = {f: getattr(input, f) for f in _QUOTA_FIELDS if getattr(input, f) is not None}
+    quota = bot_quota.parse_quota(sent)
+    if quota is None:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "VALIDATION_FAILED",
+                "message": "a bot quota sets at least one bound: rate_per_s, daily_requests "
+                "or daily_cost_usd above 0 (burst only with rate_per_s); clear=true removes it",
+            },
+        )
+    value = quota.stored()
+    await ro.put(ro.RATELIMIT_SUBJECT, key, value, default=_NO_QUOTA)
+    get_limiter().set_bot_quota(org, name, quota)
+    return RatelimitSetOutput.model_validate({**out, **value})
+
+
+@admin_router.post("/v1/admin/tenant_quota.set")
+async def admin_tenant_quota_set(
+    input: TenantQuotaSetInput, info: Annotated[Any, Depends(require_admin)] = None
+) -> TenantQuotaSetOutput:
+    """Set or clear an org's own limit on what it holds (docs/architecture/org-quotas.md).
+
+    Body shapes:
+      {org, unit, limit}        — install: the org is held to `limit` in `unit`
+      {org, unit, clear: true}  — remove: the deployment's default applies again
+
+    Setting a memories or documents limit needs the Postgres memory authority; a clear and
+    a code_repos limit are taken in both modes.
+    """
+    from server.core import org_quota, pg
+    from server.core import runtime_overrides as ro
+    from server.core.errors import PreconditionFailedError
+
+    set_query_tag("admin.tenant_quota_set")
+    await admit_org(info, input.org, "set a quota for")
+    # A clear is taken in both modes: it removes a row an earlier build stored, which a
+    # later move to the Postgres authority would otherwise adopt.
+    if input.limit is not None and input.unit in org_quota.COUNTED_UNITS and not pg.enabled():
+        raise PreconditionFailedError(
+            f"a {input.unit} limit needs the Postgres memory authority: a ClickHouse-only "
+            "deployment holds no org to one; nothing was changed"
+        )
+    key = (input.org, input.unit)
+    # The stored row, not this process's view: another process may have changed it.
+    stored = (await ro.load()).get(ro.TENANT_QUOTA, {}).get(key)
+    previous = stored.get("limit") if isinstance(stored, dict) else None
+    default = {"limit": org_quota.default_limit(input.unit)}
+    if input.limit is None:  # clear: true
+        await ro.clear(ro.TENANT_QUOTA, key, default=default)
+        org_quota.clear_limit(*key)
+    else:
+        await ro.put(ro.TENANT_QUOTA, key, {"limit": input.limit}, default=default)
+        org_quota.set_limit(*key, input.limit)
+    return TenantQuotaSetOutput(
+        ok=True, org=input.org, unit=input.unit, limit=input.limit, previous=previous
+    )
+
+
+@admin_router.post("/v1/admin/tenant_quota.list")
+async def admin_tenant_quota_list(
+    input: TenantQuotaListInput, info: Annotated[Any, Depends(require_admin)] = None
+) -> TenantQuotaListOutput:
+    """Each named org's limits beside what it holds, of the orgs the caller may read
+    (docs/architecture/org-quotas.md).
+
+    An org that refuses the caller is left out, as if it were not named. The own limits are
+    read from the stored overrides, so a list that follows a set shows it whichever process
+    answers; when they cannot be read, this process's limits answer. A count that cannot be
+    read is answered as a null usage marked `usage_unread`: memories and documents when
+    Postgres does not answer, code_repos when the repository registry does not.
+    """
+    from server.code.app.index import repo_registry
+    from server.core import org_quota
+
+    set_query_tag("admin.tenant_quota_list")
+    readable = await admitted_orgs(info, input.orgs)
+    counted, registered, own = await asyncio.gather(
+        _unless_unread(org_quota.counted_usages(readable), "org usage counts"),
+        _unless_unread(repo_registry.active_counts(readable), "repository counts"),
+        _unless_unread(org_quota.stored_limits(), "stored org limits"),
+    )
+    unread = {
+        *(org_quota.COUNTED_UNITS if counted is None else ()),
+        *((org_quota.CODE_REPOS,) if registered is None else ()),
+    }
+    units: dict[str, list[TenantQuotaStanding]] = {org: [] for org in readable}
+    for s in org_quota.standings(readable, counted or {}, registered or {}, own):
+        units[s.org].append(
+            TenantQuotaStanding(
+                unit=s.unit,
+                own=s.own,
+                default=s.default,
+                limit=s.limit,
+                usage=s.usage,
+                usage_unread=s.unit in unread,
+                ratio=s.ratio,
+                enforced=s.enforced,
+            )
+        )
+    return TenantQuotaListOutput(
+        orgs=[TenantQuotaListOrg(org=org, units=u) for org, u in units.items()],
+        authority="postgres" if pg.enabled() else "clickhouse",
+        near_ratio=org_quota.NEAR_RATIO,
+    )
+
+
+async def _unless_unread[T](read: Awaitable[T], what: str) -> T | None:
+    """What `read` answers, or None when it fails."""
+    try:
+        return await read
+    except Exception as e:  # noqa: BLE001 — an unread count or stored limit must not fail the list
+        log.warning("admin: the %s were not read (%s)", what, type(e).__name__)
+        return None
+
+
+@admin_router.post("/v1/admin/tenant_inflight.set")
+async def admin_tenant_inflight_set(
+    input: TenantInflightSetInput, info: Annotated[Any, Depends(require_admin)] = None
+) -> TenantInflightSetOutput:
+    """Set or clear an org's own in-flight request cap on every server process.
+
+    Body shapes:
+      {org, per_process}   — install: at most `per_process` of the org's requests run at
+                             once on each process, held to the request pool less its
+                             tenant reserve
+      {org, clear: true}   — remove: the deployment's formula applies again
+
+    `applied` is the cap the answering process applies to the org now.
+    """
+    from server.core import runtime_overrides as ro
+    from server.core import tenant_slots
+
+    set_query_tag("admin.tenant_inflight_set")
+    await admit_org(info, input.org, "set an in-flight cap for")
+    # The stored row, not this process's view: another process may have changed it.
+    stored = (await ro.load()).get(ro.TENANT_INFLIGHT, {}).get((input.org,))
+    previous = stored.get("per_process") if isinstance(stored, dict) else None
+    default = {"per_process": tenant_slots.default_inflight_cap()}
+    if input.per_process is None:  # clear: true
+        await ro.clear(ro.TENANT_INFLIGHT, (input.org,), default=default)
+        tenant_slots.clear_inflight_cap(input.org)
+    else:
+        await ro.put(
+            ro.TENANT_INFLIGHT,
+            (input.org,),
+            {"per_process": input.per_process},
+            default=default,
+        )
+        tenant_slots.set_inflight_cap(input.org, input.per_process)
+    return TenantInflightSetOutput(
+        ok=True,
+        org=input.org,
+        per_process=input.per_process,
+        previous=previous,
+        applied=tenant_slots.inflight_cap(input.org),
+    )
+
+
 @admin_router.post("/v1/admin/settings.list")
 async def admin_settings_list(input: SettingsListInput) -> SettingsListOutput:
     """Every setting with its value in force in this process, its default, where
     the value came from (override, dashboard, env, env_file, settings_file,
-    inferred, default) and whether it is live."""
+    inferred, default) and whether it is live; the oldest ClickHouse replica's
+    version against Loom's floor; and the notices that hold while a value is in force."""
     from server.core import settings_overrides
+    from server.core.ch import get_client
+    from server.core.schema import preflight
+    from server.insights.app import setting_notices
 
     rows = settings_overrides.rows(prefix=input.prefix, changed=input.changed)
-    return SettingsListOutput(settings=[SettingRow(**r) for r in rows])
+    set_query_tag("admin.settings_list")
+    version: str | None = None
+    try:
+        # Bounded as the readiness floor check bounds it: a hung replica leaves it unread.
+        async with asyncio.timeout(settings.readiness_check_timeout_s):
+            version = await preflight.oldest_replica_version(get_client())
+    except Exception as e:  # noqa: BLE001 — the settings list must answer when the version is unread
+        log.info("settings list: ClickHouse version unread: %s", error_summary(e))
+    clickhouse = ClickHouseFloor(
+        version=version,
+        floor=preflight.floor_of(version or ""),
+        admitted=None if version is None else preflight.admitted(version),
+    )
+    notices = await setting_notices.standing_within(settings.readiness_check_timeout_s)
+    return SettingsListOutput(
+        settings=[SettingRow(**r) for r in rows],
+        clickhouse=clickhouse,
+        notices=[SettingWarning(**n) for n in notices],
+    )
 
 
 @admin_router.post("/v1/admin/settings.set")
@@ -646,20 +1185,26 @@ async def admin_settings_set(
     """Install a deployment-wide override of a live setting ({name, value}) or
     remove it ({name, clear: true}); with `expected`, only while that is the value
     in force. Every process applies it within `runtime_overrides_refresh_seconds`;
-    this one at once."""
+    this one at once. A change of a copy bound or of the full sync interval also answers
+    `warnings`: the sources whose turns arrive less often than the new value, and the
+    value to set back."""
     from server.core.settings_overrides import NOT_GIVEN
     from server.insights.app import settings_changes
 
     set_query_tag("admin.settings_set")
     refuse_browser_reach(request, "setting changes")
-    row = await settings_changes.change(
+    row, warnings = await settings_changes.change(
         input.name,
         input.value,
         clear=input.clear,
         expected=input.expected if "expected" in input.model_fields_set else NOT_GIVEN,
-        actor=info.subject if info is not None else "dev-admin",
+        actor=_admin_actor(info),
     )
-    return SettingSetOutput(ok=True, setting=SettingRow(**row) if row else None)
+    return SettingSetOutput(
+        ok=True,
+        setting=SettingRow(**row) if row else None,
+        warnings=[SettingWarning(**w) for w in warnings],
+    )
 
 
 @admin_router.post("/v1/admin/settings.history")
@@ -683,12 +1228,29 @@ async def admin_settings_history(input: SettingsHistoryInput) -> SettingsHistory
 async def admin_fleet_cost(
     input: FleetCostInput, auth: Annotated[Any, Depends(require_admin)] = None
 ) -> FleetCostOutput:
-    """Top-N tenants by attributed cost over a window."""
+    """Top-N tenants by attributed cost over a window, over the orgs the caller may read
+    and, grouped by namespace or agent, the namespaces the caller may read.
+
+    Grouped by namespace or agent, the events of a restricted namespace the caller may
+    not read are left out before any sum or `top_n`, and a restricted set that cannot be
+    read in an org the call reads answers 503. Grouped by org, each row is the org's
+    whole cost, its restricted namespaces included, and no restricted set is asked for."""
     since_seconds = input.since_seconds
     top_n = input.top_n
     group_by = input.group_by
+    # An org's agents and namespaces, with their cost, are its data as much as its own
+    # row, so a refused org's events are left out before any grouping.
+    orgs = await _orgs_to_read(auth, None, "", lambda: admin_repo.event_orgs(since_seconds))
+    # An org's own row is its whole cost: a total that lacked some namespaces would be a
+    # wrong number. A namespace's or an agent's row is the namespace's data.
+    hidden = [] if group_by == "org" else await hidden_namespaces(auth, orgs)
     rows = await admin_repo.fleet_cost(
-        since_seconds, top_n, group_by, operator=_raw_event_diagnostics(auth)
+        since_seconds,
+        top_n,
+        group_by,
+        orgs=orgs,
+        hidden=hidden,
+        operator=_raw_event_diagnostics(auth),
     )
     return FleetCostOutput.model_validate(
         {
@@ -775,7 +1337,7 @@ async def admin_prompts_evaluate(input: PromptsEvaluateInput) -> PromptsEvaluate
     )
     tag = f"prompt:{name}:{version}"
     try:
-        async with httpx.AsyncClient(timeout=settings.langfuse_timeout_s) as c:
+        async with new_client(timeout=settings.langfuse_timeout_s) as c:
             trace_ids = await backend.find_trace_ids(c, tags=[tag], first=_EVAL_TRACES)
             scores = await _rubric_scores(c, backend, trace_ids, rubric)
     except (ErasureBackendError, httpx.HTTPError, ValueError) as e:
@@ -898,7 +1460,7 @@ async def admin_token_mint(
     name = tokens.token_name(input.name)
     for role in input.roles:
         delegable_role(role)
-    requested: dict[str, str | None] = {ns: input.requested_role_for(ns) for ns in input.namespaces}
+    requested = input.requested_roles()
     asked = asked_saves_to(input.saves_to, everything="*" in requested)
 
     jti = new_jti()
@@ -1011,11 +1573,187 @@ def refuse_browser_reach(request: Request, what: str) -> None:
 async def admit_org(info: AuthInfo | None, org: str, action: str) -> None:
     """An admin acts inside its own org, a platform admin in any, and on a cell only in
     an org the cell holds (`server.auth.tenancy`): every route whose body names the
-    org it acts in admits it here before anything else."""
+    org it acts in admits it here before anything else. As at the op gate, the subject
+    the token acts for is checked in that org first (`tenancy.acted_for_and_held`), so one
+    the gate refuses there learns nothing of where the org is placed, nor records it. The
+    403 names the org the body named. An org a route finds from a row instead, by a name
+    its body gave, is decided by `admits_found_row`. An org name past the bound a call
+    may send is a 422 for every caller, before any check reads the name."""
+    from server.auth import tenancy
+    from server.core.naming import named
+
+    if reason := sent_name_refusal("org", org):
+        raise ValidationError(f"`org`: {reason}", field="org")
+    refuse_foreign_org(info, org, action)
+    refused = await _refused_in(info, org)
+    if refused is not None:
+        where = "the token's own org" if named(org) is None else f"org {quoted_name(org)}"
+        message = f"cannot {action} {where}: {tenancy.refused_because(refused, info)}"
+        raise HTTPException(
+            status_code=403, detail={"code": "AUTH_INSUFFICIENT", "message": message}
+        ) from refused
+
+
+async def admits_found_row(info: AuthInfo | None, org: str) -> bool:
+    """Whether a route may act on a row it found in `org` by a name its body gave, which
+    names no org: `admit_org`'s check as a verdict. False where the org refuses the
+    caller, whose row the route then answers as it answers a name nobody holds, never
+    with a 403 that tells the name is held or where. A route that acts in every org when
+    its body names none (`sso.adopt`, `sso.unlink`, `sso.password_link`) asks it of each
+    org it finds accounts in, and a bot route of the org of the bot it acts on
+    (`bots.disable`, `bots.provision_agent`) or moves out of another org (`bots.create`),
+    before it writes. What the cell refuses in an org that admits the subject (a
+    suspended org, another cell's, one with no row) and a decision that cannot be read
+    raise as they do in `admit_org`."""
+    return await _refused_in(info, org) is None
+
+
+async def _refused_in(info: AuthInfo | None, org: str) -> PermissionError | None:
+    """The refusal of `info` in `org` by the op gate's order (`tenancy.acted_for_and_held`),
+    None when it is admitted. Anything else that check raises passes through."""
+    from server.auth import tenancy
+    from server.core.naming import named
+
+    # A body naming no org ("" or "-") is checked in the token's own org; any other value,
+    # `*` and a padded name among them, as sent, since the route acts in it as sent.
+    try:
+        await tenancy.acted_for_and_held(named(org), info)
+    except PermissionError as e:
+        return e
+    return None
+
+
+# Subject checks one read runs at once: on a cold memo each reads a few statements.
+# not a setting: one request's fan-out; the ClickHouse pool bounds the total
+_ORG_CHECKS_AT_ONCE = 8
+
+
+async def admitted_orgs(info: AuthInfo | None, orgs: Iterable[str]) -> list[str]:
+    """The orgs of `orgs` in which the subject the token acts for is not refused
+    (`authz.check_acted_for`, in each org as `admit_org` reads a body's: "" and "-" in the
+    token's own), each checked once, `_ORG_CHECKS_AT_ONCE` at a time. A platform-admin
+    read naming no org keeps to these, as if the others held no rows; the first check that
+    cannot be read raises its 503 and ends the others, so the read never answers for part
+    of its orgs."""
+    from server.core.naming import named
+
+    spanned = sorted(set(orgs))
+    scopes = list(dict.fromkeys(named(org) for org in spanned))
+    at_once = asyncio.Semaphore(_ORG_CHECKS_AT_ONCE)
+
+    async def passes(scope: str | None) -> bool:
+        async with at_once:
+            try:
+                await authz.check_acted_for(info, scope)
+            except PermissionError:
+                return False
+            return True
+
+    checks = [asyncio.create_task(passes(scope)) for scope in scopes]
+    try:
+        passed = dict(zip(scopes, await asyncio.gather(*checks), strict=True))
+    finally:
+        for check in checks:  # a done check ignores it
+            check.cancel()
+    return [org for org in spanned if passed[named(org)]]
+
+
+async def every_org_admits(info: AuthInfo | None) -> bool:
+    """Whether every org admits the subject the token acts for (`admitted_orgs`, whose
+    verdict of each org this is): the orgs of the namespace directory and, on a cell, the
+    orgs it holds (`tenancy.held_orgs`), each asked once. A cell holds an org before its
+    first namespace and after its deletion, so such an org is asked too. True with auth
+    off, where there is no subject to check, and with no org to ask: the gate has decided
+    in the token's own org, and there is no other to refuse the caller. What holds for
+    every org, the text of a worker's pass, a namespace's rate limit, a subject's
+    revocation, the cutoff of the owners an adopt links and a bot whose tokens carry
+    `platform_admin`, is served, set, written or registered only where this passes. The
+    orgs are asked `_ORG_CHECKS_AT_ONCE` at a time, and none after one that refuses. The
+    first check that cannot be read raises its 503, and so do orgs that cannot be read."""
     from server.auth import tenancy
 
-    refuse_foreign_org(info, org, action)
-    await tenancy.ensure_held(org, info)
+    if info is None:
+        return True
+    try:
+        orgs = sorted({*await admin_repo.directory_orgs(), *await tenancy.held_orgs()})
+    except LoomServerError:
+        raise
+    except Exception as e:  # whatever failed: answered as a decision that cannot be read
+        # The answer carries no cause, so the log names its class.
+        log.warning("admin: the orgs to ask were not read (%s)", type(e).__name__)
+        raise BackendUnavailableError("the orgs to ask cannot be read yet") from e
+    for start in range(0, len(orgs), _ORG_CHECKS_AT_ONCE):
+        batch = orgs[start : start + _ORG_CHECKS_AT_ONCE]
+        if len(await admitted_orgs(info, batch)) != len(batch):
+            return False
+    return True
+
+
+async def hidden_namespaces(
+    info: AuthInfo | None, orgs: Iterable[str] | None
+) -> list[tuple[str, str]]:
+    """The `(org, namespace)` pairs a platform-admin diagnostic leaves out of `orgs`: each
+    restricted namespace, by its directory row or its repository configuration, that the
+    restricted gate refuses `info` at viewer (`authz.restricted_verdict`), one whose grant
+    could not be read included. A repository whose org the cell check refuses a platform
+    read in is hidden too. Empty with auth off and for no org. The restricted rows of the
+    orgs are read together, before any check: a set that cannot be read raises a 503 with
+    no check started, so the read never answers for part of its orgs. The gate is then
+    asked of the names of `_ORG_CHECKS_AT_ONCE` orgs at a time."""
+    from server.auth.directory import ClassificationUnavailable, directory
+    from server.code.domain.index.repos import derived_once
+
+    spanned = sorted(set(orgs or ()))
+    if info is None or not spanned:
+        return []
+    try:
+        restricted = await directory().restricted_sets(spanned)
+    except ClassificationUnavailable as e:
+        raise BackendUnavailableError(
+            "the restricted namespaces of an org cannot be read yet"
+        ) from e
+    at_once = asyncio.Semaphore(_ORG_CHECKS_AT_ONCE)
+
+    async def hidden_in(org: str) -> list[tuple[str, str]]:
+        async with at_once:
+            names = directory().restricted_code_namespaces(org) | restricted[org]
+            hidden = []
+            for name in sorted(names):
+                try:
+                    admitted = await authz.restricted_verdict(info, Role.VIEWER, org, name)
+                except LoomServerError as e:
+                    if e.status_code >= 500:
+                        raise
+                    admitted = False  # the cell refuses the org of a platform repository read
+                if not admitted:
+                    hidden.append((org, name))
+            return hidden
+
+    with derived_once():  # the gate is asked of each restricted namespace
+        checks = [asyncio.create_task(hidden_in(org)) for org in spanned]
+        try:
+            found = await asyncio.gather(*checks)
+        finally:
+            for check in checks:  # a done check ignores it
+                check.cancel()
+    return [pair for pairs in found for pair in pairs]
+
+
+async def _orgs_to_read(
+    info: AuthInfo | None,
+    org: str | None,
+    action: str,
+    spanned: Callable[[], Awaitable[list[str]]],
+) -> list[str] | None:
+    """The orgs a platform-admin read keeps to: the one its body names, once `admit_org`
+    admits it; with none named, those of the orgs `spanned` reads that `admitted_orgs`
+    passes. None (every org) with auth off, where there is no subject to check."""
+    if org:
+        await admit_org(info, org, action)
+        return [org]
+    if info is None:
+        return None
+    return await admitted_orgs(info, await spanned())
 
 
 def refuse_foreign_org(info: AuthInfo | None, org: str, action: str) -> None:
@@ -1025,7 +1763,11 @@ def refuse_foreign_org(info: AuthInfo | None, org: str, action: str) -> None:
             status_code=403,
             detail={
                 "code": "AUTH_INSUFFICIENT",
-                "message": f"cannot {action} org {org!r} from org {info.org!r}",
+                "message": unwielded_note(
+                    f"cannot {action} org {quoted_name(org)} from org {quoted_name(info.org)}",
+                    authz.wielding_admits(info),
+                    info,
+                ),
             },
         )
 
@@ -1052,6 +1794,50 @@ async def _audit_mint(
     )
 
 
+@org_admin_router.post("/v1/admin/requests.alerts")
+async def admin_request_alerts(
+    request: Request, response: Response, input: RequestAlertsInput
+) -> RequestAlertsOutput:
+    """Current request alerts for a signed-in administrator's own organization.
+
+    The body confirms the dashboard's org. Even a platform administrator opening
+    a second org must never receive another tenant's notifications here.
+    """
+    from server.auth.context import process_caller, resolve_org_scope, set_current_auth
+    from server.identity.domain.read_scope import request_read_narrowed
+    from server.observability.store import request_health
+
+    response.headers["Cache-Control"] = "private, no-store"
+    info = await require_org_admin(request)
+    if (
+        info is None
+        or not info.subject
+        or info.org != input.org
+        or process_caller(info)
+        or not authz.org_reach(info, input.org)
+        or request_read_narrowed(info)
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "AUTH_INSUFFICIENT",
+                "message": "Request alerts require an administrator of the signed-in organization.",
+            },
+        )
+    set_current_auth(info)
+    set_query_tag("admin.requests.alerts")
+    await admit_org(info, info.org, "read request alerts for")
+    scope = await resolve_org_scope(info.org)
+    if not scope.accessible:
+        raise HTTPException(status_code=403, detail={"code": "AUTH_INSUFFICIENT"})
+    rows = await request_health.org_alerts(info.org, scope.where, scope.params)
+    return RequestAlertsOutput(
+        org=info.org,
+        alerts=[RequestAlert.model_validate(row) for row in rows[:20]],
+        truncated=len(rows) > 20,
+    )
+
+
 @org_admin_router.post("/v1/admin/namespace.adopt")
 async def admin_namespace_adopt(
     request: Request,
@@ -1066,8 +1852,20 @@ async def admin_namespace_adopt(
     # Redundant with the router-level dependency; kept because this handler
     # also needs the verified subject as the audit actor.
     info = await require_org_admin(request)
+    refuse_unsendable_namespace(input.namespace)
     await admit_org(info, input.org, "adopt a namespace in")
-    actor = info.subject if info is not None else "dev-admin"
+    if info is not None and not authz.org_wide_admin(info, input.org):
+        # Adoption makes a namespace's admin: an org admin's own token only, never a
+        # delegated or impersonated one or a third-party client's session.
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "AUTH_INSUFFICIENT",
+                "message": f"adopting a namespace of org {quoted_name(input.org)} needs an org "
+                "admin of it signed in itself, or a platform admin",
+            },
+        )
+    actor = _admin_actor(info)
 
     from server.auth.sharing import is_collection
     from server.identity.app.grants import adopt_namespace
@@ -1076,12 +1874,8 @@ async def admin_namespace_adopt(
     from server.identity.app.restricted_access import note_restricted_access
 
     # One 404 for every refusal below, so the answer tells no names apart.
-    not_found = HTTPException(
-        status_code=404,
-        detail={
-            "code": "NAMESPACE_NOT_FOUND",
-            "message": f"{input.namespace!r} is not a namespace of org {input.org!r}",
-        },
+    not_found = NamespaceNotFoundError(
+        f"{quoted_name(input.namespace)} is not a namespace of org {quoted_name(input.org)}"
     )
     # A collection is never adopted (`adopt_namespace`); its name, which may carry
     # an end user's id, gets the same answer as a missing one.
@@ -1115,6 +1909,113 @@ async def admin_namespace_adopt(
         "granted_by": actor,
         "granted_at": now.isoformat(),
     }
+
+
+# ============================================================
+# The security canary
+# ============================================================
+
+_CANARY_ORG_UNSET = (
+    "set security_canary_org first: the canary's principal and namespaces live in that org"
+)
+
+
+def _canary_org_elsewhere() -> PreconditionFailedError:
+    where = f"this cell ({settings.cell})" if settings.cell else "this server"
+    return PreconditionFailedError(
+        f"{where} does not take the work of security_canary_org: another cell holds it, or "
+        "it is suspended or being deleted; ask the cell that holds it",
+        reason="canary_org_elsewhere",
+    )
+
+
+@admin_router.post("/v1/admin/security_canary.run")
+async def admin_security_canary_run(request: Request) -> CanaryRunOutput:
+    """Start a security canary round, or attach to the one running in the deployment.
+
+    The round runs in the background; `security_canary.results` reads it. 409
+    `PRECONDITION_FAILED` with reason `canary_org_unset` while security_canary_org is
+    empty, and with reason `canary_org_elsewhere` where this server does not take the
+    org's work; nothing starts. 503 while a removal holds the round's lease: retry."""
+    from server.insights.app import security_canary
+
+    set_query_tag("security_canary.admin")
+    info = await require_admin(request)
+    org = settings.security_canary_org
+    if not org:
+        raise PreconditionFailedError(_CANARY_ORG_UNSET, reason="canary_org_unset")
+    try:
+        round_id, started = await security_canary.start_or_attach(org)
+    except security_canary.OrgElsewhere:
+        raise _canary_org_elsewhere() from None
+    if started:
+        await audit.emit(
+            "security_canary.run",
+            org=org,
+            namespace="-",
+            actor=_admin_actor(info),
+            subject={"round_id": round_id},
+        )
+    return CanaryRunOutput(
+        round_id=round_id,
+        started=started,
+        timeout_s=settings.security_canary_round_timeout_s,
+        enabled=settings.security_canary_enabled,
+    )
+
+
+@admin_router.post("/v1/admin/security_canary.results")
+async def admin_security_canary_results(input: CanaryResultsInput) -> CanaryResultsOutput:
+    """Read a security canary round: running, finished with each check, or unknown.
+
+    An empty `round_id` reads the newest finished round; nothing starts. 409
+    `PRECONDITION_FAILED` with reason `canary_org_elsewhere` where this server does not
+    take security_canary_org's work."""
+    from server.insights.app import security_canary
+
+    set_query_tag("security_canary.admin")
+    try:
+        return await security_canary.results(input.round_id)
+    except security_canary.OrgElsewhere:
+        raise _canary_org_elsewhere() from None
+
+
+@admin_router.post("/v1/admin/security_canary.remove")
+async def admin_security_canary_remove(request: Request) -> CanaryRemoveOutput:
+    """Disable the security canary's principal and erase and delete its namespaces.
+
+    Only the namespaces that carry the canary's tag are touched. 409
+    `PRECONDITION_FAILED` with reason `canary_org_unset` while security_canary_org is
+    empty, with reason `canary_round_running` while a round or another removal runs, and
+    with reason `canary_org_elsewhere` where this server does not take the org's work;
+    nothing is removed or audited."""
+    from server.auth.context import set_current_auth
+    from server.insights.app import security_canary
+
+    set_query_tag("security_canary.admin")
+    info = await require_admin(request)
+    org = settings.security_canary_org
+    if not org:
+        raise PreconditionFailedError(_CANARY_ORG_UNSET, reason="canary_org_unset")
+    set_current_auth(info)  # the erasures check the caller
+    actor = _admin_actor(info)
+    try:
+        out = await security_canary.remove(org, actor)
+    except security_canary.RoundRunning:
+        raise PreconditionFailedError(
+            "a security canary round or removal is running; retry after it ends",
+            reason="canary_round_running",
+        ) from None
+    except security_canary.OrgElsewhere:
+        raise _canary_org_elsewhere() from None
+    await audit.emit(
+        "security_canary.removed",
+        org=org,
+        namespace="-",
+        actor=actor,
+        subject=out.model_dump(),
+    )
+    return out
 
 
 __all__ = ["admin_router", "org_admin_router"]

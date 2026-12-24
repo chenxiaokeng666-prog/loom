@@ -17,16 +17,20 @@ from server.clients._http import get_client as get_http_client
 from server.core import pg
 from server.core.ch import get_client
 from server.core.datetimes import utc_now
+from server.core.errors import EgressRefused
+from server.core.hosts import egress_check
 from server.core.pg_profile import recorded_authority
 from server.identity.app.directory import configured_restricted_pairs
 from server.insights.store.adoption_telemetry import domain_snapshot, window_report
 from server.settings import settings
+from server.settings.catalog import url_host
 from server.workers import pass_context, status_store
 
 _COLLECTOR_URL = "https://loom.clickhouse.com/api/v1/adoption"
 _WINDOW = timedelta(hours=12)
+_SNAPSHOT_INTERVAL = timedelta(minutes=30)
 # not a setting: the collector accepts only five-minute snapshot timestamps.
-SNAPSHOT_INTERVAL_SECONDS = 300
+_SNAPSHOT_BUCKET_SECONDS = 300
 # not a setting: the collector accepts reports up to one MiB.
 _MAX_REPORT_BYTES = 1_048_576
 # not a setting: bounds reads of the collector acknowledgement record.
@@ -55,7 +59,7 @@ def _postgres_hosting(dsn: str) -> str | None:
 
 
 async def _postgres_metadata() -> dict[str, str]:
-    if settings.storage_authority != "postgres":
+    if not pg.enabled():
         return {}
     configured = settings.adoption_telemetry_postgres_hosting
     hosting = _postgres_hosting(settings.pg_dsn) if configured == "auto" else configured
@@ -119,7 +123,8 @@ async def first_pass_due() -> bool:
     if not settings.adoption_telemetry_enabled:
         return False
     start, _ = _reporting_window()
-    return await status_store.resume_cursor("adoption_telemetry") < start.isoformat()
+    cursor = await status_store.resume_cursor("adoption_telemetry")
+    return cursor.partition("/")[0] < start.isoformat()
 
 
 async def run_pass() -> None:
@@ -135,30 +140,57 @@ async def run_pass() -> None:
     installation_id = uuid5(NAMESPACE_URL, f"loom/adoption/v1/{UUID(authority['deployment_id'])}")
     pass_context.record_outcome("adoption_telemetry", {"installation_id": str(installation_id)})
 
-    metadata = {"auth_required": settings.auth_actually_required(), **await _postgres_metadata()}
-    restricted = configured_restricted_pairs()
+    # Keep the report timestamp first so the cursor sorts by window during rolling upgrades.
+    window_cursor, _, snapshot_cursor = pass_context.resume_cursor().partition("/")
     start, end = _reporting_window()
-    cursor = start.isoformat()
-    if pass_context.resume_cursor() < cursor:
-        report = await window_report(
-            start, end, installation_id, restricted=restricted, scim_prefix=SCIM_PREFIX, ch=ch
-        )
-        report.update(metadata)
-        if await _send_report(report, "window_start"):
-            pass_context.set_cursor(cursor)
-
+    window_due = window_cursor < start.isoformat()
     # Round down to a shared bucket and leave time for ledger rows to flush.
     cutoff = int((utc_now() - timedelta(minutes=1)).timestamp())
-    observed_at = datetime.fromtimestamp(cutoff - cutoff % SNAPSHOT_INTERVAL_SECONDS, tz=UTC)
-    snapshot = await domain_snapshot(observed_at, installation_id, restricted=restricted, ch=ch)
-    if snapshot is None:
-        pass_context.record_outcome(
-            "adoption_telemetry",
-            {"installation_id": str(installation_id), "snapshot": "read_limit"},
-        )
+    observed_at = datetime.fromtimestamp(cutoff - cutoff % _SNAPSHOT_BUCKET_SECONDS, tz=UTC)
+    snapshot_due = snapshot_cursor <= (observed_at - _SNAPSHOT_INTERVAL).isoformat()
+    if not (window_due or snapshot_due):
         return
-    snapshot.update(metadata)
-    await _send_report(snapshot, "observed_at")
+    refused = {"installation_id": str(installation_id), "status": "egress_refused"}
+    # Under enforce a collector the allowlist does not list is refused at the send: asked
+    # here, the pass builds no report it cannot send and tells the observers once. Under
+    # report the send itself tells them, so asking here would tell them twice.
+    if settings.outbound_hosts_mode == "enforce" and egress_check(url_host(_COLLECTOR_URL)):
+        pass_context.record_outcome("adoption_telemetry", refused)
+        return
+
+    metadata = {"auth_required": settings.auth_actually_required(), **await _postgres_metadata()}
+    if settings.storage == "chdb":
+        # Loom Lite: `clickhouse_version` is then the engine chDB embeds.
+        metadata["clickhouse_hosting"] = "chdb"
+    restricted = configured_restricted_pairs()
+    try:
+        if window_due:
+            report = await window_report(
+                start, end, installation_id, restricted=restricted, scim_prefix=SCIM_PREFIX, ch=ch
+            )
+            report.update(metadata)
+            if await _send_report(report, "window_start"):
+                window_cursor = start.isoformat()
+                pass_context.set_cursor(f"{window_cursor}/{snapshot_cursor}")
+
+        if not snapshot_due:
+            return
+        snapshot = await domain_snapshot(observed_at, installation_id, restricted=restricted, ch=ch)
+        if snapshot is None:
+            # Wait for the next snapshot interval before repeating a bounded read.
+            pass_context.record_outcome(
+                "adoption_telemetry",
+                {"installation_id": str(installation_id), "snapshot": "read_limit"},
+            )
+        else:
+            snapshot.update(metadata)
+            if not await _send_report(snapshot, "observed_at"):
+                return
+        pass_context.set_cursor(f"{window_cursor}/{observed_at.isoformat()}")
+    except EgressRefused:
+        # The check's answer changed after the pass asked: the send's hook told the
+        # observers, and the pass ends as its own refusal does, with no report built after.
+        pass_context.record_outcome("adoption_telemetry", refused)
 
 
 async def _send_report(report: dict[str, Any], timestamp_field: str) -> bool:

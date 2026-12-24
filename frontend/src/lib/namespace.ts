@@ -1,5 +1,5 @@
-import type { MyNamespaceEntry } from "../api";
-import { parseChTime } from "./format";
+import type { MineRows, MyNamespaceEntry } from "../api";
+import { parseChTime } from "./chTime";
 import type { View } from "./state";
 
 /**
@@ -44,6 +44,12 @@ export const WILDCARD_NAMESPACE = "*";
  *  letters, digits and hyphens, starting with a letter or digit. */
 export const NAMESPACE_NAME = /^[a-z0-9][a-z0-9-]{0,127}$/;
 
+/** A role as a repository names it: viewer is reader, admin is maintainer. */
+export const repoRoleWord = (role: string) => (role === "viewer" ? "reader" : role === "admin" ? "maintainer" : role);
+
+/** A role as a namespace of `kind` names it, as the server's `role_word` does. */
+export const roleWord = (kind: string | undefined, role: string) => (kind === "code" ? repoRoleWord(role) : role);
+
 /** A collection's name starts with this (server/core/principals.py COLLECTION_PREFIX). */
 export const COLLECTION_PREFIX = "col-";
 
@@ -71,8 +77,9 @@ export function isSelectableNamespace(m: Pick<MyNamespaceEntry, "namespace" | "k
   return isReachableNamespace(m) && !isReferenceKind(m.kind) && !isCollectionName(m.namespace);
 }
 
-/** The server's `kind` for `namespace`, from the list_mine rows the app
- *  holds; undefined when the rows do not name it (or were never loaded). */
+/** The server's `kind` for `namespace`, from the membership rows the app holds (list_mine's,
+ *  plus the rows reach added: `reachedNamespaces`); undefined when the rows do not name it (or were
+ *  never loaded). */
 export function kindOf(
   namespace: string,
   mine: readonly MyNamespaceEntry[] | null,
@@ -82,7 +89,7 @@ export function kindOf(
 
 /** True when `namespace` is a name a memory view may read from: non-empty
  *  and not a code or tracker namespace, nor a collection (the Library shows those). An
- *  unknown kind (no list_mine row, or list_mine failed) reads as memory. */
+ *  unknown kind (no membership row, or list_mine failed) reads as memory. */
 export function isMemoryNamespace(namespace: string, mine: readonly MyNamespaceEntry[] | null): boolean {
   return (
     namespace !== "" &&
@@ -97,6 +104,7 @@ export function isMemoryNamespace(namespace: string, mine: readonly MyNamespaceE
  *  or the tracker plane and works on a code or tracker namespace. */
 const MEMORY_VIEWS: ReadonlySet<View> = new Set<View>([
   "memories",
+  "clean-up",
   "recall",
   "copy-rules",
   "profile",
@@ -112,7 +120,21 @@ export function needsMemoryNamespace(view: View): boolean {
   return MEMORY_VIEWS.has(view);
 }
 
-/** The set the picker may switch into: real claims plus list_mine rows. */
+/** Views that read only the picked namespace, of any kind: every op they open with requires
+ *  one, so with no namespace picked they have nothing to ask. */
+const PICKED_NAMESPACE_VIEWS: ReadonlySet<View> = new Set<View>([
+  "skills",
+  "graph",
+  "admin:review_queue",
+  "admin:policies",
+  "admin:suites",
+]);
+
+export function needsNamespace(view: View): boolean {
+  return PICKED_NAMESPACE_VIEWS.has(view);
+}
+
+/** The set the picker may switch into: real claims plus the membership rows. */
 export function reachableNamespaces(claims: readonly string[], mine: readonly MyNamespaceEntry[]): Set<string> {
   const allowed = new Set(claims.filter((ns) => ns !== WILDCARD_NAMESPACE && ns !== ""));
   for (const m of mine) {
@@ -121,10 +143,33 @@ export function reachableNamespaces(claims: readonly string[], mine: readonly My
   return allowed;
 }
 
-/** Whether a link may open `namespace`, from what the picker lists: a claim names it, or a
- *  list_mine row is an active grant on it. A pending request reads nothing, and without
- *  rows (list_mine failed) only the claims count. A token whose claim is `*` reads more than
- *  it lists; like the picker, a link to a namespace it does not list finds no access. */
+/** The claims a visit may land on once list_mine has answered: the ones it lists. A claim it
+ *  leaves out (a soft-deleted namespace a sign-in names for its take-back, one a revoked grant
+ *  caps) opens by link alone. */
+export function landableClaims(claims: readonly string[], mine: readonly MyNamespaceEntry[]): string[] {
+  return claims.filter((ns) => mine.some((m) => m.namespace === ns));
+}
+
+/** list_mine's `rows` plus the reached rows they do not name (`reachedNamespaces` in the store). */
+export function withReached(rows: MyNamespaceEntry[], reached: readonly MyNamespaceEntry[]): MyNamespaceEntry[] {
+  const extra = reached.filter((r) => !rows.some((m) => m.namespace === r.namespace));
+  return extra.length > 0 ? sameAnswer(rows, [...rows, ...extra]) : rows;
+}
+
+/** `copy`, made from list_mine's `rows`, with what list_mine put beside them on the array
+ *  (`MineRows`): every copy of stored rows goes through it, since a copy that dropped
+ *  `token_roles_read` would read a scoped token's unread roles as none (`tokenRolesUnread`). */
+export function sameAnswer(rows: readonly MyNamespaceEntry[], copy: MyNamespaceEntry[]): MineRows {
+  const { completes_registration, token_roles_read } = rows as MineRows;
+  return Object.assign(copy, { completes_registration, token_roles_read });
+}
+
+/** Whether a link may open `namespace`, from what the picker lists: a claim names it, or an
+ *  active row of `mine` does: a grant, a live claim's token row, or a row reach added
+ *  (`reachedNamespaces` in the store). A pending request reads nothing, and without
+ *  rows (list_mine failed) only the claims count. A token the server admits past its claim
+ *  and grants (`readsOrg`: an org or platform admin, a `*` claim) reads more than it lists:
+ *  boot asks namespace.get for its link (`reachAtBoot`), which adds the row. */
 export function canReadNamespace(
   namespace: string,
   claims: readonly string[],
@@ -203,6 +248,21 @@ export function referenceNamespaces(claims: readonly string[], mine: readonly My
     .sort((a, b) => rank(a.kind) - rank(b.kind) || a.namespace.localeCompare(b.namespace))
     .map((m) => m.namespace)
     .filter((ns, i, all) => all.indexOf(ns) === i);
+}
+
+/** With auth off, where a boot opens: the link's namespace, else the saved pick, when the
+ *  picker lists it (a list_mine row, or the default the claims name), else the default. One
+ *  the picker does not list is not the single user's, and may have no registry row.
+ *  `view` is "code" for a bare root on a code or tracker namespace. */
+export function authOffLanding(
+  linked: string | null,
+  saved: string | null,
+  claims: readonly string[],
+  mine: readonly MyNamespaceEntry[] | null,
+  fallback: string,
+): { namespace: string; view: "code" | null } {
+  const ns = [linked, saved].find((n) => !!n && !isCollectionName(n) && canReadNamespace(n, claims, mine)) ?? fallback;
+  return { namespace: ns, view: isReferenceKind(kindOf(ns, mine)) ? "code" : null };
 }
 
 /** Where the bare root lands. `view` is null when the default-namespace chain found a memory

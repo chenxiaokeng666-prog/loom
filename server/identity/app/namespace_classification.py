@@ -15,25 +15,51 @@ Two inputs, restricted wins:
   restricted by the operator.
 
 **This IS an authorization input**, unlike `namespace_visibility`, and it
-fails CLOSED: one statement per org, cached for `_TTL_S`; on a ClickHouse
-error the last good snapshot for that org is served; with no snapshot the
-lookup raises `ClassificationUnavailable`, and the authorization gate denies.
+fails CLOSED: one decision statement per org (`ch.decision_reads`), cached for
+`_TTL_S`; on a ClickHouse error the last good snapshot for that org is served;
+with no snapshot the lookup raises `ClassificationUnavailable`, whose text is
+`caller_text` of the failure (a Loom error's code and message, any other error's
+kind), and the authorization gate denies.
+A read that spans orgs fills the snapshots of all of them from one statement
+(`restricted_sets`), under the same rule.
 A stale snapshot can only delay a *new* restriction by `_TTL_S`; it can never
 widen access on a namespace already restricted, and the config input is
-never stale.
+never stale. The same read keeps each code namespace's effective join rule
+(`code_join_policy`), which decides whether a repository branch takes its trunk's
+readers (`branch_access`).
+
+Under the Postgres authority the org's restricted, closed and code rows are read from the
+head (the partial indexes `namespaces_restricted` and `namespaces_code`, one per arm of the
+filter), kept for `_TTL_S` and patched by name from the registry's
+notices (`server.core.registry_snapshots`). A failed read serves the last snapshot only
+for a namespace no notice named since, while no registry move of the org was heard since
+that read began, and while it began under `jwt_revocation_max_stale_seconds` ago; else it
+raises `ClassificationUnavailable`. A restriction is then enforced in every process
+within the listener's delay while Postgres is readable, and within
+`jwt_revocation_max_stale_seconds` in one that cannot read it.
 """
 
 from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from server.auth.directory import ClassificationUnavailable
+from server.code.domain.inheritance import BranchAccess
+from server.core import pg, pg_registry
+from server.core.background import bounded_gather
+from server.core.ch_params import one_of
+from server.core.errors import caller_text
 from server.core.logging_config import log_value
+from server.core.registry_snapshots import OrgSnapshots, Snapshot
+from server.identity.domain.join_policy import CODE_KIND, effective_join_policy
+from server.settings import settings
 
 if TYPE_CHECKING:
     from server.auth.jwt import AuthInfo
+    from server.code.domain.index.repos import RepoConfig
 
 log = logging.getLogger(__name__)
 
@@ -47,21 +73,79 @@ _TTL_S = 30.0
 
 # org -> (expires_at_monotonic, frozenset of restricted namespaces)
 _cache: dict[str, tuple[float, frozenset[str]]] = {}
+# org -> namespaces whose directory row's rule is `closed`, from the read that fills `_cache`
+# and kept as long (`may_be_closed`).
+_closed: dict[str, frozenset[str]] = {}
+# org -> each code namespace's effective join rule, from the same read (`code_join_policy`).
+_code_join: dict[str, dict[str, str]] = {}
+
+# The orgs whose head snapshot `restricted_sets` reads at once under Postgres.
+# not a setting: one request's fan-out; the Postgres pool bounds the total
+_HEADS_AT_ONCE = 8
+
+
+# The head's rows of each org's restricted or closed namespaces and of its code namespaces:
+# (restricted, closed, a code namespace's effective join rule or None). Each arm of the
+# filter is a partial index's predicate (schemas/pg_migrations/095_namespaces.sql and
+# 146_namespaces_code.sql), so the read is a scan of those indexes, not of the org's rows.
+_Rule = tuple[bool, bool, str | None]
+_RULES = ("namespace", "classification", "join_policy", "kind", "visibility", "requires_approval")
+_SNAPSHOT_ROWS = (
+    "org = $1 AND (classification = 'restricted' OR join_policy = 'closed' OR kind = 'code')"
+)
+
+
+async def _head_rules(org: str) -> dict[str, _Rule]:
+    rows = await pg_registry.select(_RULES, _SNAPSHOT_ROWS, org)
+    return {str(r["namespace"]): _rule(r) for r in rows}
+
+
+async def _head_rules_of(org: str, names: list[str]) -> dict[str, _Rule]:
+    where = f"{_SNAPSHOT_ROWS} AND namespace = ANY($2::text[])"
+    rows = await pg_registry.select(_RULES, where, org, names)
+    return {str(r["namespace"]): _rule(r) for r in rows}
+
+
+def _rule(row: Mapping[str, Any]) -> _Rule:
+    """A directory row's (restricted, closed, code join rule): a ClickHouse row names the
+    first two `restricted` and `closed`, a head row has its columns."""
+    restricted = row.get("restricted", row.get("classification") == RESTRICTED)
+    closed = row.get("closed", row.get("join_policy") == "closed")
+    policy = effective_join_policy(dict(row)) if row.get("kind") == CODE_KIND else None
+    return bool(restricted), bool(closed), policy
+
+
+_head: OrgSnapshots[_Rule] = OrgSnapshots(_head_rules, _head_rules_of, lambda: _TTL_S)
 
 
 def reset() -> None:
     """Drop every entry. For tests and an operator-facing cache flush."""
     _cache.clear()
+    _closed.clear()
+    _code_join.clear()
+    _head.clear()
 
 
 def note_restricted(org: str, namespace: str) -> None:
     """Add `namespace` to the org's snapshot right away — called by the
     writers that classify a row so this process enforces without waiting
     out the TTL."""
+    if pg.enabled():
+        _head.heard(org, namespace)  # read again at its next use, before the notice lands
     hit = _cache.get(org)
     if hit is None:
         return
     _cache[org] = (hit[0], hit[1] | {namespace})
+
+
+def note_code_join(org: str, namespace: str, policy: str) -> None:
+    """Set a code namespace's join rule in the org's snapshot right away — called by the
+    writer that changes it beside `note_restricted`, so this process's branch rules read
+    the new rule without waiting out the TTL. Under Postgres `note_restricted` has the
+    snapshot read again at its next use."""
+    held = _code_join.get(org)
+    if held is not None:
+        held[namespace] = policy
 
 
 def config_classification(org: str, namespace: str) -> str:
@@ -76,29 +160,36 @@ def config_classification(org: str, namespace: str) -> str:
 
 
 async def restricted_set(org: str) -> frozenset[str]:
-    """Namespaces of `org` whose directory row says `restricted`."""
+    """Namespaces of `org` whose directory row says `restricted`. The same read notes the
+    rows whose rule is `closed` (`may_be_closed`)."""
+    if pg.enabled():
+        return await _restricted_in_head(org, None)
     now = time.monotonic()
     hit = _cache.get(org)
     if hit is not None and hit[0] > now:
         return hit[1]
 
-    from server.core.ch import get_client
+    from server.core.ch import decision_reads, get_client
 
     client = get_client()
     if getattr(client, "_client", "absent") is None:
         # A process that never connected (a unit test, an offline CLI) has no
-        # directory and therefore no directory-restricted namespaces. Only a
+        # directory and therefore no directory-restricted (or closed) namespaces. Only a
         # connection that FAILS is an outage; see the module docstring.
+        _closed[org] = frozenset()
+        _code_join[org] = {}
         return frozenset()
     try:
-        rows = await client.query_all(
-            """
-            SELECT namespace
-            FROM loom.namespaces FINAL
-            WHERE org = {org:String} AND classification = 'restricted'
-            """,
-            params={"org": org},
-        )
+        # A decision statement: its answer decides who reads a restricted namespace.
+        with decision_reads():
+            rows = await client.query_all(
+                f"""
+                SELECT namespace, {_RULE_COLUMNS}
+                FROM loom.namespaces FINAL
+                WHERE org = {{org:String}} AND {_RULE_ROWS}
+                """,
+                params={"org": org},
+            )
     except Exception as e:
         if hit is not None:
             log.warning(
@@ -114,11 +205,173 @@ async def restricted_set(org: str) -> frozenset[str]:
             log_value(org),
             log_value(e),
         )
-        raise ClassificationUnavailable(str(e)) from e
+        raise ClassificationUnavailable(caller_text(e)) from e
 
-    names = frozenset(str(r["namespace"]) for r in rows if r.get("namespace"))
-    _cache[org] = (time.monotonic() + _TTL_S, names)
+    return _keep(org, rows)
+
+
+# The ClickHouse statements' columns and rows beside `namespace`: what `_rule` reads.
+_RULE_COLUMNS = (
+    "classification = 'restricted' AS restricted, join_policy = 'closed' AS closed, "
+    "kind, join_policy, visibility, requires_approval"
+)
+_RULE_ROWS = "(classification = 'restricted' OR join_policy = 'closed' OR kind = 'code')"
+
+
+def _keep(org: str, rows: Iterable[Mapping[str, Any]]) -> frozenset[str]:
+    """The restricted names among `rows`, the restricted, closed or code directory rows
+    of `org`, kept as its snapshot for `_TTL_S` with its closed names and code join rules."""
+    return _kept(org, {str(r["namespace"]): _rule(r) for r in rows if r.get("namespace")}, None)
+
+
+def _kept(org: str, rules: Mapping[str, _Rule], expires: float | None) -> frozenset[str]:
+    """The restricted names of `rules`, kept with the closed names and code join rules
+    until `expires` (`_TTL_S` from now for None)."""
+    names = frozenset(ns for ns, (restricted, _, _) in rules.items() if restricted)
+    _closed[org] = frozenset(ns for ns, (_, closed, _) in rules.items() if closed)
+    _code_join[org] = {ns: policy for ns, (_, _, policy) in rules.items() if policy is not None}
+    _cache[org] = (time.monotonic() + _TTL_S if expires is None else expires, names)
     return names
+
+
+async def restricted_sets(orgs: Sequence[str]) -> dict[str, frozenset[str]]:
+    """`restricted_set` of each of `orgs`, for a read that spans orgs. The orgs whose
+    snapshot is absent or lapsed are read in one statement, which fills the snapshot of
+    each, one with no restricted or closed row included; an org whose snapshot is fresh
+    is not read. When the statement fails each org it named is answered from its last
+    good snapshot, and `ClassificationUnavailable` is raised if one of them has none.
+    Under Postgres each org's head snapshot answers, `_HEADS_AT_ONCE` read at once."""
+    orgs = list(dict.fromkeys(orgs))
+    if pg.enabled():
+        heads = await bounded_gather(
+            _HEADS_AT_ONCE, (_restricted_in_head(org, None) for org in orgs)
+        )
+        return dict(zip(orgs, heads, strict=True))
+    now = time.monotonic()
+    out: dict[str, frozenset[str]] = {}
+    cold: list[str] = []
+    for org in orgs:
+        hit = _cache.get(org)
+        if hit is not None and hit[0] > now:
+            out[org] = hit[1]
+        else:
+            cold.append(org)
+    if not cold:
+        return out
+
+    from server.core.ch import decision_reads, get_client
+
+    client = get_client()
+    if getattr(client, "_client", "absent") is None:
+        # No directory, so no restricted or closed namespace: see `restricted_set`.
+        for org in cold:
+            _closed[org] = frozenset()
+            _code_join[org] = {}
+            out[org] = frozenset()
+        return out
+    in_orgs, params = one_of("org", cold, "orgs")
+    try:
+        with decision_reads():  # a decision statement, as in `restricted_set`
+            rows = await client.query_all(
+                f"""
+                SELECT org, namespace, {_RULE_COLUMNS}
+                FROM loom.namespaces FINAL
+                WHERE {in_orgs} AND {_RULE_ROWS}
+                """,
+                params=params,
+            )
+    except Exception as e:  # whatever failed: the last snapshots answer, or the read refuses
+        stale = {org: _cache[org][1] for org in cold if org in _cache}
+        if len(stale) < len(cold):
+            log.error(
+                "namespace classification lookup failed for %d orgs, %d of them with no "
+                "snapshot: %s",
+                len(cold),
+                len(cold) - len(stale),
+                log_value(e),
+            )
+            raise ClassificationUnavailable(caller_text(e)) from e
+        log.warning(
+            "namespace classification lookup failed for %d orgs; serving the last good "
+            "snapshot of each: %s",
+            len(cold),
+            log_value(e),
+        )
+        return out | stale
+    by_org: dict[str, list[Mapping[str, Any]]] = {org: [] for org in cold}
+    for row in rows:
+        by_org[str(row["org"])].append(row)
+    return out | {org: _keep(org, found) for org, found in by_org.items()}
+
+
+async def _restricted_in_head(org: str, namespace: str | None) -> frozenset[str]:
+    """`restricted_set` under Postgres. `namespace` is the one name the caller asks of,
+    which a failed read may answer for (the module docstring)."""
+    if pg.unstorable(org):
+        _closed[org] = frozenset()
+        _code_join[org] = {}
+        return frozenset()  # Postgres stores no row of such an org
+    try:
+        snapshot = await _head.snapshot(org)
+    except Exception as e:
+        hit = _head.kept(org)
+        if hit is None or not hit.may_stand_in(
+            org, namespace, settings.jwt_revocation_max_stale_seconds
+        ):
+            log.error(
+                "namespace classification lookup failed for org %s and no snapshot may "
+                "stand in: %s",
+                log_value(org),
+                log_value(e),
+            )
+            raise ClassificationUnavailable(caller_text(e)) from e
+        log.warning(
+            "namespace classification lookup failed for org %s; serving the last good snapshot: %s",
+            log_value(org),
+            log_value(e),
+        )
+        snapshot = hit
+    return _served(org, snapshot)
+
+
+def _served(org: str, snapshot: Snapshot[_Rule]) -> frozenset[str]:
+    """The restricted names of `snapshot`, kept for the readers that do no I/O."""
+    return _kept(org, snapshot.rows, snapshot.expires)
+
+
+def may_be_closed(org: str, namespace: str) -> bool:
+    """Whether (org, namespace)'s directory row may say `closed`: the org's snapshot
+    (`restricted_set`, stale or not) lists it, or there is none, so the rule is unknown.
+    No I/O. For a refusal's join hint, which on a closed repository would tell a caller
+    with no grant or request there that the name exists, where `namespace.join` and
+    `code.repos` answer it as absent."""
+    closed = _closed.get(org)
+    return closed is None or namespace in closed
+
+
+def code_join_policy(org: str, namespace: str) -> str | None:
+    """The effective join rule of a code namespace's directory row, from the org's
+    snapshot (`restricted_set`, stale or not); None with no snapshot, and for a namespace
+    with no code row. No I/O."""
+    return _code_join.get(org, {}).get(namespace)
+
+
+def branch_access(cfg: RepoConfig) -> BranchAccess:
+    """What decides whether a repository entry takes its trunk's readers, or gives its
+    own, from the entry and the org's snapshot. No I/O: a caller that must not read an
+    old snapshot awaits `restricted_set` first."""
+    restricted = cfg.classification == RESTRICTED or _snapshot_restricted(cfg.org, cfg.namespace)
+    return BranchAccess(
+        field=cfg.inherits_trunk_access,
+        classification=RESTRICTED if restricted else STANDARD,
+        join_policy=code_join_policy(cfg.org, cfg.namespace),
+        configured=cfg.source == "config",
+    )
+
+
+def _snapshot_restricted(org: str, namespace: str) -> bool:
+    hit = _cache.get(org)
+    return hit is not None and namespace in hit[1]
 
 
 def is_restricted_cached(org: str, namespace: str) -> bool:
@@ -130,8 +383,7 @@ def is_restricted_cached(org: str, namespace: str) -> bool:
     only reduce what is recorded and never widen a read."""
     if config_classification(org, namespace) == RESTRICTED:
         return True
-    hit = _cache.get(org)
-    return hit is not None and namespace in hit[1]
+    return _snapshot_restricted(org, namespace)
 
 
 async def is_restricted(org: str, namespace: str) -> bool:
@@ -140,6 +392,8 @@ async def is_restricted(org: str, namespace: str) -> bool:
     and no snapshot exists — the caller denies."""
     if config_classification(org, namespace) == RESTRICTED:
         return True
+    if pg.enabled():
+        return namespace in await _restricted_in_head(org, namespace)
     return namespace in await restricted_set(org)
 
 
@@ -168,11 +422,16 @@ __all__ = [
     "CLASSIFICATIONS",
     "RESTRICTED",
     "STANDARD",
+    "branch_access",
+    "code_join_policy",
     "config_classification",
     "is_restricted",
     "is_restricted_cached",
     "may_administer",
+    "may_be_closed",
+    "note_code_join",
     "note_restricted",
     "reset",
     "restricted_set",
+    "restricted_sets",
 ]

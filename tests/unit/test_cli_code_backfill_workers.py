@@ -18,6 +18,7 @@ import dataclasses
 import functools
 import json
 import logging
+import math
 import multiprocessing
 import os
 import signal
@@ -193,7 +194,7 @@ def _context_probe(run: Any) -> dict[str, Any]:
 def _prepare(log: str, opts: dict[str, Any]) -> None:
     """The stores and providers of a spawned command or worker: a client that only
     opens, a registry holding acme/code-x, an active configuration whose model is
-    `stored-model`, a checkout of 1000 paths, and a run whose batches note the context
+    a fake model, a checkout of 1000 paths, and a run whose batches note the context
     they run in. The workers this process starts are prepared the same way."""
     import asyncio
 
@@ -202,15 +203,17 @@ def _prepare(log: str, opts: dict[str, Any]) -> None:
     from server.code.store.index import CodeRepo
     from server.core import ch as ch_mod
     from server.core import pg_profile, settings_overrides
+    from server.core.ch import sequential_reads_active
     from server.embedding import embedder
+    from server.embedding.fake import FakeNGramEmbedder
     from server.insights.app import provider_command
     from server.settings import settings
 
     role = "worker" if opts.get("is_worker") else "command"
     settings.code_self_service_enabled = True
     settings.code_repos_root = opts["root"]
-    os.makedirs(repo_registry.git_dir_for("acme/x"), exist_ok=True)
     row = {"org": "acme", "namespace": "code-x", "repo": "acme/x", "active": True}
+    os.makedirs(repo_registry.row_git_dir(row), exist_ok=True)
 
     class _Client:
         connected = False
@@ -244,7 +247,7 @@ def _prepare(log: str, opts: dict[str, Any]) -> None:
         retirement.get_gate().enrolled = True
 
     async def _load() -> None:
-        embedder._cached = SimpleNamespace(model_name="stored-model")
+        embedder._cached = FakeNGramEmbedder(dim=384)
 
     async def _retire(*_a: object) -> bool:
         _note(log, role=role, event="retired")
@@ -295,7 +298,8 @@ def _prepare(log: str, opts: dict[str, Any]) -> None:
 
         async def edge_batch(self, paths: list[str]) -> str:
             live = await _resolve(self, paths[0]) if opts.get("live") else None
-            _note(log, role=role, event="edges", first=paths[0], live=live)
+            seq = sequential_reads_active()
+            _note(log, role=role, event="edges", first=paths[0], live=live, seq=seq)
             if paths[0] == opts.get("slow"):
                 await asyncio.sleep(1.0)
             self.edges["files"] += len(paths)
@@ -312,6 +316,26 @@ def _prepare(log: str, opts: dict[str, Any]) -> None:
 
     async def _file_identities(self: object, org: str, ns: str) -> list[tuple[str, str, str]]:
         return []  # the namespace holds no file the commit lacks
+
+    rewritten = ["Base"] if opts.get("rebind") else []
+
+    async def _rewritten(
+        self: object, org: str, ns: str, since: int, **_k: Any
+    ) -> list[tuple[str, str]]:
+        # the classes whose bases the edge pass wrote; the round after it writes none
+        assert sequential_reads_active()  # read after the workers' inserts
+        found, rewritten[:] = [(cls, "f1.py") for cls in rewritten], []
+        return found
+
+    async def _python(self: object, org: str, ns: str, lang: str) -> list[str]:
+        return [f"f{i}.py" for i in range(opts.get("files", 1000))]
+
+    async def _subclasses(
+        self: object, org: str, ns: str, ids: list[str], **_k: Any
+    ) -> list[dict[str, Any]]:
+        assert sequential_reads_active()
+        row = {"path": "f7.py", "from_symbol_id": "Sub", "to_symbol_id": "Base"}
+        return [row] if "Base" in ids else []
 
     async def _resolve(run: Any, path: str) -> int:
         # the import resolver's own oracle, as a file's ingest reads it
@@ -348,6 +372,9 @@ def _prepare(log: str, opts: dict[str, Any]) -> None:
     CodeRepo.set_state = _set_state
     CodeRepo.live_path_set = _live_path_set
     CodeRepo.file_identities = _file_identities
+    CodeRepo.inherits_written_since = _rewritten
+    CodeRepo.edges_for_symbols = _subclasses
+    CodeRepo.live_paths_for_lang = _python
     provider_command.register_process = _enroll
     provider_command.load_active_configuration = _load
     provider_command.drain_task_sets = _true
@@ -386,7 +413,7 @@ def _command(argv: list[str], log: str, opts: dict[str, Any]) -> None:
 def _spawn(tmp_path: Path, workers: int, **opts: Any) -> tuple[Any, Path]:
     log = tmp_path / f"events-{workers}.jsonl"
     argv = ["code", "backfill", "--org", "acme", "--namespace", "code-x", "--embed"]
-    argv += ["--no-fetch", "--workers", str(workers)]
+    argv += ["--allow-fake-embedder", "--no-fetch", "--workers", str(workers)]
     proc = multiprocessing.get_context("spawn").Process(
         target=_command, args=(argv, str(log), {"root": str(tmp_path / "repos"), **opts})
     )
@@ -462,7 +489,7 @@ def test_a_worker_runs_its_batches_under_the_bindings_the_command_s_own_batch_ru
     assert command["context"]["loom_traffic_class"] == ["background", "cli:code"]
     assert (command["namespace"], command["model"], command["wired"]) == (
         "code-x",
-        "stored-model",
+        "fake-ngram-384",
         True,
     )
     # each worker read the registry once enrolled, and retired when the run closed
@@ -696,6 +723,34 @@ def test_the_edge_pass_in_a_worker_resolves_imports_to_files_another_worker_wrot
     assert {e["live"] for e in edges} == {1000}
 
 
+def test_the_files_below_a_rewritten_class_are_resolved_again_across_the_workers(
+    tmp_path: Path,
+) -> None:
+    """Once the pass ends, a file below a class whose bases it wrote goes to a worker
+    once more, and the round after it finds nothing to redo."""
+    proc, log = _spawn(tmp_path, 2, rebind=True)
+    proc.join(120)
+    assert proc.exitcode == 0
+    edges = [e for e in _events(log) if e["event"] == "edges"]
+    again = [e for e in edges if e["first"] == "f7.py"]
+    assert len(again) == 1 and again[0]["role"] == "worker"
+    assert edges[-1] == again[0]  # after every batch of the pass
+    assert again[0]["seq"] and not any(e["seq"] for e in edges[:-1])
+
+
+def test_a_write_that_fails_when_a_file_is_resolved_again_fails_the_run_and_keeps_the_pass_owed(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """The rows a worker's failed write left out in the second resolution count as the
+    pass's: the run exits 1 naming them, and the pass stays owed for a resume."""
+    proc, log = _spawn(tmp_path, 2, rebind=True, edge_fails="f7.py")
+    proc.join(120)
+    assert proc.exitcode == 1
+    assert "(second edge pass: code_edges 3)" in capfd.readouterr().err
+    owed = [e["value"] for e in _events(log) if e.get("key") == "backfill_edges_owed:index"]
+    assert owed == ["workers"]  # recorded before the pass, never cleared
+
+
 def test_a_worker_that_cannot_open_its_run_fails_the_command_with_its_reason(
     tmp_path: Path, capfd: pytest.CaptureFixture[str]
 ) -> None:
@@ -744,7 +799,8 @@ def test_each_worker_is_told_how_many_the_run_started(monkeypatch: pytest.Monkey
 
 
 def _host(monkeypatch: pytest.MonkeyPatch, *, cpus: int, free_gib: int) -> None:
-    """A host with `cpus` CPUs and room for `free_gib` processes in its free memory."""
+    """A host with `cpus` CPUs and `free_gib` GiB of free memory, room for as many
+    processes."""
     from server.core import web_workers
 
     def _default_workers(*, free: bool) -> int:
@@ -753,6 +809,7 @@ def _host(monkeypatch: pytest.MonkeyPatch, *, cpus: int, free_gib: int) -> None:
 
     monkeypatch.setattr(web_workers, "default_workers", _default_workers)
     monkeypatch.setattr(web_workers, "cpu_limit", lambda: cpus)
+    monkeypatch.setattr(web_workers, "free_memory", lambda: float(free_gib * 1024**3))
 
 
 @pytest.mark.parametrize(
@@ -781,17 +838,72 @@ def test_a_run_that_names_no_count_is_sized_from_the_host_and_its_files(
     embedding: int,
 ) -> None:
     """`embedding` is the count when a local model embeds the run's chunks inline: a
-    worker is started only for eight CPUs of its own to embed on."""
+    worker is started only for eight CPUs of its own to embed on. One with a token budget
+    runs one inference at a time on every CPU, and a worker would hold another copy."""
+    from server.embedding.local_models import PINNED
+
     _host(monkeypatch, cpus=cpus, free_gib=free_gib)
-    assert pool.sized(files, hosted=False, local=False) == workers
-    assert pool.sized(files, hosted=False, local=True) == embedding
-    assert pool.sized(files, hosted=True, local=False) == 1  # would multiply provider calls
+    small, budgeted = PINNED["bge-small"], PINNED["qwen3-0.6b"]
+    assert pool.sized(files, hosted=False, model=None, reused=False) == workers
+    assert pool.sized(files, hosted=False, model=None, reused=True) == workers
+    assert pool.sized(files, hosted=False, model=small, reused=True) == workers
+    assert pool.sized(files, hosted=False, model=small, reused=False) == embedding
+    assert pool.sized(files, hosted=True, model=None, reused=False) == 1  # provider calls
+    assert pool.sized(files, hosted=False, model=budgeted, reused=False) == 1
+    assert pool.sized(files, hosted=False, model=budgeted, reused=True) == 1
+
+
+@pytest.mark.parametrize(
+    ("cpus", "free_gib", "embedding", "reused"),
+    [
+        (32, 60, 4, 8),  # a copy for every worker the CPUs give
+        (32, 12, 4, 4),  # 12.9 GB less 32 streams' 3.5 GB holds four 2.25 GB copies
+        (32, 9, 2, 2),  # 9.7 GB less 3.5 GB holds two (three at 85 MB a stream)
+        (32, 8, 2, 2),  # 8.6 GB less 3.5 GB holds two
+        (32, 6, 1, 1),  # 6.4 GB less 3.5 GB holds one
+        (32, 2, 1, 1),  # not even the streams fit: the command's own process
+        (8, 6, 1, 2),  # 6.4 GB less 8 streams' 0.9 GB holds two
+    ],
+)
+def test_a_model_too_large_for_a_worker_s_gib_has_a_copy_for_each_worker_in_free_memory(
+    monkeypatch: pytest.MonkeyPatch, cpus: int, free_gib: int, embedding: int, reused: int
+) -> None:
+    """`local:arctic-m-v2` counts 2.25 GB loaded and 110 MB more for each stream
+    embedding a long text. The run's streams are one per CPU whatever its worker count,
+    and each worker that embeds a chunk loads its own copy, whether the run embeds most of
+    its chunks or few."""
+    from server.embedding.local_models import PINNED
+
+    _host(monkeypatch, cpus=cpus, free_gib=free_gib)
+    arctic = PINNED["arctic-m-v2"]
+    assert arctic.footprint is not None and arctic.max_batch_tokens is None
+    assert pool.sized(50_000, hosted=False, model=arctic, reused=False) == embedding
+    assert pool.sized(50_000, hosted=False, model=arctic, reused=True) == reused
+
+
+def test_a_model_s_footprint_bounds_no_count_where_free_memory_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """There `default_workers` already counts one, and nothing is divided by infinity."""
+    from server.core import web_workers
+    from server.embedding.local_models import PINNED
+
+    _host(monkeypatch, cpus=32, free_gib=60)
+    monkeypatch.setattr(web_workers, "default_workers", lambda *, free: 1)
+    monkeypatch.setattr(web_workers, "free_memory", lambda: math.inf)
+    assert pool.sized(50_000, hosted=False, model=PINNED["arctic-m-v2"], reused=True) == 1
 
 
 @pytest.mark.parametrize(
     ("flag", "setting", "model", "reused", "edge_pass", "workers"),
     [
         (None, 0, "local:bge-small", False, True, 4),  # sized for the model's streams
+        (None, 0, "local:qwen3-0.6b", False, True, 1),  # a token budget: no streams
+        (None, 0, "local:qwen3-0.6b", True, True, 1),  # each worker would load the model
+        (2, 0, "local:qwen3-0.6b", False, True, 2),  # the flag still wins
+        (None, 0, "local:arctic-m-v2", False, True, 4),  # 60 GiB holds a copy for each
+        (None, 0, "local:arctic-m-v2", True, True, 8),
+        (None, 0, "local", True, True, 8),  # the default alias, bge-small
         (None, 0, "local:bge-small", True, True, 8),  # vectors copied: sized for extraction
         (None, 0, None, False, True, 8),  # no inline embedding: no provider call to multiply
         (None, 0, "text-embedding-3-small", False, True, 1),  # a hosted embedder
@@ -826,6 +938,44 @@ def test_the_flag_then_the_setting_then_the_host_set_the_worker_count(
     args = argparse.Namespace(workers=flag)
     count = _worker_count(args, 50_000, embedder, edge_pass=edge_pass, reused=reused)
     assert count == workers
+
+
+@pytest.mark.parametrize(
+    ("flag", "setting", "asked"),
+    [
+        (4, 0, "4"),  # the flag
+        (None, 3, "3"),  # the setting
+        (None, 0, ""),  # sized from the host: 8 on a server
+        (1, 0, ""),
+    ],
+)
+def test_under_chdb_the_run_starts_no_worker_and_says_so_when_asked(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flag: int | None,
+    setting: int,
+    asked: str,
+) -> None:
+    """The run holds chDB's data directory from its connect, and the engine refuses it to
+    any other process: a worker would end the run, its refusal naming another process."""
+    import argparse
+
+    from server.cli.code_backfill import _worker_count
+    from server.settings import settings
+
+    _host(monkeypatch, cpus=32, free_gib=60)
+    monkeypatch.setattr(settings, "storage", "chdb")
+    monkeypatch.setattr(settings, "code_backfill_workers", setting)
+    monkeypatch.setattr(settings, "embedding_provider", "")
+    embedder = SimpleNamespace(model_name="local:bge-small")
+    args = argparse.Namespace(workers=flag)
+    assert _worker_count(args, 50_000, embedder, edge_pass=True, reused=True) == 1
+    out, err = capsys.readouterr()
+    said = (
+        f"workers: 1, not {asked}: LOOM_STORAGE=chdb runs in one process, which alone opens "
+        "its directory\n"
+    )
+    assert not out and err == (said if asked else "")
 
 
 def test_the_command_names_no_worker_count_by_default() -> None:

@@ -122,7 +122,7 @@ def _cmd_adopt(args: argparse.Namespace) -> int:
 def _carried_line(was: str, owner: str, names: list[str], elsewhere: bool, *, dry_run: bool) -> str:
     """The line naming the grants a link carries to `owner`, revoked."""
     if elsewhere:
-        lead = f"{was} is another account's verified email: its grants stay theirs, and are "
+        lead = f"{was} names another account or another principal: its grants stay theirs, and are "
     else:
         lead = f"revoked under {was}, so " if dry_run else ""
     return f"  {lead}revoked for {owner} too: {', '.join(names)}"
@@ -176,7 +176,7 @@ def _cmd_unlink(args: argparse.Namespace) -> int:
         print(
             f"unlinked {len(accounts)} account(s): new SSO sign-ins no longer reach them, "
             f"and grants under {args.email} stop admitting them; "
-            "end open sessions with `loom revoke-token --subject <subject>`"
+            "end open sessions with `loom revoke-token --subject <subject> --org <org>`"
         )
         return 0
 

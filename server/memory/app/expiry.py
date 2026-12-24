@@ -33,28 +33,31 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from server.core import pg
+from server.core import governance_journal, org_registry, pg
 from server.core.ch import sequential_reads
 from server.core.datetimes import naive_utc_now, to_naive_utc
 from server.core.errors import caller_text
-from server.core.hashing import sha256_value as _sha
 from server.core.shielded import to_its_end
-from server.memory.app import webhooks
+from server.memory.app import graph_write_marks, webhooks
 from server.memory.domain import lock as _lock
-from server.memory.store.rows import IdentityKey, MemoryRow, identity_key
+from server.memory.domain import protection
+from server.memory.domain.expire_reasons import (
+    ANONYMIZED_REASON,
+    ANONYMIZED_SHA,
+    ANONYMIZED_VALUE,
+    is_anonymized,
+)
+from server.memory.store.rows import IdentityKey, MemoryRow, identity_key, row_field
 
 log = logging.getLogger(__name__)
 
 ACTIONS: tuple[str, ...] = ("tombstone", "demote", "anonymize")
 DEFAULT_ACTION = "tombstone"
-ANONYMIZED_VALUE = "[EXPIRED]"
-_ANONYMIZED_SHA = _sha(ANONYMIZED_VALUE)
-_ANONYMIZED_REASON = "expired:anonymize"
 
 # Which lock class each action is, for memory_lock.assert_unlocked.
 _LOCK_CLASS: dict[str, str] = {"tombstone": "delete", "demote": "value", "anonymize": "value"}
@@ -114,6 +117,17 @@ def _still_expired(head: MemoryRow, now: datetime) -> bool:
     return to_naive_utc(head.expires_at) <= now
 
 
+def awaits_delete(row: MemoryRow | Mapping[str, Any]) -> bool:
+    """Whether `row` is past an expiry that deletes it and the sweep has not reached it."""
+    end = to_naive_utc(row_field(row, "expires_at"))
+    return (
+        end is not None
+        and end <= naive_utc_now()
+        and row_field(row, "tombstoned_at") is None
+        and row_field(row, "on_expire") in ("", DEFAULT_ACTION)
+    )
+
+
 def plan(row: Any, *, now: datetime, cfg: ExpiryConfig) -> dict[str, Any]:
     """Column overrides for the version row that applies `row`'s post-action."""
     action = effective_action(row)
@@ -135,12 +149,12 @@ def plan(row: Any, *, now: datetime, cfg: ExpiryConfig) -> dict[str, Any]:
     return {
         "value": json.dumps(ANONYMIZED_VALUE),
         "value_json": "{}",
-        "content_sha256": _ANONYMIZED_SHA,
+        "content_sha256": ANONYMIZED_SHA,
         "entities": [],
         "expires_at": None,
         "on_expire": "",
         "redacted_at": now,
-        "redaction_reason": (f"{_ANONYMIZED_REASON}|{reason}" if reason else _ANONYMIZED_REASON)[
+        "redaction_reason": (f"{ANONYMIZED_REASON}|{reason}" if reason else ANONYMIZED_REASON)[
             :512
         ],
     }
@@ -200,10 +214,14 @@ async def run_pass(cfg: ExpiryConfig | None = None) -> ExpiryResult:
     res = ExpiryResult(dry_run=cfg.dry_run)
     started = time.monotonic()
     try:
+        refused = await org_registry.work_refused()
+        if refused is None:  # a shut cell gate: nothing may be taken
+            return res
         rows = await memory_repo.find_expired_candidates(
             batch_size=cfg.batch_size,
             org_filter=cfg.org_filter,
             namespace_filter=cfg.namespace_filter,
+            refused=refused,
         )
         now = naive_utc_now()
         current = await memory_repo.current_heads(rows, lambda _, h: _still_expired(h, now))
@@ -228,6 +246,8 @@ async def run_pass(cfg: ExpiryConfig | None = None) -> ExpiryResult:
     mirrors: list[tuple[str, Any, int]] = []  # (action, row, version) for the embeddings side
     for row in rows:
         res.scanned += 1
+        if not org_registry.takes_work(row.org, refused):
+            continue
         action = effective_action(row)
         mode = _lock.effective_mode(row, now=now)
         if mode and _LOCK_CLASS[action] in _lock.REFUSES[mode]:
@@ -272,9 +292,14 @@ async def run_pass(cfg: ExpiryConfig | None = None) -> ExpiryResult:
 
         cancelled = False
         try:
-            version_rows, mirrors = await _over_unmoved_heads(
-                version_rows, mirrors, res, ch=ch, on_commit=committed
-            )
+            with (
+                governance_journal.not_journalled("memory.expiry_sweep"),
+                # Its writer or a person gave the row its end, and reads hide it already.
+                protection.exempt("retention"),
+            ):
+                version_rows, mirrors = await _over_unmoved_heads(
+                    version_rows, mirrors, res, ch=ch, on_commit=committed
+                )
             committed(version_rows, mirrors)
         except asyncio.CancelledError:
             cancelled = True
@@ -361,12 +386,19 @@ async def _over_unmoved_heads(
     reads = [row for _, row, _ in mirrors]
 
     def committed() -> None:
+        # A demoted row is live again and holds its pairs; an anonymized one holds another value.
+        graph_write_marks.mark_rows(version_rows)
         if on_commit is not None:
             on_commit(version_rows, mirrors)
 
+    async def settled() -> None:
+        # Once the rows are in ClickHouse, which under Postgres is after their
+        # publication: the settle of a row that holds again reads the holders there.
+        graph_write_marks.settle_rows(version_rows)
+
     try:
         await memory_repo.insert_versions_over_heads(
-            version_rows, reads, ch=ch, exact=True, on_commit=committed
+            version_rows, reads, ch=ch, exact=True, on_commit=committed, landed=settled
         )
         return version_rows, mirrors
     except pg_memory.AdmissionContendedError:
@@ -383,7 +415,12 @@ async def _over_unmoved_heads(
         return [], []
     try:
         await memory_repo.insert_versions_over_heads(
-            version_rows, [row for _, row, _ in mirrors], ch=ch, exact=True, on_commit=committed
+            version_rows,
+            [row for _, row, _ in mirrors],
+            ch=ch,
+            exact=True,
+            on_commit=committed,
+            landed=settled,
         )
     except pg_memory.AdmissionContendedError:
         _leave(res, mirrors)
@@ -465,8 +502,7 @@ async def apply_mirror(
 def _is_anonymized_shell(head: Any) -> bool:
     """A head the sweep anonymized and nothing has rewritten since: its marker value
     and the sweep's redaction reason (a write of the marker text has no reason)."""
-    reason = str(head.redaction_reason or "")
-    return head.content_sha256 == _ANONYMIZED_SHA and reason.startswith(_ANONYMIZED_REASON)
+    return is_anonymized(head.content_sha256, str(head.redaction_reason or ""))
 
 
 async def replay_mirror(recorded: list[MirrorItem], *, ch: Any | None = None) -> None:

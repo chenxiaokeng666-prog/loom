@@ -3,13 +3,24 @@ import { Badge } from "@clickhouse/click-ui/Badge";
 import { Button } from "@clickhouse/click-ui/Button";
 import { Icon } from "@clickhouse/click-ui/Icon";
 import { IconButton } from "../../components/IconButton";
-import { DirectionIcon, directionWord } from "./Direction";
-import { relationLabel, shorten, type Selection, type VisibleTree, type WalkModel, type XNode } from "./model";
+import { DirectionIcon, edgeText } from "./Direction";
+import {
+  edgeSource,
+  readFromText,
+  relationLabel,
+  shorten,
+  viaText,
+  type Selection,
+  type VisibleTree,
+  type WalkModel,
+  type XNode,
+} from "./model";
 
 /**
  * Outline — the walk as a tree a keyboard can read. One row per drawn node in tree order,
  * the seed as the root; each row is one line of name and one of metadata (hop, the edge
- * that reached it, the community when known). Roving tabindex: Up / Down move, Right expands
+ * that reached it, or for a closure `via:` and the chain of facts, the community when
+ * known). Roving tabindex: Up / Down move, Right expands
  * a collapsed row or moves into its children, Left collapses or moves to the parent, Home /
  * End jump to the ends, Enter or Space selects. A click on the row selects its node; the
  * edge that reached it has its own button at the row's end, clear of the name and the
@@ -182,9 +193,9 @@ export function Outline({
           const parent = n.parent;
           const isSeed = n.entity === model.seed;
           const typedEdge = typed && !!n.via_relation;
-          const relation = typedEdge
-            ? `${relationLabel(n.via_relation)} (${directionWord(n.via_direction)})`
-            : `co-mentioned ${n.via_co_occur}×`;
+          const relation = edgeText(n, typed);
+          // A closure node names the chain of facts behind it in place of the edge.
+          const via = model.closure && n.chain ? `via: ${viaText(n, model.closure)}` : null;
           return (
             <div
               key={n.entity}
@@ -193,11 +204,12 @@ export function Outline({
                 else refs.current.delete(n.entity);
               }}
               role="treeitem"
+              data-entity={n.entity}
               aria-level={n.hop + 1}
               aria-selected={isSelected}
               data-edge-selected={edgeSelected || undefined}
               aria-expanded={hasKids ? !isCollapsed : undefined}
-              aria-label={`${n.entity} · hop ${n.hop}${n.parent ? ` · ${relation}` : ""}${pinned.has(n.entity) ? " · pinned" : ""}${hidden ? ` · ${hidden} hidden` : ""}`}
+              aria-label={`${n.entity} · hop ${n.hop}${n.parent ? ` · ${via ?? relation}` : ""}${pinned.has(n.entity) ? " · pinned" : ""}${hidden ? ` · ${hidden} hidden` : ""}`}
               tabIndex={active === n.entity ? 0 : -1}
               onFocus={() => setActive(n.entity)}
               onKeyDown={(e) => onKey(e, n, i)}
@@ -223,27 +235,30 @@ export function Outline({
                 <div className="flex items-center gap-1 min-w-0">
                   {isSeed ? <span className="text-xs text-text-muted shrink-0">seed</span> : null}
                   <span className={`truncate text-sm text-text ${isSelected ? "font-semibold" : ""}`}>{n.entity}</span>
-                  {pinned.has(n.entity) && (
-                    <Icon name="pin" size="xs" aria-hidden="true" className="shrink-0" color="var(--color-accent)" />
-                  )}
+                  {pinned.has(n.entity) && <Icon name="pin" size="xs" aria-hidden="true" className="shrink-0" />}
                   {hidden > 0 && (
                     <Badge text={`+${hidden}`} state="neutral" size="sm" className="inline-flex shrink-0" />
                   )}
                 </div>
                 {/* Line 2, muted 12 px: "hop 1 · co-mentioned 20× with logical". */}
                 <div className="text-xs text-text-muted flex items-center gap-1.5 min-w-0">
-                  {parent ? (
+                  {parent && via ? (
+                    <span className={`truncate ${edgeSelected ? "text-text" : ""}`}>
+                      hop {n.hop} · {via}
+                    </span>
+                  ) : parent ? (
                     <span className={`truncate ${edgeSelected ? "text-text" : ""}`}>
                       hop {n.hop} ·{" "}
                       {typedEdge ? (
                         <>
                           <DirectionIcon direction={n.via_direction} />
                           {relationLabel(n.via_relation)}
+                          {n.via_inverse && n.read_from && ` (${readFromText(n.read_from)})`}
                         </>
                       ) : (
                         relation
                       )}{" "}
-                      with {shorten(parent, 20)}
+                      with {shorten(edgeSource(n) ?? parent, 20)}
                     </span>
                   ) : (
                     <span className="tabular-nums shrink-0">hop {n.hop}</span>
@@ -286,7 +301,7 @@ export function Outline({
               )}
               {parent && (
                 <IconButton
-                  label={`Select the edge: ${relation} with ${parent}`}
+                  label={`Select the edge: ${relation} with ${edgeSource(n) ?? parent}`}
                   onClick={() => onSelect(edgeSelected ? null : { kind: "edge", parent, child: n.entity })}
                   icon="share-network"
                   size="sm"

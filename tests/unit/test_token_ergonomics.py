@@ -103,6 +103,28 @@ def test_mint_save_takes_a_custom_path_and_json_reports_the_path_only(
     assert err == ""  # a TTL was given: nothing to warn about
 
 
+def test_mint_save_json_is_the_summary_the_cell_trigger_gate_pins(
+    home: Path, quiet_secret: None, capsys: pytest.CaptureFixture[str], monkeypatch
+) -> None:
+    """The nightly cell trigger gate refuses any other summary, and runs on no PR."""
+    import sys
+
+    from scripts.gates.testsupport.cell_trigger import fixture
+
+    monkeypatch.setitem(sys.modules, "fixture", fixture)
+    from scripts.gates.testsupport.cell_trigger import capture
+
+    token_path = home / "writer.jwt"
+    argv = ["mint-token", "--subject", "benchmark", "--org", "o", "--namespaces", "n"]
+    argv += ["--roles", "writer", "--service-account", "--ttl-days", "1"]
+    assert cli.main([*argv, "--save", str(token_path), "--json"]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    protocol = Path(fixture.__file__).with_name(fixture.PROTOCOL).read_text()
+    assert set(summary) == set(json.loads(protocol)["mint_summary_fields"])
+    del summary["jti"]
+    assert summary == capture.expected_mint_summary("o", "n", token_path)
+
+
 def test_mint_save_retightens_an_existing_loose_file(
     home: Path, quiet_secret: None, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -175,6 +197,8 @@ class _FakeCH:
         self.disconnected += 1
 
     async def query_one(self, sql: str, params: Any = None, **_: Any) -> dict[str, Any] | None:
+        if "FROM loom.namespaces WHERE org" in sql:  # acme holds a namespace
+            return {"x": 1} if params["org"] == "acme" else None
         return revocation_read(self.rows, sql, params)
 
     async def insert(self, table: str, rows: list[dict[str, Any]], *a: Any, **kw: Any) -> None:
@@ -226,19 +250,20 @@ def test_revoke_by_jti_goes_through_the_module_and_flips_is_revoked(
     assert err == ""
 
 
-def test_revoke_by_subject_records_the_exp_and_says_it_is_org_wide(
+def test_revoke_by_subject_records_the_exp_and_names_its_org(
     fake_ch: _FakeCH, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    rc = cli.main(
-        ["revoke-token", "--subject", "bot@x", "--expires-at", "2027-01-31T00:00:00Z", "--json"]
-    )
+    lapses = ["--expires-at", "2027-01-31T00:00:00Z", "--json"]
+    rc = cli.main(["revoke-token", "--subject", "bot@x", "--org", "acme", *lapses])
     assert rc == 0
     (row,) = fake_ch.inserts[0][1]
-    assert row["jti"] == "bot@x"
+    assert row["jti"] == revocation.in_org_key("acme", "bot@x")
     assert row["expires_at"] == datetime(2027, 1, 31)
-    assert revocation.is_revoked("bot@x")
+    assert revocation.is_revoked("bot@x", org="acme")
+    assert not revocation.is_revoked("bot@x", org="globex")
     summary = json.loads(capsys.readouterr().out)
     assert summary["matched_claim"] == "subject" and summary["jti"] == "bot@x"
+    assert summary["org"] == "acme"
 
 
 def test_revoke_list_prints_active_rows_from_the_cheap_read(

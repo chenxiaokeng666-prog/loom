@@ -15,12 +15,13 @@ from server.memory.api.models_search import (
 from server.memory.app.query import handle_memory_aggregate
 from server.memory.app.read_receipts import records_receipts, search_items
 from server.memory.app.search import (
-    handle_memory_search,
+    handle_memory_search_op,
     handle_memory_search_trace,
     handle_memory_search_trace_log,
 )
 from server.memory.app.served_reads import records_served, search_keys
 from server.operations.base import Operation, Role
+from server.operations.reply_shape import ReplyShape
 
 # ============================================================
 # Operation declarations
@@ -31,10 +32,18 @@ memory_search = Operation(
     session_content=True,
     input_model=MemorySearchInput,
     output_model=MemorySearchOutput,
-    handler=records_served(search_keys)(records_receipts(search_items)(handle_memory_search)),
+    handler=records_served(search_keys)(records_receipts(search_items)(handle_memory_search_op)),
     idempotent=True,
     required_role=Role.VIEWER,
     audit=False,
+    reply_shape=ReplyShape(
+        kind="items",
+        paths=("results",),
+        narrow=("top_k", "bodies"),
+        # `render: "reader"`'s block repeats the hits' excerpts.
+        derived=(("results", ("reader_block", "reader_instructions")),),
+        spare=("private_results",),
+    ),
 )
 
 memory_search_trace = Operation(

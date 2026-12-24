@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from typing import Any
@@ -10,11 +9,25 @@ from typing import Any
 from server.core import pg
 from server.core.ch import get_client, set_query_tag
 from server.knowledge.domain.live_chunks import live_chunk_sql
+from server.knowledge.domain.sealed_documents import (
+    CONTENT_FIELDS,
+    LISTED,
+    key_sql,
+    open_document,
+    open_listed,
+)
 from server.knowledge.domain.serving import Serving
+from server.knowledge.domain.source_fields import DATE_KEY, LINK_KEY
+from server.knowledge.domain.sources import json_object
 from server.knowledge.store.documents import DOCUMENT_COLUMNS, DocumentRow, _hydrate
 from server.knowledge.store.inspect import SCHEME_SQL, format_sql
 from server.knowledge.store.pg_documents import decode_row
 from server.knowledge.store.source_candidates import candidates
+
+# A mirrored copy's `source_uri` ends in `#<source id>` (`sources.mirror_uri`): the test
+# that a `loom.documents` row is such a copy, and the source id it names.
+MIRROR_COPY_SQL = "length(source_uri) > 37 AND substring(source_uri, -37, 1) = '#'"
+COPY_SOURCE_SQL = "right(source_uri, 36)"
 
 _PG_LIST_CANDIDATES = """
 WITH metadata AS (
@@ -161,14 +174,12 @@ async def list_candidates(
     sql = (
         "SELECT namespace, source_uri, public_namespace, public_uri FROM ("
         "SELECT namespace, source_uri, indexOf({bindings:Array(Tuple(String, String))}, "
-        "(namespace, right(source_uri, 36))) AS binding, "
+        f"(namespace, {COPY_SOURCE_SQL})) AS binding, "
         "arrayElement({originals:Array(String)}, binding) AS public_namespace, "
         "substring(source_uri, 1, greatest(toInt64(length(source_uri)) - 37, 0)) AS public_uri "
         "FROM loom.documents FINAL WHERE org = {org:String} "
         "AND namespace IN {nss:Array(String)} AND superseded_at IS NULL "
-        "AND length(source_uri) > 37 AND substring(source_uri, -37, 1) = '#'"
-        + coarse
-        + ") WHERE binding > 0 "
+        f"AND {MIRROR_COPY_SQL}{coarse}) WHERE binding > 0 "
         "ORDER BY public_namespace, public_uri, namespace, source_uri FORMAT JSONEachRow"
     )
     async with candidates(sql, params) as rows:
@@ -227,6 +238,7 @@ _LIST_COLUMNS = (
     "version",
     "revision",
     "title",
+    "source_class",
     "description",
     "tags",
     "ingested_at",
@@ -235,7 +247,20 @@ _LIST_COLUMNS = (
     "blob_size",
     "blob_content_type",
     "original_filename",
+    "actor",
+    "format",
+    "ingestion_id",
+    "hidden_json",  # the preview is cut at the first hidden passage it holds
+    "hidden_checked",
+    "hidden_visible",
+    "hidden_visible_by",
+    "hidden_reviewed",
 )
+_LOW_CARDINALITY = frozenset({"blob_content_type", "source_class", "format"})  # read as text
+# What a list row reads of `metadata` under both authorities: the source date, the
+# source name and repository path `text_owner` reads, and the format a transcript's topic
+# is read for. ClickHouse holds the link in a column of its own.
+_METADATA_KEYS = (DATE_KEY, "source_name", "repo_path", "ingested_format")
 
 
 async def list_chunk_count(
@@ -256,7 +281,7 @@ async def list_chunk_count(
         "FROM loom.chunks WHERE org = {org:String} AND namespace = {ns:String} "
         "AND source_uri = {uri:String} "
         "AND JSONExtractUInt(chunk_metadata, 'revision') = {revision:UInt64} "
-        "AND " + live_chunk_sql() + version_filter + " LIMIT 1",
+        "AND " + live_chunk_sql(namespace="ns") + version_filter + " LIMIT 1",
         params=params,
     )
     if row is None:
@@ -270,11 +295,10 @@ async def list_projection(
     """Read list fields only after admission, at the admitted live version."""
     if not pg.enabled():
         columns = ", ".join(
-            "toString(blob_content_type) AS blob_content_type"
-            if col == "blob_content_type"
-            else col
-            for col in (*_LIST_COLUMNS, "content_preview")
+            f"toString({col}) AS {col}" if col in _LOW_CARDINALITY else col
+            for col in (*_LIST_COLUMNS, "content_preview", "source_link")
         )
+        columns += "".join(f", JSONExtractString(metadata, '{k}') AS {k}" for k in _METADATA_KEYS)
         return await get_client().query_one(
             f"SELECT {columns} FROM loom.documents FINAL "
             "WHERE org = {org:String} AND namespace = {ns:String} AND source_uri = {uri:String} "
@@ -288,15 +312,12 @@ async def list_projection(
                 "revision": revision,
             },
         )
-    fields = ", ".join(f"'{col}', h.row -> '{col}'" for col in _LIST_COLUMNS)
-    # Return only the materialized preview's byte bound, including encoded text.
+    # The plain list fields, and the preview and description sealed apart from the text
+    # (`LISTED`), so the text is not read.
+    plain = [c for c in (*_LIST_COLUMNS, "metadata") if c not in CONTENT_FIELDS]
+    fields = ", ".join(f"'{col}', h.row -> '{col}'" for col in (*plain, LISTED))
     saved = await pg.fetchrow(
-        f"SELECT jsonb_build_object({fields}) AS row, "
-        "encode(substring(CASE WHEN jsonb_typeof(h.row -> 'content') = 'string' "
-        "THEN convert_to(h.row ->> 'content', 'UTF8') "
-        "WHEN jsonb_typeof(h.row -> 'content') = 'object' "
-        "THEN decode(h.row -> 'content' ->> '$loom_base64', 'base64') "
-        "ELSE ''::bytea END from 1 for 220), 'base64') AS preview "
+        f"SELECT jsonb_build_object({fields}) AS row, {key_sql('h')} AS content_key "
         "FROM loom.knowledge_heads h "
         "WHERE h.org = $1 AND h.namespace = $2 AND h.source_uri = $3 "
         "AND NOT h.deleted AND h.row ->> 'version' = $4 AND h.revision = $5 "
@@ -310,9 +331,19 @@ async def list_projection(
     )
     if saved is None:
         return None
-    row = decode_row(saved["row"])
-    row["content_preview"] = base64.b64decode(saved["preview"] or "").decode("utf-8", "replace")
+    row = decode_row(open_listed(saved["row"], saved["content_key"]))
+    row.update(_metadata_fields(row.pop("metadata", None)))
     return row
+
+
+def _metadata_fields(metadata: object) -> dict[str, str]:
+    """The text a stored `metadata` holds under the source link and `_METADATA_KEYS`,
+    '' for none, as the ClickHouse read's `JSONExtractString` answers them."""
+    held = json_object(metadata if isinstance(metadata, str) else "")
+    return {
+        key: held[key] if isinstance(held.get(key), str) else ""
+        for key in (LINK_KEY, *_METADATA_KEYS)
+    }
 
 
 @asynccontextmanager
@@ -325,7 +356,9 @@ async def chunk_candidates(
         "JSONExtractUInt(chunk_metadata, 'revision') AS revision "
         "FROM loom.chunks WHERE org = {org:String} AND namespace = {ns:String} "
         "AND source_uri = {uri:String} AND embedding_model = {model:String} "
-        "AND " + live_chunk_sql() + " ORDER BY chunk_idx, doc_version DESC FORMAT JSONEachRow"
+        "AND "
+        + live_chunk_sql(namespace="ns", model="model")
+        + " ORDER BY chunk_idx, doc_version DESC FORMAT JSONEachRow"
     )
     async with candidates(
         sql, {"org": org, "ns": namespace, "uri": source_uri, "model": model}
@@ -338,7 +371,7 @@ async def contents(
 ) -> DocumentRow | None:
     if pg.enabled():
         saved = await pg.fetchrow(
-            "SELECT h.row FROM loom.knowledge_heads h "
+            f"SELECT h.row, {key_sql('h')} AS content_key FROM loom.knowledge_heads h "
             "WHERE h.org = $1 AND h.namespace = $2 AND h.source_uri = $3 "
             "AND NOT h.deleted AND h.row ->> 'version' = $4 AND h.revision = $5 "
             "AND h.row ->> 'revision' = $6 LIMIT 1",
@@ -349,7 +382,7 @@ async def contents(
             revision,
             str(revision),
         )
-        row = decode_row(saved["row"]) if saved else None
+        row = decode_row(open_document(saved["row"], saved["content_key"])) if saved else None
     else:
         columns = ", ".join(
             f"toString({col}) AS {col}"

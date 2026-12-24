@@ -16,29 +16,45 @@ A commit the fast tier has not reached answers as one the mirror does not hold: 
 namespace says nothing about a commit outside its indexed head, here as in every
 other read (`history_bound.contains`, which asks `covered`). `ready` turns true when
 the index reaches the commit, which is all a poller waits for.
+
+An entry another Loom instance indexes holds rows of two commits while a shipment is
+half applied, and its state still names the commit before as its head: no commit is
+covered or ready until the shipment has reached its end (`SHIPMENT_UNFINISHED`).
 """
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
+from server.core.ttl_cache import ENTRY_LIFE_MAX_S, TtlCache
 from server.observability import degradations
 
 SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
-# (git_dir, commit, watermark) -> bool | None; bounded, positive answers only
-# are permanent (a watermark only moves forward), negatives expire with it.
-_MEMO: dict[tuple[str, str, str], bool] = {}
-_MEMO_MAX = 4096
+# (git_dir, commit, watermark) -> whether the commit is the watermark's ancestor. History
+# does not change, so an answer never expires; the least recently read goes past the cap.
+_MEMO: TtlCache[tuple[str, str, str], bool] = TtlCache(math.inf, name="code.covered", maxsize=4096)
 
 
 # How far the index has moved past the commit. Immutable history, so memoized per pair:
-# (git_dir, since, until) -> count / paths.
-_COUNT_MEMO: dict[tuple[str, str, str], int] = {}
-_PATHS_MEMO: dict[tuple[str, str, str], list[str]] = {}
-_PATHS_MEMO_MAX = 512
+# (git_dir, since, until) -> count / paths. A range's paths may run to the diff's 100,000,
+# so the paths memo is also bounded by the paths it holds. Its entries are a repository's
+# text, so they live no longer than the server caches' erasure bound.
+_COUNT_MEMO: TtlCache[tuple[str, str, str], int] = TtlCache(
+    math.inf, name="code.commits_since", maxsize=4096
+)
+_PATHS_MEMO: TtlCache[tuple[str, str, str], list[str]] = TtlCache(
+    ENTRY_LIFE_MAX_S,
+    name="code.paths_since",
+    maxsize=512,
+    weigh=len,
+    maxweight=400_000,
+)
 PATHS_CAP = 300
+# What `waiting_on` names while the entry's state names an unfinished shipment.
+SHIPMENT_UNFINISHED = "a shipment is being applied"
 
 
 async def _commits_since(git_dir: str, commit: str, watermark: str) -> int:
@@ -49,16 +65,15 @@ async def _commits_since(git_dir: str, commit: str, watermark: str) -> int:
     if not git_dir:
         return -1
     key = (git_dir, commit.lower(), watermark.lower())
-    if key in _COUNT_MEMO:
-        return _COUNT_MEMO[key]
+    known = _COUNT_MEMO.get(key)
+    if known is not None:
+        return known
     try:
         count = int(await gitrepo.commit_count_between(git_dir, commit, watermark))
     except Exception as e:  # noqa: BLE001 — unknown sha: -1, never a guess
         degradations.partial("git_mirror", "commits_since_unread", e)
         return -1
-    if len(_COUNT_MEMO) >= _MEMO_MAX:
-        _COUNT_MEMO.clear()
-    _COUNT_MEMO[key] = count
+    _COUNT_MEMO.put(key, count)
     return count
 
 
@@ -70,16 +85,15 @@ async def _paths_since(git_dir: str, commit: str, head: str) -> list[str] | None
     if not git_dir:
         return None
     key = (git_dir, commit.lower(), head.lower())
-    if key in _PATHS_MEMO:
-        return _PATHS_MEMO[key]
+    known = _PATHS_MEMO.get(key)
+    if known is not None:
+        return known
     try:
         paths = await gitrepo.diff_name_only(git_dir, commit, head, limit=100_000)
     except Exception as e:  # noqa: BLE001 — an unknown sha or a failed diff: None, never a guess
         degradations.partial("git_mirror", "paths_since_unread", e)
         return None
-    if len(_PATHS_MEMO) >= _PATHS_MEMO_MAX:
-        _PATHS_MEMO.clear()
-    _PATHS_MEMO[key] = paths
+    _PATHS_MEMO.put(key, paths)
     return paths
 
 
@@ -99,17 +113,16 @@ async def covered(git_dir: str, commit: str, watermark: str) -> bool | None:
     if not git_dir:
         return None  # no mirror here to walk the history with
     key = (git_dir, commit.lower(), watermark.lower())
-    if key in _MEMO:
-        return _MEMO[key]
+    known = _MEMO.get(key)
+    if known is not None:
+        return known
     try:
         got = await gitrepo.is_ancestor(git_dir, commit, watermark)
     except Exception as e:  # noqa: BLE001 — a timeout or a missing mirror is "unknown"
         degradations.partial("git_mirror", "ancestry_unread", e)
         return None
     if got is not None:
-        if len(_MEMO) >= _MEMO_MAX:
-            _MEMO.clear()
-        _MEMO[key] = got
+        _MEMO.put(key, got)
     return got
 
 
@@ -120,6 +133,7 @@ async def commit_coverage(
     tiers: list[dict[str, Any]],
     paths: list[str] | None = None,
     gap: str = "",
+    unfinished: bool = False,
 ) -> dict[str, Any]:
     """The coverage block `code.index_status` returns for `commit`.
 
@@ -127,7 +141,10 @@ async def commit_coverage(
     commit). Every tier whose watermark is set is required: `ready` is true
     only when the fast tier and all of them reach the commit. `waiting_on`
     names the tiers that do not yet, in the status's order. An empty `git_dir`
-    is a host without the mirror; `gap` says why (`mirrors.history_dir`)."""
+    is a host without the mirror; `gap` says why (`mirrors.history_dir`).
+    `unfinished`: the state of an entry another Loom instance indexes names a shipment
+    that has not reached its end, so the index is not the one `git_head` describes and
+    no tier is judged."""
     commit = (commit or "").strip()
     paths_asked = [p for p in (paths or []) if isinstance(p, str) and p][:2000]
     out: dict[str, Any] = {
@@ -145,6 +162,9 @@ async def commit_coverage(
     }
     if not valid_commit(commit):
         out["waiting_on"] = ["invalid commit"]
+        return out
+    if unfinished:
+        out["waiting_on"] = [SHIPMENT_UNFINISHED]
         return out
     fast = await covered(git_dir, commit, git_head)
     # Not known to be inside the indexed head (outside it, or the mirror did not answer):

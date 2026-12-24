@@ -6,11 +6,12 @@ override), and the status reconciliation against loom.memory.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
 from server.core import pg
+from server.core.ch_params import chunks
 from server.core.ch_writes import committed_insert_settings, partition_blocks
 from server.core.datetimes import naive_utc_now
 from server.core.hashing import hash_text
@@ -19,9 +20,12 @@ from server.memory.domain.redaction_lineage import is_content_hash
 from server.memory.domain.temporal_sql import SERVED_STATUSES
 from server.memory.store.inserts import insert_embedding_rows
 from server.memory.store.rows import (
+    ATTESTATION_COLUMNS,
     EMBEDDING_PERSISTED_COLS,
+    IDENTITY_COLUMNS,
     IdentityKey,
     KeyInNamespace,
+    attested_flag,
     build_embedding_row,
     created_month,
     identity_key,
@@ -29,6 +33,7 @@ from server.memory.store.rows import (
     next_version,
     reemit_version,
 )
+from server.memory.store.sweeps import memory_mirror_rows_for_keys
 
 _log = logging.getLogger(__name__)
 
@@ -81,6 +86,51 @@ async def live_embedding_rows_for_key(
     )
 
 
+# The most models `vector_models` lists for one key, which holds a row per model.
+VECTOR_MODELS_MAX = 64  # not a setting: a bound on one statement's rows
+
+
+async def vector_models(
+    org: str,
+    namespace: str,
+    ident: KeyInNamespace,
+    content_sha256: str,
+    *,
+    ch: _CHClient | None = None,
+) -> list[str]:
+    """The embedding models of which the key at `ident` (agent, user_id, session_id,
+    memory_key) holds a live vector of the text whose hash is `content_sha256`, sorted:
+    memory.get's `embedding_models`. A vector stored with no content hash (written before
+    hashes, or copied from such a row) counts, as search serves it; a stub
+    (`embedding_dim = 0`), a tombstone and a vector of another text's hash do not. Only the
+    key's own rows (`private`), one per model under FINAL, with the sort-key columns in
+    PREWHERE; no vector column is read."""
+    if not content_sha256:
+        return []
+    agent, user_id, session_id, memory_key = ident
+    rows = await (ch or _default_client()).query_all(
+        f"""
+        SELECT embedding_model
+        FROM loom.memory_embeddings FINAL
+        PREWHERE {EMB_KEY_PREWHERE} AND scope = 'private'
+        WHERE tombstoned_at IS NULL AND embedding_dim > 0
+          AND (content_sha256 = {{sha:String}} OR NOT match(content_sha256, '^[0-9a-f]{{64}}$'))
+        ORDER BY embedding_model
+        LIMIT {VECTOR_MODELS_MAX}
+        """,
+        params={
+            "org": org,
+            "ns": namespace,
+            "a": agent,
+            "u": user_id,
+            "s": session_id,
+            "k": memory_key,
+            "sha": content_sha256,
+        },
+    )
+    return [str(r["embedding_model"]) for r in rows]
+
+
 async def mirror_status_to_embeddings(
     memory_rows: list[dict[str, Any]],
     *,
@@ -90,6 +140,7 @@ async def mirror_status_to_embeddings(
     strict: bool = False,
     judged: bool = False,
     sequential: bool = False,
+    carry: tuple[str, ...] = (),
 ) -> int:
     """Re-emit each identity's live vector rows with its memory row's `status` (and
     `invalid_at`, and `tombstoned_at` for a tombstone), at the memory row's `version`, or
@@ -98,6 +149,12 @@ async def mirror_status_to_embeddings(
     identities, each with its own status. Returns the rows re-emitted (with `dry_run`,
     the rows it would). Never raises, unless `strict`. `sequential` reads the vector
     rows sequentially consistent, so a vector row written just before is found.
+
+    `carry` names more columns copied from the memory row (a decision's `tags`): a vector
+    whose carried column differs is re-emitted even when its status is mirrored already.
+    `verified` among them is derived (`_carried`): loom.memory holds the attestation, and
+    a search reads the flag from the vector row. It needs whole version rows: one without
+    the attestation columns raises KeyError.
 
     `judged` (a verdict reached after the write): only the vectors of the memory row's
     `content_sha256` are copied, at a version drawn before a sequential read, so a
@@ -116,7 +173,10 @@ async def mirror_status_to_embeddings(
             str(m.get("session_id") or "-"),
             str(m.get("memory_key") or ""),
         )
-        overrides: dict[str, Any] = {"status": m.get("status")}
+        overrides: dict[str, Any] = {
+            "status": m.get("status"),
+            **{column: _carried(m, column) for column in carry},
+        }
         # A served head's None is its value too: a vector served again loses the end a
         # retirement stamped on it.
         if m.get("invalid_at") is not None or (
@@ -157,6 +217,7 @@ async def mirror_status_to_embeddings(
                 str(r.get("status") or "") == str(want["status"])
                 and "tombstoned_at" not in want
                 and ("invalid_at" not in want or r.get("invalid_at") == want["invalid_at"])
+                and all(r.get(column) == want[column] for column in carry)
             ):
                 continue  # not asked for, or already mirrored
             row = _copy_row(r, want)
@@ -177,6 +238,18 @@ async def mirror_status_to_embeddings(
             _log.warning("status mirror: embeddings re-emit failed (%d rows): %s", len(out), e)
             return 0
     return len(out)
+
+
+def _carried(memory_row: Mapping[str, Any], column: str) -> Any:
+    """What a vector row takes for a carried `column` of `memory_row`: the row's value.
+    `verified` is no loom.memory column: it is the flag the row's search document is
+    written with (`rows.attested_flag`) and the drift repair reads, so a decision that
+    attests sets it and one that removes the attestation clears it."""
+    if column != "verified":
+        return memory_row.get(column)
+    # Indexed: a row without the attestation columns fails here; read with a default it
+    # would clear a live flag.
+    return attested_flag({c: memory_row[c] for c in ATTESTATION_COLUMNS})
 
 
 async def _retire_held_status_copies(
@@ -391,8 +464,8 @@ async def reemit_embedding_rows_for_keys(
     batch: int = 500,
     of_content: Mapping[IdentityKey, str] | None = None,
 ) -> int:
-    """`reemit_embedding_rows_for_key` for many keys at once: one keyed FINAL
-    read and one committed insert per `batch` keys, instead of one of each
+    """`reemit_embedding_rows_for_key` for many keys at once: keyed FINAL reads
+    and one committed insert per `batch` keys, instead of a read and an insert
     per key (one-row parts from a sweep of ~1,000 keys a pass would dominate
     memory_embeddings' part count). Each key keeps its own overrides (a
     `version` among them replaces the read row's + 1, and only rows older than it are
@@ -410,7 +483,7 @@ async def reemit_embedding_rows_for_keys(
         for r in rows:
             key = identity_key(r)
             want = (of_content or {}).get(key)
-            if want is not None and str(r.get("content_sha256") or "") != want:
+            if want is not None and hash_text(r.get("content_sha256")) != want:
                 continue
             overrides = by_key.get(key)
             row = _copy_row(r, overrides) if overrides is not None else None
@@ -426,8 +499,8 @@ async def reemit_embedding_rows_for_keys(
 async def live_rows_for_keys(
     keys: list[IdentityKey], *, ch: _CHClient | None = None, sequential: bool = False
 ) -> list[dict[str, Any]]:
-    """Every live memory_embeddings row of the given identity keys, `_HEAD_READ_BATCH`
-    keys per statement."""
+    """Every live memory_embeddings row of the given identity keys, at most
+    `_HEAD_READ_BATCH` keys per statement."""
     ch = ch or _default_client()
     out: list[dict[str, Any]] = []
     for start in range(0, len(keys), _HEAD_READ_BATCH):
@@ -440,13 +513,69 @@ async def live_rows_for_keys(
 async def head_sensitivities(
     keys: list[IdentityKey], *, ch: _CHClient | None = None, sequential: bool = False
 ) -> dict[IdentityKey, str]:
-    """The live head's sensitivity per identity key (absent when there is none),
-    `_HEAD_READ_BATCH` keys per statement."""
+    """The live head's sensitivity per identity key (absent when there is none). Under
+    ClickHouse at most `_HEAD_READ_BATCH` keys per statement; under Postgres one durable
+    read of the heads, since the answer decides which copied rows ClickHouse tombstones."""
+    if pg.enabled():
+        from server.memory.store import pg_memory
+
+        return await pg_memory.head_sensitivities(keys)
     ch = ch or _default_client()
     heads: dict[IdentityKey, str] = {}
     for start in range(0, len(keys), _HEAD_READ_BATCH):
         heads |= await _head_sensitivity(ch, keys[start : start + _HEAD_READ_BATCH], sequential)
     return heads
+
+
+async def stub_heads(
+    keys: list[IdentityKey], *, ch: _CHClient | None = None, sequential: bool = False
+) -> dict[IdentityKey, dict[str, Any]]:
+    """The live head of each identity key as the embedding worker reads it before a fill
+    (absent when there is none): its `sensitivity`, which decides whether the key may
+    keep a vector, and the `memory_type`, `value` and `content_sha256` the fill's texts
+    are built from. At most `_HEAD_READ_BATCH` keys per statement."""
+    ch = ch or _default_client()
+    heads: dict[IdentityKey, dict[str, Any]] = {}
+    for start in range(0, len(keys), _HEAD_READ_BATCH):
+        rows = await _head_columns(
+            ch,
+            keys[start : start + _HEAD_READ_BATCH],
+            sequential,
+            ("sensitivity", "memory_type", "value", "content_sha256"),
+        )
+        heads |= {identity_key(r): r for r in rows}
+    return heads
+
+
+async def conflict_marks(
+    keys: list[IdentityKey], *, model: str, ch: _CHClient | None = None
+) -> dict[IdentityKey, tuple[str, datetime | None]]:
+    """The content hash and conflict resolver mark of each identity key's own live
+    row of `model`, the row a stub of the key replaces (absent when there is none), at
+    most `_HEAD_READ_BATCH` keys per statement."""
+    ch = ch or _default_client()
+    marks: dict[IdentityKey, tuple[str, datetime | None]] = {}
+    for start in range(0, len(keys), _HEAD_READ_BATCH):
+        # Sequential: the stub written from this replaces the row it reads, so a replica
+        # that lacks a row written moments ago would hand the stub an older row's mark.
+        rows = await _live_rows_for_keys(
+            ch,
+            keys[start : start + _HEAD_READ_BATCH],
+            sequential=True,
+            columns=(
+                *IDENTITY_COLUMNS,
+                "scope",
+                "embedding_model",
+                "content_sha256",
+                "conflict_checked_at",
+            ),
+        )
+        marks |= {
+            identity_key(r): (hash_text(r["content_sha256"]), r["conflict_checked_at"])
+            for r in rows
+            if r["scope"] == _STUB_SCOPE and r["embedding_model"] == model
+        }
+    return marks
 
 
 async def _live_rows_for_keys(
@@ -457,30 +586,140 @@ async def _live_rows_for_keys(
     columns: tuple[str, ...] = (),
 ) -> list[dict[str, Any]]:
     """Every live memory_embeddings row of the given identity keys (only its `columns` when
-    named), in one keyed FINAL read (the key tuple in PREWHERE, see `EMB_KEY_PREWHERE`)."""
+    named), in keyed FINAL reads (the key tuple in PREWHERE, see `EMB_KEY_PREWHERE`) of
+    as many keys as one form field carries: a key's rendered tuple is wider than any of
+    its six columns, so each column's list fits too."""
     from server.memory.store.sql import _SEQUENTIAL
 
-    if not keys:
-        return []
-    cols = list(zip(*keys, strict=True))
-    return await ch.query_all(
-        f"""
-        SELECT {", ".join(columns) or "*"} FROM loom.memory_embeddings FINAL
-        PREWHERE (org, namespace, agent, user_id, session_id, memory_key) IN arrayZip(
-            {{o:Array(String)}}, {{n:Array(String)}}, {{a:Array(String)}},
-            {{u:Array(String)}}, {{s:Array(String)}}, {{k:Array(String)}})
-        WHERE tombstoned_at IS NULL
-        {_SEQUENTIAL if sequential else ""}
-        """,
-        params={
-            "o": list(cols[0]),
-            "n": list(cols[1]),
-            "a": list(cols[2]),
-            "u": list(cols[3]),
-            "s": list(cols[4]),
-            "k": list(cols[5]),
-        },
+    rows: list[dict[str, Any]] = []
+    for part in chunks(keys):
+        cols = list(zip(*part, strict=True))
+        rows += await ch.query_all(
+            f"""
+            SELECT {", ".join(columns) or "*"} FROM loom.memory_embeddings FINAL
+            PREWHERE (org, namespace, agent, user_id, session_id, memory_key) IN arrayZip(
+                {{o:Array(String)}}, {{n:Array(String)}}, {{a:Array(String)}},
+                {{u:Array(String)}}, {{s:Array(String)}}, {{k:Array(String)}})
+            WHERE tombstoned_at IS NULL
+            {_SEQUENTIAL if sequential else ""}
+            """,
+            params={
+                "o": list(cols[0]),
+                "n": list(cols[1]),
+                "a": list(cols[2]),
+                "u": list(cols[3]),
+                "s": list(cols[4]),
+                "k": list(cols[5]),
+            },
+        )
+    return rows
+
+
+def embedding_stub_row(mirror: Mapping[str, Any], *, embedding_model: str) -> dict[str, Any]:
+    """The `embedding_dim = 0` row that queues a memory for the embedding worker, from its
+    embedding-mirror row (`memory_mirror_rows_for_keys`). `embedding_model` is the model
+    the fill is written under: it is part of the sort key, so a stub of another model is
+    another row and the fill never replaces it. The stub takes the memory row's version:
+    a later write of the key, a 'high' one's fence included, lands above the stub and
+    above its fill at + 1."""
+    return build_embedding_row(
+        **mirror,
+        embedding_model=embedding_model,
+        embedding_dim=0,
+        embedding=[],  # dim 0 marks the stub; the insert pads the vector to the column's width
+        tombstoned_at=None,
+        embed_attempts=0,
+        embed_last_error="",
+        embed_failed_at=None,
     )
+
+
+_STUB_SCOPE = EMBEDDING_PERSISTED_COLS["scope"]
+
+
+async def queue_for_embedding(
+    keys: Sequence[IdentityKey], *, embedding_model: str, ch: _CHClient | None = None
+) -> list[dict[str, Any]]:
+    """Queue the memories at `keys` for the embedding worker: one stub
+    (`embedding_stub_row`) per key whose live head is embedded, so a 'high' row, a type
+    with no vector, an empty value and a deleted key get none. A key that holds a live
+    embedding row of the head's content in the stub's own slot (its scope, under
+    `embedding_model`) gets none either: that row is its vector, or the stub already
+    queued. A row of another model or scope is another row of the sort key: it does not
+    stand in for the served one. For a writer that stores a memory without its vector,
+    called after its memory insert with the keys it wrote. Returns the stubs written
+    (`queue_heads_for_embedding`)."""
+    from server.memory.store.sql import read_your_writes_enabled
+
+    ch = ch or _default_client()
+    sequential = read_your_writes_enabled()
+    wanted = sorted(set(keys))
+    queued: list[dict[str, Any]] = []
+    for start in range(0, len(wanted), _HEAD_READ_BATCH):
+        heads = await memory_mirror_rows_for_keys(
+            wanted[start : start + _HEAD_READ_BATCH], ch=ch, sequential=sequential
+        )
+        queued += await queue_heads_for_embedding(heads, embedding_model=embedding_model, ch=ch)
+    return queued
+
+
+async def queue_heads_for_embedding(
+    heads: Sequence[Mapping[str, Any]], *, embedding_model: str, ch: _CHClient | None = None
+) -> list[dict[str, Any]]:
+    """`queue_for_embedding` for heads already read as embedding-mirror rows
+    (`memory_mirror_rows_for_keys`, or the embedding worker's orphan scan): one stub for
+    each whose key holds no live embedding row of its content in the stub's slot, read
+    by key, at most `_HEAD_READ_BATCH` heads per statement.
+
+    The insert admits a stub only under the hash of its head's value
+    (`refusals.publication`), so it refuses the stub of a head replaced since it was
+    read and of a head stored without a content hash. Those are not written, and their
+    count is logged. Returns the stubs written."""
+    from server.memory.store.sql import read_your_writes_enabled
+
+    if not heads:
+        return []
+    ch = ch or _default_client()
+    sequential = read_your_writes_enabled()
+    built = 0
+    queued: list[dict[str, Any]] = []
+    for start in range(0, len(heads), _HEAD_READ_BATCH):
+        batch = heads[start : start + _HEAD_READ_BATCH]
+        held = await _live_rows_for_keys(
+            ch,
+            [identity_key(h) for h in batch],
+            sequential=sequential,
+            columns=(*IDENTITY_COLUMNS, "scope", "embedding_model", "content_sha256"),
+        )
+        mirrored = {
+            (identity_key(e), hash_text(e.get("content_sha256")))
+            for e in held
+            if e.get("scope") == _STUB_SCOPE and e.get("embedding_model") == embedding_model
+        }
+        stubs = [
+            embedding_stub_row(h, embedding_model=embedding_model)
+            for h in batch
+            if not _mirrored(h, mirrored)
+        ]
+        built += len(stubs)
+        queued += await insert_embedding_rows(stubs, ch=ch)
+    if len(queued) < built:
+        _log.warning(
+            "%d of %d embedding stubs were not admitted by the embeddings insert: the head "
+            "of each changed during the write, or its stored content hash is not the hash "
+            "of its value",
+            built - len(queued),
+            built,
+        )
+    return queued
+
+
+def _mirrored(head: Mapping[str, Any], mirrored: set[tuple[IdentityKey, str]]) -> bool:
+    """A live embedding row in the stub's slot carries the head's content hash. A head
+    stored without a hash is never taken as mirrored (two defaults prove no shared text):
+    its stub is built, and the insert refuses it."""
+    sha = hash_text(head.get("content_sha256"))
+    return is_content_hash(sha) and (identity_key(head), sha) in mirrored
 
 
 def _unproven_retirement(row: Mapping[str, Any], overrides: Mapping[str, Any] | None) -> bool:
@@ -528,7 +767,7 @@ async def reemit_rows(
     return len(out)
 
 
-# Identity keys per head read: past ~2,000 ClickHouse refuses the request's form field.
+# Identity keys per keyed read, at most: a read also splits them to fit one form field.
 _HEAD_READ_BATCH = 500
 
 
@@ -587,20 +826,29 @@ async def _head_sensitivity(
 ) -> dict[IdentityKey, str]:
     """The live head's sensitivity per identity key (absent when there is none): the
     narrow keyed read the post-copy check needs."""
+    rows = await _head_columns(ch, keys, sequential, ("sensitivity",))
+    return {identity_key(r): str(r.get("sensitivity") or "") for r in rows}
+
+
+async def _head_columns(
+    ch: _CHClient, keys: list[IdentityKey], sequential: bool, columns: tuple[str, ...]
+) -> list[dict[str, Any]]:
+    """The identity and the named columns of each key's live head, in keyed FINAL reads
+    (the sort key in PREWHERE) of as many keys as one form field carries."""
     from server.memory.store.sql import _SEQUENTIAL
 
-    rows = await ch.query_all(
-        f"""
-        SELECT org, namespace, agent, user_id, session_id, memory_key, sensitivity
+    sql = f"""
+        SELECT org, namespace, agent, user_id, session_id, memory_key, {", ".join(columns)}
         FROM loom.memory FINAL
         PREWHERE (org, namespace, agent, user_id, session_id, memory_key)
                  IN {{keys:Array(Tuple(String, String, String, String, String, String))}}
         WHERE tombstoned_at IS NULL
         {_SEQUENTIAL if sequential else ""}
-        """,
-        params={"keys": [tuple(k) for k in keys]},
-    )
-    return {identity_key(r): str(r.get("sensitivity") or "") for r in rows}
+        """
+    rows: list[dict[str, Any]] = []
+    for part in chunks([tuple(k) for k in keys]):
+        rows += await ch.query_all(sql, params={"keys": part})
+    return rows
 
 
 _EMB_SHARED_PREWHERE = (
@@ -694,7 +942,11 @@ async def tombstone_vectors_of(previous: Any, *, version: int, ch: _CHClient | N
 
 
 async def retire_vectors_for_keys(
-    items: list[tuple[IdentityKey, int]], *, ch: _CHClient | None = None, bare: bool = False
+    items: list[tuple[IdentityKey, int]],
+    *,
+    ch: _CHClient | None = None,
+    bare: bool = False,
+    delivered: bool = False,
 ) -> int:
     """Tombstone the live vectors each key had before the given version, the one of
     the unembedded memory row that replaces them: its memory_embeddings rows below
@@ -705,15 +957,20 @@ async def retire_vectors_for_keys(
     second are retired too; that write loses only its entity boost. `bare`: each
     memory_embeddings tombstone holds no text or vector (`_bare_tombstones`) rather than
     the row's own, so one that lands after a redaction's purge leaves nothing to scrub.
+    `delivered`: a delivery's retirement of its old vectors, which only `bare` sends, and
+    which runs under its delivery lease and takes no fence under Postgres
+    (`refusals.publication`).
     Returns the memory_embeddings rows retired."""
     from server.core.datetimes import naive_utc_now
 
+    if delivered and not bare:
+        raise ValueError("a delivery retires its old vectors with bare tombstones")
     if not items:
         return 0
     ch = ch or _default_client()
     now = naive_utc_now()
     if bare:
-        n = await _bare_tombstones(items, ch=ch)
+        n = await _bare_tombstones(items, ch=ch, delivered=delivered)
     else:
         n = await reemit_embedding_rows_for_keys(
             [(key, {"tombstoned_at": now, "version": int(v)}) for key, v in items], ch=ch
@@ -745,10 +1002,12 @@ def _bare_tombstone(r: dict[str, Any], version: int, now: datetime) -> dict[str,
     )
 
 
-async def _bare_tombstones(items: list[tuple[IdentityKey, int]], *, ch: _CHClient) -> int:
+async def _bare_tombstones(
+    items: list[tuple[IdentityKey, int]], *, ch: _CHClient, delivered: bool = False
+) -> int:
     """A tombstone with no text or vector for each live memory_embeddings row below its
-    key's version, at that version, from a read of only the columns a tombstone keeps.
-    Returns the rows retired."""
+    key's version, at that version, from a read of only the columns a tombstone keeps,
+    sent as a delivery's when `delivered`. Returns the rows retired."""
     now = naive_utc_now()
     pins = {key: int(v) for key, v in items}
     keys = list(pins)
@@ -766,18 +1025,22 @@ async def _bare_tombstones(items: list[tuple[IdentityKey, int]], *, ch: _CHClien
         ]
         # A retirement across many keys can span more partitions than an insert takes.
         for block in partition_blocks(out, created_month):
-            n += len(await insert_embedding_rows(block, ch=ch))
+            n += len(await insert_embedding_rows(block, ch=ch, delivered=delivered))
     return n
 
 
 async def reject_embedding_rows(
-    items: list[tuple[IdentityKey, int, str | None]], *, ch: _CHClient | None = None
+    items: list[tuple[IdentityKey, int, str | None]],
+    *,
+    status: str = "rejected",
+    ch: _CHClient | None = None,
 ) -> int:
-    """Each key's live memory_embeddings rows below its reject version, each key read once:
-    those of the given content hash copied at that version as 'rejected', every other one
-    (older text, or any row when the hash is None) retired with no text, as a redaction
-    may be purging it. A later 'high' write's fence or tombstone shares a copy's sort key
-    at a higher version, so it wins whatever order they land in. Run it under
+    """Each key's live memory_embeddings rows below its status version, each key read once:
+    those of the given content hash copied at that version with `status` ('rejected' for a
+    reject, 'active' for a reopen), every other one (older text, or any row when the hash
+    is None) retired with no text, as a redaction may be purging it. A later 'high'
+    write's fence or tombstone shares a copy's sort key at a higher version, so it wins
+    whatever order they land in. Run it under
     `sequential_reads()`, so a row that landed on another replica is read too. Returns the
     rows written."""
     ch = ch or _default_client()
@@ -795,7 +1058,7 @@ async def reject_embedding_rows(
             if str(r.get("content_sha256") or "") != sha:
                 out.append(_bare_tombstone(r, version, now))
             else:
-                out.append(_reemitted(r, {"status": "rejected", "version": version}))
+                out.append(_reemitted(r, {"status": status, "version": version}))
         # A retirement across many keys can span more partitions than an insert takes.
         for block in partition_blocks(out, created_month):
             n += len(await insert_embedding_rows(block, ch=ch))
@@ -858,7 +1121,8 @@ async def tombstone_entity_vectors_for_keys(
     (the table is RMT on created_at, so the copy keeps it and wins as the later
     insert). That table has no session column: a key's rows are matched on
     (agent, user_id, memory_key). `created_by` keeps a key's rows created after its
-    cutoff (a newer write's). One read per namespace. Returns rows re-emitted."""
+    cutoff (a newer write's). One read per namespace and form field of keys. Returns
+    rows re-emitted."""
     from server.memory.store.sweeps import entity_vectors_live_sql
 
     ch = ch or _default_client()
@@ -873,9 +1137,11 @@ async def tombstone_entity_vectors_for_keys(
         wanted[(agent, user_id, key)] = cutoff
     written = 0
     for (org, ns), wanted in by_ns.items():
-        live = await ch.query_all(
+        live = await query_all_sliced(
+            ch,
             entity_vectors_live_sql(),
-            params={"org": org, "ns": ns, "keys": sorted({k for _, _, k in wanted})},
+            {"org": org, "ns": ns, "keys": sorted({k for _, _, k in wanted})},
+            "keys",
         )
         rows = []
         for r in live:
@@ -952,12 +1218,12 @@ async def embedding_mirror_for_keys(
     """Every live `memory_embeddings` row under the keys, with the identity
     tuple and the status the MIRROR carries — what the search leg's own
     predicate sees. `SELECT *` so a row can be re-emitted
-    with only its status changed (the `supersede_duplicates` pattern)."""
+    with only its status changed (the `supersede_duplicates` pattern). A form field of
+    keys a statement."""
     keys = sorted({str(k) for k in memory_keys if k})
-    if not keys:
-        return []
     ch = ch or _default_client()
-    return await ch.query_all(
+    return await query_all_sliced(
+        ch,
         """
         SELECT * FROM loom.memory_embeddings FINAL
         WHERE org = {org:String}
@@ -965,7 +1231,8 @@ async def embedding_mirror_for_keys(
           AND memory_key IN {keys:Array(String)}
           AND tombstoned_at IS NULL
         """,
-        params={"org": org, "ns": namespace, "keys": keys},
+        {"org": org, "ns": namespace, "keys": keys},
+        "keys",
     )
 
 
@@ -999,19 +1266,68 @@ async def live_vectors(
     ch: _CHClient | None = None,
 ) -> dict[KeyInNamespace, list[float]]:
     """The live vector of `model` of each (agent, user_id, session_id, memory_key), read
-    with sequential consistency: what a semantic admission measures a gap's rows by. A key
-    keeps a live row per model; another model's is in another space. `sequential` off reads
-    without it, for a caller that tolerates a replica's lag."""
+    with sequential consistency. A key keeps a live row per model; another model's is in
+    another space. `sequential` off reads without it, for a caller that tolerates a
+    replica's lag."""
+    rows = await _live_vector_rows(org, namespace, idents, model, sequential=sequential, ch=ch)
+    return {key_in_namespace(r): list(r["embedding"]) for r in rows}
+
+
+async def published_vectors(
+    org: str,
+    namespace: str,
+    revisions: Sequence[Mapping[str, Any]],
+    *,
+    model: str,
+    ch: _CHClient | None = None,
+) -> list[list[float] | None]:
+    """The live vector of `model` of each revision's key (`live_vectors`) when it is one of
+    the revision's text, by content hash: what a semantic admission measures a gap's
+    published rows by. An empty vector when ClickHouse holds none of that text: the key has
+    no live row (deleted since, or never held, as for a key a restore brings back), or its
+    live row is a stub, or another text's, such as the one a restore replaced until the
+    restore's send writes its stub (a restore commits no search document). A check reading
+    ClickHouse finds no peer there either. None when the key has a live vector and a hash,
+    the revision's or the vector's, is a placeholder, which proves neither a shared text nor
+    another (`_mirrored`)."""
+    idents = sorted({key_in_namespace(r) for r in revisions})
+    rows = await _live_vector_rows(org, namespace, idents, model, sequential=True, ch=ch)
+    live = {key_in_namespace(r): r for r in rows}
+    out: list[list[float] | None] = []
+    for r in revisions:
+        row = live.get(key_in_namespace(r))
+        if row is None or not row["embedding_dim"]:
+            out.append([])  # no vector of any text, whatever the hashes
+            continue
+        sha = hash_text(r.get("content_sha256"))
+        held = hash_text(row["content_sha256"])
+        if not (is_content_hash(sha) and is_content_hash(held)):
+            out.append(None)
+        elif held != sha:
+            out.append([])
+        else:
+            out.append(list(row["embedding"]))
+    return out
+
+
+async def _live_vector_rows(
+    org: str,
+    namespace: str,
+    idents: list[KeyInNamespace],
+    model: str,
+    *,
+    sequential: bool,
+    ch: _CHClient | None,
+) -> list[Any]:
     from server.memory.store.sql import _SEQUENTIAL
 
     if not idents:
-        return {}
-    ch = ch or _default_client()
+        return []
     # Sort-key columns, in PREWHERE as EMB_KEY_PREWHERE's are.
-    rows: list[Any] = await query_all_sliced(
-        ch,
+    return await query_all_sliced(
+        ch or _default_client(),
         f"""
-        SELECT agent, user_id, session_id, memory_key, embedding
+        SELECT agent, user_id, session_id, memory_key, content_sha256, embedding_dim, embedding
         FROM loom.memory_embeddings FINAL
         PREWHERE org = {{org:String}} AND namespace = {{ns:String}}
           AND embedding_model = {{model:String}}
@@ -1022,4 +1338,44 @@ async def live_vectors(
         {"org": org, "ns": namespace, "ids": idents, "model": model},
         "ids",
     )
-    return {key_in_namespace(r): list(r["embedding"]) for r in rows}
+
+
+async def namespace_vector_rows(org: str, namespace: str, *, ch: _CHClient | None = None) -> int:
+    """Every row of the namespace's memory vectors: an upper bound of what the fact leg's
+    vector scan of it reads (the chunk leg's `memory_chunks` are not counted). A scan of one
+    scope reads up to all of them, as the sort key holds the scope after the agent, user and
+    session, so the index skips the other scope's granules only as far as those sort them
+    apart. The scan filters tombstones after `FINAL`, so tombstoned rows and versions not
+    yet merged away count; another model's rows count too, though the index may skip some of
+    their granules."""
+    row = await (ch or _default_client()).query_one(
+        "SELECT count() AS vector_rows FROM loom.memory_embeddings "
+        "WHERE org = {org:String} AND namespace = {ns:String}",
+        {"org": org, "ns": namespace},
+    )
+    return int(row["vector_rows"]) if row else 0
+
+
+async def holds_user_rows(
+    org: str,
+    namespaces: Sequence[str],
+    statuses: Sequence[str],
+    *,
+    ch: _CHClient | None = None,
+) -> bool:
+    """Whether any of `namespaces` holds a live memory vector of one user (a `user_id`
+    other than `-`) in one of `statuses`, the ones the search serves. Read without
+    `FINAL`: a version a later one replaced or tombstoned answers until the two merge, so
+    the answer can overstate for that long, never understate. The sort key holds the
+    user after the agent, so a namespace whose every row is `-` is read whole, its user
+    column alone."""
+    if not namespaces:
+        return False
+    row = await (ch or _default_client()).query_one(
+        "SELECT 1 AS held FROM loom.memory_embeddings "
+        "WHERE org = {org:String} AND namespace IN {nss:Array(String)} AND user_id != '-' "
+        "AND tombstoned_at IS NULL AND status IN {statuses:Array(String)} "
+        "LIMIT 1",
+        {"org": org, "nss": sorted(set(namespaces)), "statuses": list(statuses)},
+    )
+    return row is not None

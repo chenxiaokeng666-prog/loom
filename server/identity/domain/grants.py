@@ -70,6 +70,32 @@ class GrantPerson:
 
 
 @dataclass(frozen=True, slots=True)
+class GrantCover:
+    """The live grant one person holds on one namespace, read for a spelling of theirs from
+    the rows the gate reads (a row stored under an address beyond ASCII that only a
+    verified alias ties is none of them): the newest such row's subject, time and granter,
+    and the highest active role among them, or the newest such row's role and status when
+    none is active."""
+
+    subject: str
+    role: GrantRole
+    status: GrantStatus
+    granted_at: datetime
+    granted_by: str
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> GrantCover:
+        return cls(
+            subject=str(row["subject"]),
+            role=cast(GrantRole, str(row["role"])),
+            # '' reads as active.
+            status=cast(GrantStatus, str(row.get("status") or "active")),
+            granted_at=row["granted_at"],
+            granted_by=str(row.get("granted_by") or ""),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class PendingGrant:
     """A pending join or elevation request in a namespace an admin decides."""
 
@@ -81,6 +107,9 @@ class PendingGrant:
     pending_role: GrantRole | None
     pending_since: datetime | None
     granted_at: datetime | None
+    # False when nobody holds an admin grant on the namespace. No default: a row read
+    # without it must not pass as one its reader administers, which skips the gate.
+    has_admin: bool
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> PendingGrant:
@@ -93,7 +122,8 @@ class PendingGrant:
             pending_role=row.get("pending_role") or None,
             pending_since=row.get("pending_since"),
             granted_at=row.get("granted_at"),
+            has_admin=bool(row["has_admin"]),
         )
 
 
-__all__ = ["GrantPerson", "GrantRole", "GrantState", "GrantStatus", "PendingGrant"]
+__all__ = ["GrantCover", "GrantPerson", "GrantRole", "GrantState", "GrantStatus", "PendingGrant"]

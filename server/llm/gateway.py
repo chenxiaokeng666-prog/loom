@@ -45,7 +45,9 @@ from typing import Any
 import httpx
 
 from server.clients._http import refuse_off_gateway
+from server.core.diagnostics import public_diagnostics
 from server.core.errors import LoomServerError, ModelCallDeferred, ModelCallRefused
+from server.core.ttl_cache import TtlCache
 from server.settings import settings
 from server.settings.catalog import IDENTITY_REFUSAL_FIELDS, url_host
 
@@ -66,14 +68,17 @@ _RETRY_S = 30
 _token = ""
 _expires_at = 0.0
 _renew_at = 0.0
+_token_warn_hidden = False
 _lock = asyncio.Lock()
 
-# The bearer mode's token, as last read from its file (time.monotonic), and whether
-# the gateway answered 401 since.
+# The bearer mode's token, as last read from its file (time.monotonic), the token that
+# read replaced, and whether the gateway answered 401 since.
 _REREAD_S = 60.0  # not a setting: a platform rotates the file well before the token ends
 _file_token = ""
+_file_token_before = ""
 _file_read_at = 0.0
 _file_refused = False
+_file_warn_hidden = False
 
 # A call's identity, as the gateway judges it: each identity header's value.
 Identity = tuple[tuple[str, str], ...]
@@ -92,12 +97,15 @@ class _Hold:
     wait: bool
 
 
-_held: dict[Identity, dict[Route, _Hold]] = {}
-_HELD_MAX = 10_000  # not a setting: bounds memory; an identity dropped is asked once more
 # A "wait" answer's hold without a Retry-After, and the most of one that is kept.
 _WAIT_S = 5.0  # not a setting: the common gateway default
 _WAIT_MAX_S = 300.0  # not a setting: a longer wait is asked about again after it
 _LOG_EVERY_S = 60.0  # not a setting: how often a refusal's log line repeats
+# Each identity's holds, kept until its last hold ends: every put names that end. An
+# identity the cap drops is asked once more.
+_held: TtlCache[Identity, dict[Route, _Hold]] = TtlCache(
+    _WAIT_MAX_S, name="llm.gateway_held", maxsize=10_000
+)
 _logged_at: dict[tuple[int, str], float] = {}
 # A request's call (never a job's) asked to wait this long or less waits it out once in
 # process and lets its sender ask again, as Loom retried a busy provider before; a
@@ -148,11 +156,16 @@ async def bearer(provider_key: str, url: str) -> str:
         return await _workload_bearer()
     if not exchanging():
         return provider_key
+    from server.core.diagnostics import public_diagnostics
+
     now = time.time()
-    if now < _renew_at and _token and now < _expires_at:  # a retry pause never outlasts it
+    warn_due = _token_warn_hidden and public_diagnostics()
+    # a retry pause never outlasts it
+    if now < _renew_at and _token and now < _expires_at and not warn_due:
         return _token
     async with _lock:
-        if time.time() >= _renew_at:  # 0 at first: the first call renews
+        # 0 at first: the first call renews
+        if time.time() >= _renew_at or (_token_warn_hidden and public_diagnostics()):
             await _renew()
     if not _token or time.time() >= _expires_at:
         raise GatewayUnavailable("the inference gateway's token could not be renewed")
@@ -160,8 +173,9 @@ async def bearer(provider_key: str, url: str) -> str:
 
 
 async def _renew() -> None:
-    global _token, _expires_at, _renew_at
+    global _token, _expires_at, _renew_at, _token_warn_hidden
     from server.clients._http import get_model_client as http
+    from server.core.diagnostics import public_diagnostics
 
     try:
         form = {
@@ -171,12 +185,14 @@ async def _renew() -> None:
         }
         if settings.inference_token_scope:
             form["scope"] = settings.inference_token_scope
-        # Never followed: a redirect would carry the identity token elsewhere.
+        # Never followed: a redirect would carry the identity token elsewhere. It carries
+        # the deployment's identity, never a tenant's content (`endpoint_posture`).
         r = await http().post(
             settings.inference_token_url,
             data=form,
             timeout=settings.inference_token_exchange_timeout_s,
             follow_redirects=False,
+            extensions={"loom_posture": "no_content"},
         )
         if r.status_code != 200:
             raise ValueError(f"{r.status_code} {_error_code(r)}".strip())
@@ -198,10 +214,12 @@ async def _renew() -> None:
     ) as e:
         # The gateway's status and error code, never a token.
         log.warning("inference gateway token exchange failed: %s", e)
+        _token_warn_hidden = not public_diagnostics()
         _renew_at = time.time() + _RETRY_S  # the token in hand serves until it runs out
         return
     now = time.time()
     _token, _expires_at = token, now + life
+    _token_warn_hidden = False
     _renew_at = _expires_at - min(_RENEW_BEFORE_S, life / 2)
 
 
@@ -210,25 +228,49 @@ async def _workload_bearer() -> str:
     passed or the gateway answered 401 to it. A failed read serves the token in
     hand, tried again a minute later; with none in hand the call is an outage,
     and the next call reads again."""
-    global _file_token, _file_read_at, _file_refused
-    if _file_token and not _file_refused and time.monotonic() - _file_read_at < _REREAD_S:
+    global _file_token, _file_token_before, _file_read_at, _file_refused, _file_warn_hidden
+    from server.core.diagnostics import public_diagnostics
+
+    if (
+        _file_token
+        and not _file_refused
+        and time.monotonic() - _file_read_at < _REREAD_S
+        and not (_file_warn_hidden and public_diagnostics())
+    ):
         return _file_token
     async with _lock:
-        if not _file_token or _file_refused or time.monotonic() - _file_read_at >= _REREAD_S:
+        if (
+            not _file_token
+            or _file_refused
+            or time.monotonic() - _file_read_at >= _REREAD_S
+            or (_file_warn_hidden and public_diagnostics())
+        ):
             try:
                 text = await asyncio.to_thread(
                     Path(settings.inference_workload_token_file).read_text
                 )
                 if not text.strip():
                     raise ValueError("the file is empty")
-                _file_token = text.strip()
+                if text.strip() != _file_token:
+                    _file_token_before, _file_token = _file_token, text.strip()
             except (OSError, ValueError) as e:
                 # Its error, never the token.
                 log.warning("inference workload token file could not be read: %s", e)
+                _file_warn_hidden = not public_diagnostics()
+            else:
+                _file_warn_hidden = False
             _file_read_at, _file_refused = time.monotonic(), False
     if not _file_token:
         raise GatewayUnavailable("the inference workload token file could not be read")
     return _file_token
+
+
+def presented_workload_token(request: httpx.Request) -> bool:
+    """Whether `request` carried the bearer mode's workload token and not a key of the
+    client's own: the token in hand, or the one the last read of the file replaced, which
+    a call sent before a rotation still carries when its answer arrives after that read."""
+    sent = request.headers.get("authorization", "").removeprefix("Bearer ")
+    return bearing() and bool(sent) and sent in (_file_token, _file_token_before)
 
 
 async def sending(request: httpx.Request) -> None:
@@ -382,17 +424,22 @@ def _route(request: httpx.Request) -> Route:
 
 def _hold(response: httpx.Response, entry: Mapping[str, Any], *, wait: bool) -> ModelCallRefused:
     """The answer's error, and the hold of its identity at its route started;
-    logged once a minute per answer."""
+    logged once a minute per answer, but not under private work or while a mirror-marked
+    request's HTTP owner is bound (`public_diagnostics`)."""
     request, status = response.request, response.status_code
     code = str(entry.get("code") or entry.get("type") or "")
     seconds = _retry_after(response) if wait else settings.inference_refusal_cooldown_seconds
     if seconds > 0:
-        if len(_held) >= _HELD_MAX:
-            _held.clear()
-        hold = _Hold(time.monotonic() + seconds, status, code, wait)
-        _held.setdefault(identity_of(request.headers), {})[_route(request)] = hold
+        started = time.monotonic()
+        identity = identity_of(request.headers)
+        routes = _held.get(identity) or {}
+        routes[_route(request)] = _Hold(started + seconds, status, code, wait)
+        _held.put(identity, routes, ttl_s=max(h.until for h in routes.values()) - started)
     now = time.monotonic()
-    if now - _logged_at.get((status, code), -_LOG_EVERY_S) >= _LOG_EVERY_S:
+    # Where diagnostics are not public, `public_log` drops the line: such an answer takes
+    # no slot, or the next public one within the minute goes unlogged.
+    last = _logged_at.get((status, code), -_LOG_EVERY_S)
+    if public_diagnostics() and now - last >= _LOG_EVERY_S:
         _logged_at[(status, code)] = now
         # The status and code, never the identity or the gateway's text: either can
         # name a person.
@@ -426,15 +473,18 @@ def _held_error(
 
 def _retry_after(response: httpx.Response) -> float:
     """The answer's Retry-After in seconds (delta-seconds or an HTTP date), at most
-    `_WAIT_MAX_S`; `_WAIT_S` without a usable one."""
+    `_WAIT_MAX_S`; `_WAIT_S` without a usable one. Delta-seconds are ASCII digits, which
+    `float` reads at any length: `str.isdigit` alone passes digits that `float` refuses.
+    A date whose year or zone offset is too large for a datetime raises OverflowError,
+    and is no usable one either."""
     value = (response.headers.get("retry-after") or "").strip()
     seconds = _WAIT_S
-    if value.isdigit():
+    if value.isascii() and value.isdigit():
         seconds = float(value)
     elif value:
         try:
             seconds = parsedate_to_datetime(value).timestamp() - time.time()
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             seconds = _WAIT_S
     return min(max(seconds, 0.0), _WAIT_MAX_S)
 
@@ -509,8 +559,15 @@ def _error_code(r: httpx.Response) -> str:
 
 
 def _reset_for_tests() -> None:
-    global _token, _expires_at, _renew_at, _file_token, _file_read_at, _file_refused
-    _token, _expires_at, _renew_at = "", 0.0, 0.0
-    _file_token, _file_read_at, _file_refused = "", 0.0, False
+    global _token, _expires_at, _renew_at, _token_warn_hidden
+    global _file_token, _file_token_before, _file_read_at, _file_refused, _file_warn_hidden
+    _token, _expires_at, _renew_at, _token_warn_hidden = "", 0.0, 0.0, False
+    _file_token, _file_token_before, _file_read_at, _file_refused, _file_warn_hidden = (
+        "",
+        "",
+        0.0,
+        False,
+        False,
+    )
     _held.clear()
     _logged_at.clear()

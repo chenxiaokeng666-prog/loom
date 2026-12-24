@@ -4,18 +4,27 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
+from server.core.content_tag import CONTENT
+from server.core.read_envelope import AudienceEcho, AudienceInput, Coverage
+from server.operations.arguments import PerItemInput
+from server.operations.reply_shape import ReplyResume
 
-class NamespaceGuideGetInput(BaseModel):
+
+class NamespaceGuideGetInput(ReplyResume, PerItemInput, AudienceInput):
     org: str
     namespace: str
     # A past revision to read; 0 (the default) reads the current guide.
     revision: int = Field(default=0, ge=0, le=2**32 - 1)
+    # A record time: read the revision that was current at that time. Not with a
+    # `revision`. The answer carries `coverage`.
+    known_as_of: datetime | None = None
 
 
-class NamespaceGuideGetOutput(BaseModel):
+class NamespaceGuideGetOutput(AudienceEcho):
     # False when the revision read does not exist or cleared the guide.
     found: bool
     # The revision read, the current one being what `namespace.guide_set` takes as
@@ -26,18 +35,25 @@ class NamespaceGuideGetOutput(BaseModel):
     # One line for directories (`namespace.browse`) and the session-start pack.
     summary: str = ""
     # The writer's note on what this revision changed.
-    note: str = ""
+    note: Annotated[str, CONTENT] = ""
     # The actor (`human:<subject>` or `process:<subject>`) that wrote the revision.
     updated_by: str = ""
     # When the revision was written (UTC); None when the namespace never had a guide.
     updated_at: datetime | None = None
+    # With `known_as_of`: `current` when the revision read is the newest, `changed`
+    # when a later one exists.
+    since: Literal["", "current", "changed"] = ""
+    # With `known_as_of`: when the next revision was written; None while current.
+    superseded_at: datetime | None = None
+    # With `known_as_of`: what the answer covers and what it may leave out.
+    coverage: Coverage | None = None
 
 
 # The longest guide a write takes.
 GUIDE_MAX_CHARS = 32_000  # not a setting: the wire limit both the write and a draft follow
 
 
-class NamespaceGuideSetInput(BaseModel):
+class NamespaceGuideSetInput(PerItemInput, AudienceInput):
     org: str
     namespace: str
     # The whole new guide in Markdown, at most 32,000 characters; "" clears it.
@@ -52,7 +68,7 @@ class NamespaceGuideSetInput(BaseModel):
     note: str = Field(default="", max_length=500)
 
 
-class NamespaceGuideSetOutput(BaseModel):
+class NamespaceGuideSetOutput(AudienceEcho):
     # True when this call wrote a new revision.
     written: bool
     # True when the guide moved past `expected_revision` and this save's text differs
@@ -65,7 +81,7 @@ class NamespaceGuideSetOutput(BaseModel):
     current: NamespaceGuideGetOutput | None = None
 
 
-class NamespaceGuideHistoryInput(BaseModel):
+class NamespaceGuideHistoryInput(ReplyResume, PerItemInput, AudienceInput):
     org: str
     namespace: str
     # Newest revisions to list, at most 200.
@@ -78,7 +94,7 @@ class _GuideRevision(BaseModel):
     # Its one-line summary; empty when it had none or cleared the guide.
     summary: str
     # The writer's note on what it changed.
-    note: str
+    note: Annotated[str, CONTENT]
     # The actor (`human:<subject>` or `process:<subject>`) that wrote it.
     updated_by: str
     # When it was written (UTC).
@@ -87,6 +103,6 @@ class _GuideRevision(BaseModel):
     chars: int
 
 
-class NamespaceGuideHistoryOutput(BaseModel):
+class NamespaceGuideHistoryOutput(AudienceEcho):
     # Newest first; read one whole with `namespace.guide_get` and its `revision`.
     revisions: list[_GuideRevision]

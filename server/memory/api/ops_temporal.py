@@ -5,6 +5,8 @@ from __future__ import annotations
 from server.memory.api.models_temporal import (
     MemoryBacklinksInput,
     MemoryBacklinksOutput,
+    MemoryChangesInput,
+    MemoryChangesOutput,
     MemoryDigestsInput,
     MemoryDigestsOutput,
     MemoryHistoryInput,
@@ -20,6 +22,7 @@ from server.memory.api.models_temporal import (
     MemoryTimelineInput,
     MemoryTimelineOutput,
 )
+from server.memory.app.changes import handle_memory_changes
 from server.memory.app.curation import (
     handle_memory_backlinks,
     handle_memory_digests,
@@ -31,7 +34,9 @@ from server.memory.app.ops import (
     handle_memory_outcome,
     handle_memory_outcome_run,
 )
+from server.memory.app.read_receipts import history_items, records_receipts, timeline_items
 from server.memory.app.recall import handle_memory_recall
+from server.memory.domain.read_receipts import RECEIPT_COVERAGE_MIGRATION
 from server.operations.base import Operation, Role
 
 # ============================================================
@@ -75,7 +80,20 @@ memory_history = Operation(
     maturity="experimental",
     input_model=MemoryHistoryInput,
     output_model=MemoryHistoryOutput,
-    handler=handle_memory_history,
+    handler=records_receipts(history_items, required_from=RECEIPT_COVERAGE_MIGRATION)(
+        handle_memory_history
+    ),
+    idempotent=True,
+    required_role=Role.VIEWER,
+    audit=False,
+)
+
+memory_changes = Operation(
+    name="memory.changes",
+    maturity="experimental",
+    input_model=MemoryChangesInput,
+    output_model=MemoryChangesOutput,
+    handler=handle_memory_changes,
     idempotent=True,
     required_role=Role.VIEWER,
     audit=False,
@@ -97,7 +115,9 @@ memory_timeline = Operation(
     maturity="experimental",
     input_model=MemoryTimelineInput,
     output_model=MemoryTimelineOutput,
-    handler=handle_memory_timeline,
+    handler=records_receipts(timeline_items, required_from=RECEIPT_COVERAGE_MIGRATION)(
+        handle_memory_timeline
+    ),
     idempotent=True,
     required_role=Role.VIEWER,
     audit=False,

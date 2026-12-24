@@ -6,15 +6,16 @@ import { PasswordField } from "@clickhouse/click-ui/PasswordField";
 import { Select } from "@clickhouse/click-ui/Select";
 import { TextField } from "@clickhouse/click-ui/TextField";
 import {
+  isEmbeddingProvider,
   MODEL_JOBS,
-  type EmbeddingProvider,
+  type LlmConfiguration,
   type LlmProvider,
   type ModelConfiguration,
   type ModelKeyProvider,
   type ModelStatus,
   type ModelValidation,
 } from "../api/models";
-import { Loading } from "../components/ui";
+import { Loading, Summary } from "../components/ui";
 
 const PROVIDER_LABELS = {
   openai: "OpenAI",
@@ -31,45 +32,56 @@ const errorMessages: Record<string, string> = {
   invalid_output: "The model response did not match the expected format or dimensions.",
   unsupported_dimensions: "The vector tables need a dimension count that is a multiple of 8.",
   unsupported_provider: "This provider is not supported for this job.",
+  endpoint_not_allowed:
+    "Use a loopback address or list the host in LOOM_MODEL_ENDPOINT_INSECURE_ALLOWED with a reason.",
   gateway_required:
     "Model calls must go through the inference gateway: use a base URL at a host in LOOM_INFERENCE_GATEWAY_HOSTS, or an OpenAI-compatible provider at the gateway.",
   provider_error: "The provider check failed. Check the model and provider availability.",
 };
 
-export function initialModelConfiguration(status: ModelStatus): ModelConfiguration {
-  const llm =
-    status.llm_provider === "bedrock" ? "bedrock" : status.llm_provider === "anthropic" ? "anthropic" : "openai";
-  const embedding =
-    status.embedding_provider === "bedrock"
-      ? "bedrock"
-      : status.embedding_provider === "compatible"
-        ? "compatible"
-        : status.embedding_provider === "gemini"
-          ? "gemini"
-          : "openai";
+const defaultModels: Record<LlmProvider, string> = {
+  openai: "gpt-6-luna",
+  anthropic: "claude-haiku-4-5",
+  bedrock: "",
+  local: "",
+};
+
+function llmConfiguration(provider: LlmProvider, status: ModelStatus): LlmConfiguration {
+  const current = status.llm_provider === provider;
   return {
-    llm: {
-      provider: llm,
-      model:
-        ["openai", "anthropic", "bedrock"].includes(status.llm_provider) && status.llm_model
-          ? status.llm_model
-          : llm === "anthropic"
-            ? "claude-haiku-4-5"
-            : "gpt-6-luna",
-      overrides: status.llm_overrides ?? {},
-      verification_models: status.verification_models ?? null,
-    },
+    provider,
+    model: current && status.llm_model ? status.llm_model : defaultModels[provider],
+    ...(provider === "local" ? { base_url: status.llm_base_url ?? "" } : {}),
+    overrides: current ? status.llm_overrides : {},
+    verification_models: (current && status.verification_models) || (provider === "local" ? [] : null),
+  };
+}
+
+function environmentLlm(status: ModelStatus) {
+  const active = (status.llm_source ?? status.source) === "environment";
+  const provider = active ? status.llm_provider : status.environment_llm_provider;
+  // A saved embedding-only configuration keeps following the environment across restarts.
+  if (provider === "local" || provider === "none" || (active && status.source === "dashboard")) {
+    return { provider, active };
+  }
+}
+
+export function initialModelConfiguration(status: ModelStatus): ModelConfiguration {
+  const provider = Object.hasOwn(defaultModels, status.llm_provider) ? (status.llm_provider as LlmProvider) : "openai";
+  const reported = status.embedding_provider;
+  const configured = isEmbeddingProvider(reported);
+  const embedding = configured ? reported : "openai";
+  return {
+    ...(environmentLlm(status)?.active ? {} : { llm: llmConfiguration(provider, status) }),
     embedding: {
       provider: embedding,
       model:
-        ["openai", "gemini", "compatible", "bedrock"].includes(status.embedding_provider) && status.embedding_model
+        configured && status.embedding_model
           ? status.embedding_model
           : embedding === "gemini"
             ? "gemini-embedding-001"
             : "text-embedding-3-large",
-      dimensions: ["openai", "gemini", "compatible", "bedrock"].includes(status.embedding_provider)
-        ? status.embedding_dimensions
-        : 3072,
+      dimensions: configured ? status.embedding_dimensions : 3072,
       ...(embedding === "compatible"
         ? { base_url: status.embedding_base_url ?? "", send_dimensions: status.embedding_send_dimensions ?? false }
         : {}),
@@ -91,6 +103,8 @@ export function ModelsForm({ status, onValidate, onSave }: Props) {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const embeddingLocked = Boolean(status.embedding_change_blocked);
+  const { llm } = configuration;
+  const environment = environmentLlm(status);
   const change = (next: ModelConfiguration) => {
     setConfiguration(next);
     setValidation(null);
@@ -159,35 +173,80 @@ export function ModelsForm({ status, onValidate, onSave }: Props) {
         <div className="grid gap-4 sm:grid-cols-2">
           <Select
             label="LLM provider"
-            value={configuration.llm.provider}
+            value={llm?.provider ?? "environment"}
             onSelect={(value) => {
-              const provider = value as LlmProvider;
-              change({
-                ...configuration,
-                llm: {
-                  ...configuration.llm,
-                  provider,
-                  model: provider === "bedrock" ? "" : provider === "anthropic" ? "claude-haiku-4-5" : "gpt-6-luna",
-                },
-              });
+              if (value === "environment") {
+                const { llm: _, ...rest } = configuration;
+                change(rest);
+              } else if (Object.hasOwn(defaultModels, value)) {
+                const next = llmConfiguration(value as LlmProvider, status);
+                // Keep hosted job choices between hosted providers. A local switch should
+                // never silently keep sending jobs to a hosted model.
+                if (llm && llm.provider !== "local" && next.provider !== "local") {
+                  next.overrides = llm.overrides;
+                  next.verification_models = llm.verification_models;
+                }
+                change({ ...configuration, llm: next });
+              }
             }}
           >
+            {environment && (
+              <Select.Item value="environment">
+                {environment.provider === "none" ? "No LLM" : environment.provider} (server environment)
+              </Select.Item>
+            )}
             <Select.Item value="openai">OpenAI</Select.Item>
             <Select.Item value="anthropic">Anthropic (Claude)</Select.Item>
             <Select.Item value="bedrock">Amazon Bedrock</Select.Item>
+            <Select.Item value="local">Local model server (no key)</Select.Item>
           </Select>
-          <TextField
-            label="LLM model"
-            required
-            value={configuration.llm.model}
-            onChange={(value) => change({ ...configuration, llm: { ...configuration.llm, model: value } })}
-          />
+          {llm ? (
+            <TextField
+              label="LLM model"
+              required
+              value={llm.model}
+              onChange={(model) => change({ ...configuration, llm: { ...llm, model } })}
+            />
+          ) : (
+            <p className="text-sm text-text-muted">
+              Test &amp; apply checks only the embedder and uses the server's startup LLM settings.
+              {environment?.provider === "none" &&
+                " Server-side fact extraction, summaries and generated answers are off. Embeddings and search still work."}
+              {environment?.provider === "none" &&
+                !environment.active &&
+                " Let the extraction queue drain before applying. Waiting captures will be stored without extracting facts."}
+              {environment?.active && status.llm_model && ` The current model is ${status.llm_model}.`}
+            </p>
+          )}
+          {llm?.provider === "local" && (
+            <div className="space-y-2 sm:col-span-2">
+              <TextField
+                label="LLM API base URL"
+                type="url"
+                required
+                placeholder="http://localhost:11434/v1"
+                value={llm.base_url ?? ""}
+                onChange={(base_url) => change({ ...configuration, llm: { ...llm, base_url } })}
+              />
+              <p className="text-sm text-text-muted">
+                Enter the API root as seen from the Loom server. Loom appends /chat/completions. A host outside loopback
+                needs a reason in LOOM_MODEL_ENDPOINT_INSECURE_ALLOWED. Ask AI keeps its own endpoint.
+              </p>
+            </div>
+          )}
+          {llm && environment?.provider === "none" && (
+            <p className="text-sm text-text-muted sm:col-span-2">
+              Unless LOOM_MEMORY_CONFLICT_RESOLVER_ENABLED is set or LOOM_CONFLICT_RESOLVER_MODEL names a fake model,
+              saving an LLM over the server's LOOM_LLM_PROVIDER=none also turns on conflict resolution. It runs on
+              LOOM_CONFLICT_RESOLVER_MODEL, which this form does not set, and needs that model's provider key.
+            </p>
+          )}
           <Select
             label="Embedding provider"
             disabled={embeddingLocked}
             value={configuration.embedding.provider}
-            onSelect={(value) => {
-              const provider = value as EmbeddingProvider;
+            onSelect={(provider) => {
+              if (!isEmbeddingProvider(provider)) return;
               change({
                 ...configuration,
                 embedding: {
@@ -199,8 +258,11 @@ export function ModelsForm({ status, onValidate, onSave }: Props) {
                         ? ""
                         : provider === "gemini"
                           ? "gemini-embedding-001"
-                          : "text-embedding-3-large",
-                  dimensions: provider === "bedrock" ? 1536 : 3072,
+                          : provider === "local"
+                            ? "local"
+                            : "text-embedding-3-large",
+                  // The server sets a local model's own width.
+                  dimensions: provider === "bedrock" ? 1536 : provider === "local" ? 384 : 3072,
                 },
               });
             }}
@@ -209,6 +271,7 @@ export function ModelsForm({ status, onValidate, onSave }: Props) {
             <Select.Item value="gemini">Google Gemini</Select.Item>
             <Select.Item value="compatible">Other (OpenAI-compatible API)</Select.Item>
             <Select.Item value="bedrock">Amazon Bedrock (Cohere Embed v4)</Select.Item>
+            <Select.Item value="local">Local model on this server (no key)</Select.Item>
           </Select>
           <TextField
             label="Embedding model"
@@ -255,9 +318,22 @@ export function ModelsForm({ status, onValidate, onSave }: Props) {
           </div>
         )}
         <p className="text-sm text-text-muted">
-          LLM and embedding models are configured separately. Bedrock uses the deployment's AWS credentials; no AWS
-          access keys are saved here. Other providers use API keys.
+          LLM and embedding models are configured separately. Bedrock uses the deployment's AWS credentials and local
+          models need no key; no AWS access keys are saved here. An OpenAI-compatible endpoint takes a key only if it
+          asks for one. Other providers use API keys.
         </p>
+        {configuration.embedding.provider === "local" && (
+          <p className="text-sm text-text-muted">
+            Enter local (bge-small, 384 dimensions), local:bge-base (768 dimensions, slower and larger), local:minilm
+            (384 dimensions), local:arctic-m-v2 (768 dimensions, multilingual, a 1.23 GB download and about 2.2 GB of
+            memory in each server process, up to 3.8 GB while it embeds long texts) or local:qwen3-0.6b (1024
+            dimensions, multilingual, a 1.12 GB download and about 2 GB of memory in each server process, up to 3.2 GB
+            while it embeds). The model runs on this server with no key. A check of another model loads one copy; once
+            applied, every server process loads its own, so set LOOM_WEB_WORKERS to the processes the server&apos;s
+            memory holds copies for. The image carries local; the first check of another model downloads it into
+            LOOM_LOCAL_EMBEDDING_MODEL_DIR, which must be writable.
+          </p>
+        )}
         {configuration.embedding.provider === "bedrock" && (
           <p className="text-sm text-text-muted">Cohere Embed v4 supports 256, 512, 1024 or 1536 dimensions.</p>
         )}
@@ -285,50 +361,60 @@ export function ModelsForm({ status, onValidate, onSave }: Props) {
               />
             ))}
         </div>
-        <details className="rounded-lg border border-border p-4">
-          <summary className="cursor-pointer font-medium">Advanced models per job</summary>
-          <p className="my-3 text-sm text-text-muted">
-            Leave overrides blank to use the main model. Optional tiers stay off unless configured. Cross-provider
-            overrides need that provider's key, or the deployment's AWS credentials for Bedrock.
-          </p>
-          <div className="grid gap-3 sm:grid-cols-2">
-            {(Object.entries(MODEL_JOBS) as [keyof typeof MODEL_JOBS, string][]).map(([job, label]) => (
+        {llm ? (
+          <details className="rounded-lg border border-border p-4">
+            <Summary className="font-medium">Advanced models per job</Summary>
+            <p className="my-3 text-sm text-text-muted">
+              Leave overrides blank to use the main model. Optional tiers stay off unless configured. Cross-provider
+              overrides need that provider's key, or the deployment's AWS credentials for Bedrock.
+            </p>
+            <div className="grid gap-3 sm:grid-cols-2">
+              {(Object.entries(MODEL_JOBS) as [keyof typeof MODEL_JOBS, string][]).map(([job, label]) => (
+                <TextField
+                  key={job}
+                  label={label}
+                  value={llm.overrides[job] ?? ""}
+                  onChange={(value) => {
+                    const overrides = { ...llm.overrides };
+                    if (value.trim()) overrides[job] = value;
+                    else delete overrides[job];
+                    change({ ...configuration, llm: { ...llm, overrides } });
+                  }}
+                />
+              ))}
               <TextField
-                key={job}
-                label={label}
-                value={configuration.llm.overrides[job] ?? ""}
-                onChange={(value) => {
-                  const overrides = { ...configuration.llm.overrides };
-                  if (value.trim()) overrides[job] = value;
-                  else delete overrides[job];
-                  change({ ...configuration, llm: { ...configuration.llm, overrides } });
-                }}
+                label={
+                  llm.provider === "local"
+                    ? "Verification models (comma-separated, blank turns verification off)"
+                    : "Verification models (comma-separated; blank uses main model)"
+                }
+                value={llm.verification_models?.join(", ") ?? ""}
+                onChange={(value) =>
+                  change({
+                    ...configuration,
+                    llm: {
+                      ...llm,
+                      verification_models: value.trim()
+                        ? value
+                            .split(",")
+                            .map((model) => model.trim())
+                            .filter(Boolean)
+                        : llm.provider === "local"
+                          ? []
+                          : null,
+                    },
+                  })
+                }
               />
-            ))}
-            <TextField
-              label="Verification models (comma-separated; blank uses main model)"
-              value={configuration.llm.verification_models?.join(", ") ?? ""}
-              onChange={(value) =>
-                change({
-                  ...configuration,
-                  llm: {
-                    ...configuration.llm,
-                    verification_models: value.trim()
-                      ? value
-                          .split(",")
-                          .map((model) => model.trim())
-                          .filter(Boolean)
-                      : null,
-                  },
-                })
-              }
-            />
-            {configuration.embedding.provider !== "compatible" && dimensionsField}
-          </div>
-        </details>
+              {!["compatible", "local"].includes(configuration.embedding.provider) && dimensionsField}
+            </div>
+          </details>
+        ) : (
+          !["compatible", "local"].includes(configuration.embedding.provider) && dimensionsField
+        )}
         <p className="text-sm text-text-muted">
-          Test &amp; apply makes small, billable model requests. Changing the embedding model requires rebuilding
-          existing indexes; rotating a key does not.
+          Hosted providers may charge for connection checks. Changing the embedding model requires rebuilding existing
+          indexes. Rotating a key leaves them in place.
         </p>
         <div className="flex justify-end">
           <Button type="primary" htmlType="submit" loading={busy}>

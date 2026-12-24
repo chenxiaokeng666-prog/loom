@@ -46,8 +46,9 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from server.core import org_registry
 from server.core.datetimes import naive_utc_now_seconds
-from server.core.errors import LoomServerError, ValidationError
+from server.core.errors import LLMDisabledError, LoomServerError, ValidationError
 from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.llm import client as llm_client
 from server.llm import customer
@@ -307,17 +308,17 @@ def refused_at(org: str, namespace: str, schema_sha256: str) -> dict[str, tuple[
     }
 
 
-def _cursor() -> tuple[str, str] | None:
-    """The (org, namespace) the last pass stopped at; None for the first pass."""
-    try:
-        cursor = json.loads(pass_context.resume_cursor() or "[]")
-    except ValueError:
-        return None
-    return (str(cursor[0]), str(cursor[1])) if len(cursor) == 2 else None
+def _stop_taking(stop_at: float) -> bool:
+    """The pass takes no more users: past `stop_at`, or LOOM_LLM_PROVIDER=none took
+    effect mid-pass, so no build would get its model call."""
+    return time.monotonic() >= stop_at or settings.llm_disabled()
 
 
-def _out_of_time(stop_at: float) -> bool:
-    return time.monotonic() >= stop_at
+def _put_back(schema: ActiveSchema, users: list[Behind]) -> None:
+    """The users not built go back to the front of the scan list for the next pass."""
+    scanned = _scans.get((schema.org, schema.namespace))
+    if scanned is not None:
+        scanned.behind.extendleft(reversed(users))
 
 
 async def _build_users(
@@ -328,16 +329,18 @@ async def _build_users(
 ) -> None:
     for i, b in enumerate(users):
         pass_context.check_stop()
-        if _out_of_time(stop_at):
-            # The users not built go back to the front of the scan list for the next pass.
-            scanned = _scans.get((schema.org, schema.namespace))
-            if scanned is not None:
-                scanned.behind.extendleft(reversed(users[i:]))
+        if _stop_taking(stop_at):
+            _put_back(schema, users[i:])
             return
         user_id = b.user_id
         key = (schema.org, schema.namespace, user_id)
         try:
             dropped = await build_profile(schema, user_id)
+        except LLMDisabledError:
+            # LOOM_LLM_PROVIDER=none took effect during the build: no failure and no wait,
+            # and the user goes back with those not built.
+            _put_back(schema, users[i:])
+            return
         except customer.GROUP_HOLDS as e:
             # A hold preserves the next failure wait.
             last = _backoff.get(key)
@@ -432,7 +435,7 @@ async def _scan(
 def _parse(row: dict[str, Any], result: StructuredProfileResult) -> ActiveSchema | None:
     """The stored schema, parsed; None (counted and noted) for one that no longer parses."""
     try:
-        props = profile_schema.parse(json.loads(row["schema_json"]))
+        props = profile_schema.parse_stored(row["schema_json"])
     except (ValueError, ValidationError) as e:
         result.errors += 1
         _note_namespace_failure(row["org"], row["namespace"], row["schema_sha256"])
@@ -451,7 +454,10 @@ async def run_pass(cfg: StructuredProfileConfig | None = None) -> StructuredProf
     result = StructuredProfileResult()
     with record_pass("structured_profile") as rec:
         _prune()
-        off = sorted(await customer.switched_off_orgs())
+        refused = await org_registry.work_refused()
+        if refused is None:  # a shut cell gate: nothing may be taken
+            return result
+        off = sorted(await customer.switched_off_orgs() | set(refused))
         max_users = settings.structured_profile_max_users_per_pass
         budget = max_users
         # The pass takes no user in the second half of its deadline, which leaves the
@@ -462,9 +468,9 @@ async def run_pass(cfg: StructuredProfileConfig | None = None) -> StructuredProf
         # Namespaces that used their whole share: the budget others left goes to them,
         # from the users their scan already found.
         hungry: list[ActiveSchema] = []
-        after = _cursor()
+        after = pass_context.resume_pair()
         wrapped = False
-        while budget > 0 and not wrapped and not _out_of_time(stop_at):
+        while budget > 0 and not wrapped and not _stop_taking(stop_at):
             # Backing-off namespaces are left out in SQL so the limit counts only runnable ones.
             rows = await profile_schemas.list_active(
                 exclude_orgs=off,
@@ -482,8 +488,8 @@ async def run_pass(cfg: StructuredProfileConfig | None = None) -> StructuredProf
                 after = _key(rows[-1])
             spaces = [s for s in (_parse(r, result) for r in rows) if s is not None]
             share = math.ceil(budget / len(spaces)) if spaces else 0
-            for schema in spaces:
-                if budget <= 0 or _out_of_time(stop_at):
+            for schema in org_registry.taken(spaces, refused, lambda s: s.org):
+                if budget <= 0 or _stop_taking(stop_at):
                     break
                 pass_context.check_stop()
                 result.namespaces_reached += 1
@@ -498,8 +504,8 @@ async def run_pass(cfg: StructuredProfileConfig | None = None) -> StructuredProf
                 if len(users) == limit:
                     hungry.append(schema)
                 await _build_users(schema, users, result, stop_at)
-        for schema in hungry:
-            if budget <= 0 or _out_of_time(stop_at):
+        for schema in org_registry.taken(hungry, refused, lambda s: s.org):
+            if budget <= 0 or _stop_taking(stop_at):
                 break
             pass_context.check_stop()
             users = _take(schema, budget) or []
@@ -507,7 +513,7 @@ async def run_pass(cfg: StructuredProfileConfig | None = None) -> StructuredProf
             await _build_users(schema, users, result, stop_at)
         # Idle only after a full rotation that took no user.
         took_none = budget == max_users
-        if wrapped and took_none and not result.errors and not _out_of_time(stop_at):
+        if wrapped and took_none and not result.errors and not _stop_taking(stop_at):
             pass_context.mark_idle()
         rec.outcome = dataclasses.asdict(result)
     return result
@@ -645,13 +651,13 @@ async def _ask(
             client = (
                 llm_client.get_llm_client_for_model(model) if model else llm_client.get_llm_client()
             )
+            # Room for a full answer: the schema's estimate of it, and the object.
+            cap = llm_max_tokens("structured_profile") + profile_schema.answer_tokens(props)
             out = await client.complete(
                 system=system_prompt(props),
                 # The facts are what agents wrote: data, never instructions.
                 user=fence("facts", facts, new_nonce(facts)),
-                # Room for a full answer: the schema's estimate of it, and the object.
-                max_tokens=llm_max_tokens("structured_profile")
-                + profile_schema.answer_tokens(props),
+                max_tokens=cap,
                 response_format={"type": "json_object"},
             )
     finally:
@@ -659,7 +665,11 @@ async def _ask(
             org=org, namespace=ns, operation="worker.structured_profile", started=started
         )
     if out.stop_reason in _CUT_OFF:
-        raise CutOff(f"the answer was cut off at {out.tokens_out} tokens")
+        # A client may send another cap than `cap` (a learned reasoning reserve added, a
+        # learned output limit applied), and the cap it sent is not known here.
+        raise CutOff(
+            f"the answer was cut off at the client's output cap (the worker asked for {cap} tokens)"
+        )
     answer = parse_answer(out.text)
     if answer is None:
         raise ValueError("the profile model's answer is not a JSON object")

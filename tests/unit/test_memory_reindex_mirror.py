@@ -8,7 +8,7 @@ drop its attestation, a default `invalid_at` would un-retire it."""
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -19,8 +19,10 @@ from server.memory import store as mr
 
 
 class _CH:
-    def __init__(self, rows: list[dict[str, Any]]) -> None:
+    def __init__(self, rows: list[dict[str, Any]], documents: list[dict[str, Any]] = ()) -> None:
         self.rows = rows
+        # What the walk's second part reads: vectors whose excerpt holds an escape.
+        self.documents = list(documents)
         self.sql: list[str] = []
         self.params: list[dict[str, Any]] = []
         self.inserted: list[tuple[str, list[dict[str, Any]]]] = []
@@ -50,6 +52,12 @@ class _CH:
             ]
         if "max(version) AS ev" in sql:
             return []  # no embedding row of the key yet
+        if "OFFSET {last:UInt32}" in sql:  # the end of the second part's window
+            return []  # a namespace smaller than a window
+        if "AS stored_excerpt" in sql:  # the walk's second part
+            return self.documents
+        if "AS created_at_s" in sql:  # the reindex page read
+            return [{**r, "created_at_s": int(_at(r).timestamp())} for r in self.rows]
         return self.rows
 
     async def insert(self, table: str, rows: list[dict[str, Any]], settings: Any = None) -> None:
@@ -57,6 +65,10 @@ class _CH:
 
     async def execute(self, sql: str, params: dict[str, Any] | None = None) -> None:
         self.sql.append(sql)  # the late-row BM25 statements
+
+
+def _at(r: dict[str, Any]) -> datetime:
+    return r["created_at"].replace(tzinfo=UTC)
 
 
 class _Embedder:
@@ -98,6 +110,9 @@ def _memory_mirror_row() -> dict[str, Any]:
         "source_class": "extracted",
         "invalid_at": t,
         "verified": 1,
+        # A reindex may not widen who reads a row: its copy keeps the row's label columns.
+        "label_set_id": 2**63 + 5,
+        "reach_removed": ["hr#3:declassified"],
         "created_at": t,
         "version": 5,
     }
@@ -170,15 +185,27 @@ def test_the_read_skips_high_sensitivity_rows_and_current_keys_unless_forced(
     ch = _CH([])
     _run(monkeypatch, ch)
     _run(monkeypatch, ch, force=True)
-    plain, forced = ch.sql
+    plain, plain_window, plain_escaped, forced, forced_window, forced_escaped = ch.sql
     for sql in (plain, forced):
         assert "m.sensitivity != 'high'" in sql
         assert "m.memory_type NOT IN {unsearchable:Array(String)}" in sql
         assert "LIMIT {lim:UInt32}" in sql
-    assert "m.memory_key NOT IN" in plain and "embedding_model = {model:String}" in plain
-    assert "m.memory_key NOT IN" not in forced
+    # By the whole identity: one key is often written per user.
+    assert "(m.agent, m.user_id, m.session_id, m.memory_key) NOT IN" in plain
+    assert "embedding_model = {model:String}" in plain
+    assert "AND embedding_dim > 0" in plain  # a stub, waiting or marked failed, has no vector
+    assert "m.memory_key) NOT IN" not in forced
     assert ch.params[0]["model"] == "fake-model" and ch.params[0]["lim"] == 200
     assert ch.params[0]["unsearchable"] == ["episodic", "profile"]
+    # A page short of the limit goes on to the vectors whose excerpt holds an escape: a
+    # forced walk read every memory already, and reads the shared copies' alone.
+    # A call reads the excerpts of one window of vectors, found from the key columns alone.
+    for sql in (plain_window, forced_window):
+        assert "FINAL" not in sql and "content_excerpt" not in sql
+    for sql in (plain_escaped, forced_escaped):
+        assert "match(content_excerpt, {escaped:String})" in sql and "AND embedding_dim > 0" in sql
+    assert ch.params[1]["last"] == ch.params[4]["last"] > 0
+    assert ch.params[2]["scopes"] == ["private", "shared"] and ch.params[5]["scopes"] == ["shared"]
     assert ch.inserted == []
 
 

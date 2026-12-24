@@ -138,6 +138,11 @@ def prepare(monkeypatch, transport):
         request_work._current.get().admitted = ("org-a", "team-a")
         return target
 
+    async def admitted_over_http(op, response, call, payload):
+        # As `http._authorize` fills them.
+        call.identity.update(org=target.org, namespace=target.register_namespace)
+        return await admitted()
+
     async def traffic(*args, **kwargs):
         return "interactive", "default"
 
@@ -156,7 +161,7 @@ def prepare(monkeypatch, transport):
     monkeypatch.setattr("server.observability.capture_consent.resolve", consent)
     monkeypatch.setattr("server.observability.otel.set_loom_attributes", lambda **kwargs: None)
     monkeypatch.setattr(http, "_extract_auth", AsyncMock(return_value=auth))
-    monkeypatch.setattr(http, "_authorize", admitted)
+    monkeypatch.setattr(http, "_authorize", admitted_over_http)
     monkeypatch.setattr(http, "post_handler_rows", post)
     monkeypatch.setattr(post_rows, "post_handler_rows", post)
     monkeypatch.setattr(mcp_call, "_caller_defaults", none)
@@ -218,7 +223,7 @@ def prepare(monkeypatch, transport):
     return world
 
 
-def assert_row(world, transport, *, success=False, joined=False):
+def assert_row(world, transport, *, joined=False):
     assert len(world.rows) == 1 and world.client.insert.await_count == 1
     assert world.queued == world.held == []
     row = world.rows[0]
@@ -233,8 +238,8 @@ def assert_row(world, transport, *, success=False, joined=False):
     assert row["subject"] == "verified-reader" and row["run_id"] == "explicit-run"
     assert row["operation"] == "memory.get" and row["transport"] == transport
     assert row["request_id"] and row["latency_ms"] >= 0
-    assert row["success"] is success
-    assert row["error_code"] == ("" if success else "REQUEST_INTERRUPTED")
+    assert row["success"] is False
+    assert row["error_code"] == "REQUEST_INTERRUPTED"
     assert row["upstream_cost_usd"] == world.accumulator.cost_usd == (0.375 if joined else 0.125)
     assert (
         row["embedding_tokens"],
@@ -243,8 +248,7 @@ def assert_row(world, transport, *, success=False, joined=False):
         row["llm_calls"],
     ) == (13, 17, 19, 3 if joined else 2)
     assert row["model"] == "fake-echo-1"
-    assert "private query nonce" not in json.dumps(
-        row
-    ) and "private answer nonce" not in json.dumps(row)
-    if not success:
-        assert "error" not in row["args"] and "error_class" not in row["args"]
+    # `cost_by_model` carries its costs as the Decimals the driver writes.
+    said = json.dumps(row, default=str)
+    assert "private query nonce" not in said and "private answer nonce" not in said
+    assert "error" not in row["args"] and "error_class" not in row["args"]

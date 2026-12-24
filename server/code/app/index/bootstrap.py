@@ -19,6 +19,7 @@ carries an ETA while indexing and the coverage while embedding.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import glob
 import json
 import logging
@@ -27,6 +28,7 @@ import os
 import shutil
 import stat
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -37,13 +39,18 @@ from server.code.app.index.mirror_locks import (
     partial_temp_dir,
 )
 from server.code.app.index.repo_modes import PRIVATE_DIR_MODE, repo_dir_mode, set_repo_dir_mode
+from server.code.domain.index.repos import INDEXED_ELSEWHERE, externally_indexed, token_refusal
 from server.code.domain.index.state import (
     CLONE_TIMED_OUT,
+    REMOTE_KEY,
     SANDBOX_REQUIRED_REFUSAL,
     STAGE_KEY,
+    stage_stamp_key,
 )
 from server.core.background import gather_or_cancel
-from server.core.errors import error_kind
+from server.core.ch import sequential_reads
+from server.core.errors import EgressRefused, error_kind
+from server.core.ttl_cache import TtlCache
 from server.llm import customer
 from server.settings import settings
 
@@ -121,6 +128,70 @@ def bootstrap_embedder() -> Any | None:
     return embedder
 
 
+async def _tree_in_scope(cfg: Any, sha: str) -> dict[str, str]:
+    """path -> blob of the files of `cfg`'s entry at `sha` that its rules take."""
+    from server.code.app.index import gitrepo
+    from server.code.app.index.denylist import scope_at
+
+    scope = await scope_at(cfg, sha)
+    return {p: b for p, b in (await gitrepo.ls_tree_blobs(cfg.git_dir, sha)).items() if scope(p)}
+
+
+# not a setting: the share of a pass's remaining time the choice of a vector source may take
+_REUSE_SOURCE_SHARE = 0.25
+
+
+async def reuse_source(
+    cfg: Any, repo: Any, head: str, *, embedder: Any, stop_after: float | None = None
+) -> str:
+    """The namespace a first index takes vectors from: the indexed sibling (same repository,
+    its mirror and commit on this worker, no stricter than the branch) whose tree differs from
+    `head` in the fewest files, else `cfg.embed_reuse_from`: on a tie, with no sibling, on any
+    error, or without an `embedder`, when `ingest_file` reuses no vector. A vector is reused
+    only for the same text under the same model, so the source changes the cost of the index
+    and never its rows. With `stop_after` (a monotonic instant) the choice takes at most
+    `_REUSE_SOURCE_SHARE` of the time left, then gives up: every pass keeps time for its
+    files."""
+    from server.code.app.index import gitrepo
+    from server.code.domain.index.repos import repo_members
+
+    if embedder is None:
+        return str(cfg.embed_reuse_from)
+    now = time.monotonic()
+    share = None if stop_after is None else max(0.0, stop_after - now) * _REUSE_SOURCE_SHARE
+    try:
+        async with asyncio.timeout(share):
+            wanted = await _tree_in_scope(cfg, head)
+            found: list[tuple[int, str]] = []
+            for c in repo_members(cfg.org, cfg.repo):
+                if share is not None and time.monotonic() >= now + share:
+                    raise TimeoutError("the comparison of the siblings took its share of the pass")
+                if (
+                    c.namespace == cfg.namespace
+                    or externally_indexed(c)
+                    or (c.classification == "restricted" and cfg.classification != "restricted")
+                ):
+                    continue
+                at = str(await repo.get_state(c.org, c.namespace, "git_head") or "")
+                if not at or not await asyncio.to_thread(os.path.isdir, c.git_dir):
+                    continue
+                if not await gitrepo.has_commit(c.git_dir, at):
+                    continue
+                held = await _tree_in_scope(c, at)
+                differ = sum(1 for p in wanted.keys() | held.keys() if wanted.get(p) != held.get(p))
+                found.append((differ, c.namespace))
+    except Exception as e:  # noqa: BLE001 — a choice of the source never stops the index
+        logger.warning("bootstrap: %s: no nearest sibling: %s", cfg.label, e)
+        return str(cfg.embed_reuse_from)
+    found.sort()
+    if not found or (len(found) > 1 and found[0][0] == found[1][0]):
+        return str(cfg.embed_reuse_from)
+    logger.info(
+        "bootstrap: %s takes vectors from %s, %d files differ", cfg.label, found[0][1], found[0][0]
+    )
+    return found[0][1]
+
+
 async def set_stage(repo: Any, org: str, ns: str, stage: str, **detail: Any) -> None:
     await repo.set_state(org, ns, STAGE_KEY, stage, detail=json.dumps(detail) if detail else "")
 
@@ -146,22 +217,51 @@ def restrict_dir(path: str) -> None:
     change."""
     if not path:
         return
-    try:
-        st = os.stat(path)
+    with _chmod_failures(path):
+        st = os.lstat(Path(path))
+        if not stat.S_ISDIR(st.st_mode):
+            return
         mode, want = stat.S_IMODE(st.st_mode), repo_dir_mode(st.st_gid)
         # A private directory only needs fixing when its group or others can use it; a
         # setgid bit or owner bits alone give nobody anything.
         if mode != want and (want != PRIVATE_DIR_MODE or mode & 0o077):
-            os.chmod(path, want)
-            # Taking access away is worth a warning. Adding the group's bits is not, and
-            # an older build sharing the root undoes it every round.
-            log = logger.warning if mode & ~want & 0o077 else logger.debug
-            log(
-                "bootstrap: %s set to mode %04o from %04o (the entry is restricted)",
-                path,
-                want,
-                mode,
-            )
+            applied = set_repo_dir_mode(path)
+            _log_restricted(path, mode, applied)
+
+
+def restrict_entry(cfg: Any) -> None:
+    """`repo_dir_mode` on the entry's bare mirror and on every compiler tier's checkout
+    (`checkout_for` each tier producer); 0700 on its Go module cache entry, which a Go
+    pass made world-readable before it set its entries to 0700. Sync: callers run it in
+    a thread."""
+    from server.code.app.index.tier_caches import entry_dir
+    from server.code.domain.index.compiler_tiers import TIER_PRODUCERS
+    from server.code.domain.index.repos import checkout_for
+
+    restrict_dir(cfg.git_dir)
+    if cfg.scip_checkout_dir or settings.code_scip_checkout_dir:
+        for producer in TIER_PRODUCERS:
+            restrict_dir(checkout_for(cfg, producer))
+    _restrict_cache_entry(entry_dir(settings.code_scip_go_modcache, cfg))
+
+
+def _restrict_cache_entry(entry: Path) -> None:
+    """`tier_caches.make_private` on a compiler tier's cache entry: 0700, the mode the
+    tier sets on every pass, never `repo_dir_mode`, whose 2770 in the shared group the
+    next pass would take back, and never through a link."""
+    from server.code.app.index.tier_caches import make_private
+
+    with _chmod_failures(str(entry)):
+        if (mode := make_private(entry)) is not None:
+            _log_restricted(str(entry), mode, PRIVATE_DIR_MODE)
+
+
+@contextlib.contextmanager
+def _chmod_failures(path: str) -> Iterator[None]:
+    """A mode change of `path` whose failure is logged once per path (the check runs
+    every round) and not raised; a missing path is a host that does not hold it."""
+    try:
+        yield
     except FileNotFoundError:
         return
     except OSError as e:
@@ -170,16 +270,11 @@ def restrict_dir(path: str) -> None:
             logger.warning("bootstrap: could not change the mode of %s: %s", path, e)
 
 
-def restrict_entry(cfg: Any) -> None:
-    """`repo_dir_mode` on the entry's bare mirror and on every compiler-tier checkout it may
-    have (`checkout_for` each producer). Sync: callers run it in a thread."""
-    from server.code.app.index.producer_inference import PRODUCERS
-    from server.code.domain.index.repos import checkout_for
-
-    restrict_dir(cfg.git_dir)
-    if cfg.scip_checkout_dir or settings.code_scip_checkout_dir:
-        for producer in PRODUCERS:
-            restrict_dir(checkout_for(cfg, producer))
+def _log_restricted(path: str, mode: int, want: int) -> None:
+    # Taking access away is worth a warning. Adding the group's bits is not, and an
+    # older build sharing the root undoes it every round.
+    log = logger.warning if mode & ~want & 0o077 else logger.debug
+    log("bootstrap: %s set to mode %04o from %04o (the entry is restricted)", path, want, mode)
 
 
 async def restrict_if_restricted(cfg: Any) -> None:
@@ -211,24 +306,43 @@ async def staged_clone(cfg: Any, repo: Any) -> str:
     """The leader's clone: `clone_and_pin`, '' on success, else why not. An entry not
     indexed yet shows `cloning` then `error` on its card; an indexed one keeps its
     stage (the mirror is a cache: a new host clones it again), and the path is logged
-    so a mistyped operator git_dir is not a silent multi-GB clone."""
+    so a mistyped operator git_dir is not a silent multi-GB clone. A remote no job
+    starts for (`sandbox.unread_remote_refusal`) is answered with that fixed reason
+    first: nothing is logged or staged with the remote, and nothing starts."""
+    from server.code.app.index.gitrepo import (
+        is_local_remote,
+        job_remote,
+        remote_access,
+        shown_remote,
+    )
+    from server.code.app.index.sandbox import unread_remote_refusal
+
     indexed = bool(str(await repo.get_state(cfg.org, cfg.namespace, "git_head") or ""))
+    remote = job_remote(cfg.git_remote)
+    # A path on this host names no network remote, and its access looks at the disk
+    # (`gitrepo.job_access`): the check is asked of a network remote alone, which is
+    # the remote of no entry added by path.
+    if not is_local_remote(remote) and (
+        refused := unread_remote_refusal(remote_access(remote, by_path=False))
+    ):
+        if not indexed:
+            await set_stage(repo, cfg.org, cfg.namespace, "error", reason=refused)
+        return refused  # logged by the mirror job
     if indexed or cfg.source != "registry":
         logger.warning(
-            "bootstrap: %s has no mirror at %s (cwd %s); cloning %s there",
+            "bootstrap: %s has no mirror at %s (cwd %s); cloning there",
             cfg.label,
             cfg.git_dir,
             Path.cwd(),
-            cfg.git_remote,
         )
     if not indexed:
-        await set_stage(repo, cfg.org, cfg.namespace, "cloning", remote=cfg.git_remote)
+        await set_stage(repo, cfg.org, cfg.namespace, "cloning", remote=shown_remote(cfg))
     reason = await clone_and_pin(cfg)
     if reason:
         if not indexed:
             await set_stage(repo, cfg.org, cfg.namespace, "error", reason=reason)
         return reason  # logged by the mirror job
-    await repo.set_state(cfg.org, cfg.namespace, "repo_remote", cfg.git_remote)
+    await repo.set_state(cfg.org, cfg.namespace, REMOTE_KEY, shown_remote(cfg))
     await repo.set_state(cfg.org, cfg.namespace, "repo_branch", cfg.git_branch)
     logger.info("bootstrap: cloned %s -> %s", cfg.git_remote, cfg.git_dir)
     return ""
@@ -253,13 +367,29 @@ async def clone_mirror(cfg: Any, *, pin: bool = False) -> str:
     """Clone `cfg`'s remote into its bare mirror; '' on success (or when another
     clone got there first), else why not. The processes of one host share the
     mirror directory, so one clones while the others wait on its lock file. With
-    `pin`, a clone this call made then pins the ledger merges it lacks."""
+    `pin`, a clone this call made then pins the ledger merges it lacks. An entry
+    another Loom instance indexes is not cloned, nor one whose stored token has not opened
+    (`repos.token_refusal`): no lock is taken and no directory made."""
     from server.code.app.index.git_proxy import GitProxyRefused, refused_by_proxy
-    from server.code.app.index.gitrepo import auth_env, remote_access, upload_pack_args
+    from server.code.app.index.gitrepo import (
+        PATH_NOT_MOUNTED,
+        PathNotMounted,
+        auth_env,
+        is_path_entry,
+        job_access,
+        job_remote,
+        upload_pack_args,
+    )
     from server.code.app.index.sandbox import SandboxRequiredError, run_job
 
+    if externally_indexed(cfg):
+        return INDEXED_ELSEWHERE
+    if reason := token_refusal(cfg):
+        return reason
     git_dir = cfg.git_dir
-    tmp = partial_temp_dir(git_dir)
+    # Absolute: the macOS sandbox runs the job in its scratch directory, where a relative
+    # target would receive the clone and leave `tmp` empty.
+    tmp = await asyncio.to_thread(os.path.abspath, partial_temp_dir(git_dir))
     lock = -1
     try:
         lock = await lock_file(f"{git_dir}.clone-lock")
@@ -275,16 +405,18 @@ async def clone_mirror(cfg: Any, *, pin: bool = False) -> str:
         await asyncio.to_thread(os.makedirs, tmp, PRIVATE_DIR_MODE)
         await asyncio.to_thread(set_repo_dir_mode, tmp)
         # The clone runs as a repository job: the empty target its one writable path.
+        remote = job_remote(cfg.git_remote)
+        access = await job_access(remote, cfg.git_proxy_identity, by_path=is_path_entry(cfg))
         done = await run_job(
             ["git", "clone", "-c", "gc.auto=0", "-c", "maintenance.auto=false"]
             # `--no-local`: a clone from a local path copies its loose objects as they
             # are, and a checkout shares only the mirror's packs.
-            + ["--bare", "--quiet", "--no-local", *upload_pack_args(cfg.git_remote)]
-            + [cfg.git_remote, tmp],
-            env=auth_env(cfg.github_token, cfg.git_remote),
+            + ["--bare", "--quiet", "--no-local", *upload_pack_args(remote)]
+            + ["--", remote, tmp],
+            env=auth_env(cfg.github_token, remote),
             timeout_s=settings.code_bootstrap_clone_timeout_s,
             writable=[Path(tmp)],
-            **remote_access(cfg.git_remote, cfg.git_proxy_identity),
+            **access,
         )
         if done.returncode != 0:
             # The reason reaches `/v1/health?include=mirrors` without a token: git's
@@ -308,8 +440,12 @@ async def clone_mirror(cfg: Any, *, pin: bool = False) -> str:
         return CLONE_TIMED_OUT
     except SandboxRequiredError:
         return SANDBOX_REQUIRED_REFUSAL
+    except EgressRefused as e:
+        return e.message  # a fixed sentence: it names no host and no part of the remote
     except GitProxyRefused as e:
         return e.reason  # a fixed sentence: it names settings, no path and no remote
+    except PathNotMounted:
+        return PATH_NOT_MOUNTED  # a fixed sentence: it holds no path
     except OSError as e:
         # The reason reaches `code.repos` and `/v1/health?include=mirrors`: the kind; the
         # mirror's path is logged.
@@ -322,9 +458,15 @@ async def clone_mirror(cfg: Any, *, pin: bool = False) -> str:
 
 
 async def fetch_mirror(cfg: Any) -> str:
-    """Bring `cfg`'s mirror up to its remote branch; '' on success, else why not."""
+    """Bring `cfg`'s mirror up to its remote branch; '' on success, else why not. An
+    entry another Loom instance indexes is not fetched, nor one whose stored token has not
+    opened (`repos.token_refusal`)."""
     from server.code.app.index import gitrepo
 
+    if externally_indexed(cfg):
+        return INDEXED_ELSEWHERE
+    if reason := token_refusal(cfg):
+        return reason
     try:
         async with fetch_lock(cfg.git_dir):
             await gitrepo.fetch(
@@ -333,7 +475,10 @@ async def fetch_mirror(cfg: Any) -> str:
                 cfg.git_branch,
                 token=cfg.github_token,
                 proxy_identity=cfg.git_proxy_identity,
+                by_path=gitrepo.is_path_entry(cfg),
             )
+    except gitrepo.PathNotMounted:
+        return gitrepo.PATH_NOT_MOUNTED
     except gitrepo.GitError as e:
         # As for a clone: git's message is logged, the reason is fixed.
         logger.warning("mirror fetch failed: %s", e)
@@ -389,11 +534,13 @@ async def _pin_ledger_merges(cfg: Any) -> None:
 # success not for `code_bootstrap_mirror_refresh_s`.
 _MIRROR_JOBS: dict[tuple[str, str], tuple[asyncio.Task[str], float]] = {}
 # Indexed heads a mirror is known to hold (checked once).
-_HAVE: set[tuple[str, str]] = set()
+_HAVE: TtlCache[tuple[str, str], bool] = TtlCache(math.inf, name="code.mirror_heads", maxsize=1024)
 # (git_dir, sha) a mirror lacks → (no fetch for it before, fetches made for it). A
 # sha no fetch brings waits `code_bootstrap_mirror_retry_s`, doubled per fetch up to
-# `code_bootstrap_backoff_max_s`.
-_FOREIGN: dict[tuple[str, str], tuple[float, int]] = {}
+# `code_bootstrap_backoff_max_s`. A sha the cap drops starts its wait over.
+_FOREIGN: TtlCache[tuple[str, str], tuple[float, int]] = TtlCache(
+    math.inf, name="code.foreign_commits", maxsize=1024
+)
 
 
 async def _logged(name: str, run: Any, cfg: Any) -> str:
@@ -474,12 +621,13 @@ async def mirror_job(name: str, run: Any, cfg: Any, wait_s: float) -> bool:
 
 def network_refusal(cfg: Any) -> str:
     """Why this host must not clone or fetch `cfg` for a read, '' when it may: the
-    ingest pass's rule (`compiler_tier.unsandboxed_skip` for a `git_only` caller), so
-    a self-registered remote is reached by a plain process without the egress proxy
-    only where LOOM_CODE_SELF_SERVICE_GIT_UNSANDBOXED says so."""
+    ingest pass's rules (a stored token that has not opened, `repos.token_refusal`, and
+    `compiler_tier.unsandboxed_skip` for a `git_only` caller), so a self-registered
+    remote is reached by a plain process without the egress proxy only where
+    LOOM_CODE_SELF_SERVICE_GIT_UNSANDBOXED says so."""
     from server.code.app.index.compiler_tier import unsandboxed_skip
 
-    return unsandboxed_skip(cfg, "history_read", git_only=True)
+    return token_refusal(cfg) or unsandboxed_skip(cfg, "history_read", git_only=True)
 
 
 async def mirror_ready(
@@ -529,29 +677,22 @@ async def holds(cfg: Any, want: str, *, fetchable: Any = None) -> bool:
         running = _current_job(("fetch", cfg.git_dir))
         if not cfg.git_remote or (running is not None and not running.done()):
             return False  # nothing to fetch from, or a fetch is under way
-        if len(_FOREIGN) > 1024:
-            _FOREIGN.clear()
         if not fetches_into(cfg) or (fetchable is not None and not await fetchable()):
-            _FOREIGN[key] = (now + settings.code_bootstrap_mirror_retry_s, 0)
+            _FOREIGN.put(key, (now + settings.code_bootstrap_mirror_retry_s, 0))
             return False
         if tries and not until:
             # The fetch made for it ended without it (the remote lost it): back off.
-            _FOREIGN[key] = (
-                now
-                + min(
-                    settings.code_bootstrap_mirror_retry_s * 2 ** (tries - 1),
-                    settings.code_bootstrap_backoff_max_s,
-                ),
-                tries,
+            wait = min(
+                settings.code_bootstrap_mirror_retry_s * 2 ** (tries - 1),
+                settings.code_bootstrap_backoff_max_s,
             )
+            _FOREIGN.put(key, (now + wait, tries))
             return False
-        _FOREIGN[key] = (0.0, tries + 1)
+        _FOREIGN.put(key, (0.0, tries + 1))
         await mirror_job("fetch", fetch_mirror, cfg, 0)
         return False
     _FOREIGN.pop(key, None)
-    if len(_HAVE) > 1024:
-        _HAVE.clear()
-    _HAVE.add(key)
+    _HAVE.put(key, True)
     return True
 
 
@@ -589,6 +730,7 @@ async def index_slice(
 
     model_name = get_embedder().model_name
     embedder = bootstrap_embedder()
+    reuse_from = await reuse_source(cfg, repo, head, embedder=embedder, stop_after=stop_after)
     denylist = await load_denylist(cfg, head, gitrepo.show_file)
     sem = asyncio.Semaphore(4)
     counters = {"files": 0, "errors": 0, "embedded": 0, "embed_stubs": 0}
@@ -623,7 +765,7 @@ async def index_slice(
                     commit_sha=head,
                     embedding_model=model_name,
                     embedder=embedder,
-                    embed_reuse_from=cfg.embed_reuse_from,
+                    embed_reuse_from=reuse_from,
                     max_chunk_chars=settings.code_chunk_max_chars,
                     denylist=denylist,
                     parsed=reads.parsed.get(path),
@@ -796,7 +938,7 @@ async def record_backfill_stamps(repo: Any, org: str, ns: str) -> None:
         await repo.set_state(
             org,
             ns,
-            f"extractor_stamp_{s}",
+            stage_stamp_key(s),
             current[s],
             detail=json.dumps({"at": now, "from": "", "backfill": True}),
         )
@@ -822,7 +964,11 @@ async def _finish(repo: Any, org: str, ns: str, head: str, total: int) -> str:
 
 
 async def _write_embed_stage(repo: Any, org: str, ns: str, **detail: Any) -> str:
-    embeddable, embedded = await repo.chunk_embed_coverage(org, ns)
+    """The stage the vector coverage gives, `ready` or `embedding`, written. The coverage is
+    read with sequential consistency: a replica that has not seen the writes of the last
+    slice or backfill shows no chunks, which would count as full coverage."""
+    with sequential_reads():
+        embeddable, embedded = await repo.chunk_embed_coverage(org, ns)
     coverage = embedding_coverage(embeddable, embedded)
     reached = "ready" if is_searchable(coverage) else "embedding"
     await set_stage(
@@ -838,11 +984,40 @@ async def _write_embed_stage(repo: Any, org: str, ns: str, **detail: Any) -> str
     return reached
 
 
+async def enter_embedding(repo: Any, org: str, ns: str, *, configured: bool = False) -> bool:
+    """A full backfill has ended its index phase: an entry still `queued` is `embedding`
+    from here, and so is a `configured` entry still `cloning`: the backfill indexed it
+    from its own checkout, so no worker pass clones it or moves it on, while the worker
+    clones and builds a registry entry itself and owns its `cloning` stage. Written BEFORE
+    the first watermark, so a run that ends after the watermark leaves a stage
+    `maybe_finish_embedding` finishes for a registry entry, and a rerun of the full
+    backfill settles for a configured one; a `queued` entry with a watermark and no such write
+    is what an older build's `--limit` sample leaves, and no pass may certify it. Any other
+    stage is left to its writer. Returns whether the entry is `embedding` now, moved here
+    or already there.
+
+    The stage is read with sequential consistency: a replica that has not seen the
+    `queued` row of a new entry yet answers with no stage, the run would then write the
+    watermark over it, and no pass moves a `queued` entry that has a watermark."""
+    with sequential_reads():
+        stage = await repo.get_state(org, ns, STAGE_KEY)
+    if stage == "queued" or (configured and stage == "cloning"):
+        await set_stage(repo, org, ns, "embedding")
+        return True
+    return bool(stage == "embedding")
+
+
+async def settle_embedding_stage(repo: Any, org: str, ns: str) -> str:
+    """The stage a full backfill ends on once its watermark is written: `ready` or
+    `embedding`, from the vector coverage."""
+    return await _write_embed_stage(repo, org, ns)
+
+
 async def maybe_finish_embedding(cfg: Any, repo: Any) -> str:
     """Called by the ingest pass for a self-service entry whose first index is
     built: while the stage is `embedding`, re-read the coverage and either
-    move to `ready` or refresh the percentage the card shows. Returns the
-    stage after the call ("" when the entry is not in that stage)."""
+    move to `ready` or refresh the percentage the card shows. Returns the stage
+    after the call ("" when the entry is not in that stage)."""
     stage = await repo.get_state(cfg.org, cfg.namespace, STAGE_KEY)
     if stage != "embedding":
         return ""

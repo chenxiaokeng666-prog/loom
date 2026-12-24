@@ -9,15 +9,23 @@ from __future__ import annotations
 
 import functools
 import logging
-import re
 import time
 from collections.abc import Callable
 from datetime import UTC
 from typing import Any
 
-from server.core.naming import not_reserved_sql
+from server.core import pg
+from server.core.ch_errors import error_code
+from server.core.datetimes import parse_iso_aware
+from server.core.event_source import ALL_EVENTS
+from server.core.leg_work import SEARCH_LEGS
+from server.core.naming import mirror_name_sql, not_reserved_sql
+from server.core.schema.preflight import CLUSTER_DOESNT_EXIST
+from server.observability import integrity_census
+from server.observability.budget import SPEND_MARK_SQL
 from server.observability.otel_probe_client import _probe_client
 from server.observability.state_inputs import state_inputs
+from server.observability.store import request_health
 from server.settings import settings
 from server.workers import leader as _leader
 
@@ -29,9 +37,9 @@ def _probe_state() -> dict[str, Any]:
 
     Deliberately a single query rather than one per gauge: the metric reader
     exports every 3s, and the caller wraps this in a 30s TTL cache, so the
-    steady-state cost is two queries a minute regardless of gauge count. The
-    whole-table readings (`_probe_invariants`) ride along from their own
-    hourly cache.
+    steady-state cost is two queries a minute regardless of gauge count. No
+    statement here reads a table's rows. On the lease holder the integrity
+    census (`_probe_invariants_cached`) rides along on its own clocks.
 
     `loom.*` here, unlike the rest of this module, which writes to `default`.
     """
@@ -39,8 +47,11 @@ def _probe_state() -> dict[str, Any]:
     row = client.query(
         """
         SELECT
-            (SELECT count() FROM loom.memory_embeddings
-             WHERE embedding_dim > 0 AND tombstoned_at IS NULL) AS vectors_total,
+            -- The vector table's rows as a scan reads them, unmerged versions and
+            -- tombstoned rows included, from the parts' metadata: no table row is read.
+            (SELECT sumIf(rows, NOT startsWith(name, 'patch')) FROM system.parts
+             WHERE database = {loom_db:String} AND table = 'memory_embeddings' AND active)
+                AS vectors_stored_rows,
             -- Active patch parts on the vector table. One is enough to
             -- switch the fact leg's codes-first lazy read off (upstream
             -- ClickHouse #119885); the read-side gate follows the same
@@ -55,6 +66,15 @@ def _probe_state() -> dict[str, Any]:
             (SELECT if(count() = 0, 0,
                        greatest(dateDiff('hour', max(window_end), now()), 0))
              FROM loom.audit_checkpoints) AS audit_checkpoint_lag_windows,
+            -- The start (epoch seconds) of the oldest audit window the verifier has yet
+            -- to verify, from its newest progress row: the least of its watermark, its
+            -- first pending window and its span in progress. 0 with no progress row.
+            (SELECT arrayMin(arrayFilter(x -> x > 0, [JSONExtractInt(subject, 'through'),
+                                                     JSONExtractInt(subject, 'pending', 1),
+                                                     JSONExtractInt(subject, 'span', 1)]))
+             FROM (SELECT subject FROM loom.audit_log
+                   WHERE org = '-' AND namespace = '-' AND event_type = 'audit.verify_progress'
+                   ORDER BY ts DESC LIMIT 1)) AS audit_verify_open_since,
             -- The HNSW index, as seen by usearch on THIS replica.
             -- `system.events` is per server, so the two counters are
             -- one replica's cumulative totals; a flat searches line beside a
@@ -85,17 +105,19 @@ def _probe_state() -> dict[str, Any]:
     if not row:
         return {}
     (
-        vectors_total,
+        vectors_stored_rows,
         memory_embeddings_patch_parts,
         audit_checkpoint_lag_windows,
+        audit_verify_open_since,
         usearch_searches_total,
         usearch_adds_total,
         vector_reads_indexed_ratio,
     ) = row[0]
     out = {
-        "vectors_total": int(vectors_total),
+        "vectors_stored_rows": int(vectors_stored_rows or 0),
         "memory_embeddings_patch_parts": int(memory_embeddings_patch_parts or 0),
         "audit_checkpoint_lag_windows": int(audit_checkpoint_lag_windows or 0),
+        "audit_verify_open_since": int(audit_verify_open_since or 0),
         "usearch_searches_total": int(usearch_searches_total or 0),
         "usearch_adds_total": int(usearch_adds_total or 0),
         "vector_reads_indexed_ratio": float(vector_reads_indexed_ratio or 0.0),
@@ -104,11 +126,9 @@ def _probe_state() -> dict[str, Any]:
     return out
 
 
-# The invariant readings — a FINAL pass over memory, memory_embeddings and
-# entity_vectors — move at the speed of the tables, not of the export
-# interval. They are refreshed on their own clock (`otel_invariants_probe_s`,
-# an hour) on the lease holder and merged into every fast reading.
-_INVARIANTS_CACHE: dict[str, Any] = {"at": 0.0, "value": None}
+# The two levels the census reads beside its walk: a count of system.mutations and one
+# worker_status row, on the `otel_invariants_probe_s` clock.
+_LEVELS_CACHE: dict[str, Any] = {"at": 0.0, "value": None}
 
 
 def _census_reads_here() -> bool:
@@ -140,425 +160,66 @@ def _census_only(probe: Callable[[], Any]) -> Callable[[], Any]:
 
 
 def _probe_invariants_cached() -> dict[str, Any]:
-    from server.settings import settings
-
+    """The census readings, on the lease holder only: the walk's, after its next step
+    when one is due (`integrity_census`), and the two levels."""
     if not _census_reads_here():
+        # A process that takes the lease again reads the walk from its stored row rather
+        # than from what it held before it lost the lease.
+        _LEVELS_CACHE.update(at=0.0, value=None)
+        integrity_census.forget()
         return {}
     ttl = float(settings.otel_invariants_probe_s)
     now_m = time.monotonic()
-    never = _INVARIANTS_CACHE["value"] is None
-    if ttl <= 0 or never or now_m - float(_INVARIANTS_CACHE["at"]) >= ttl:
-        _INVARIANTS_CACHE["value"] = _probe_invariants()
-        _INVARIANTS_CACHE["at"] = now_m
-    return dict(_INVARIANTS_CACHE["value"] or {})
+    at = float(_LEVELS_CACHE["at"])
+    if not at or ttl <= 0 or now_m - at >= ttl:
+        # A failed read keeps the last levels until the next try, on the same clock.
+        _LEVELS_CACHE["at"] = now_m
+        try:
+            _LEVELS_CACHE["value"] = _probe_levels()
+        except Exception as e:  # noqa: BLE001 — a failed levels read must not drop the fast readings
+            log.warning("census levels: read failed (%s: %s)", type(e).__name__, str(e)[:200])
+    walk = integrity_census.step_when_due(_probe_client())
+    return {**integrity_census.readings(walk), **(_LEVELS_CACHE["value"] or {})}
 
 
-# The whole-table censuses read each FINAL once. Parallel FINAL splits
-# intersecting part ranges into layers and reads the granules at every layer
-# boundary again: 1.3-1.5x the table's rows on unmerged parts, measured. Off, a
-# FINAL reads each row once; the result is the same, the census is only
-# less parallel.
-_FINAL_SINGLE_PASS = "split_intersecting_parts_ranges_into_layers_final = 0"
+_LEVELS_SQL = """
+SELECT
+    -- `system.mutations` is materialised from the shared metadata store on Cloud
+    -- (~2 s even for a count of zero rows), too slow for every process's 30 s fast
+    -- probe. A pending mutation is a level that moves at ALTER speed; it reads here,
+    -- on the census clock, from the lease holder.
+    (SELECT count() FROM system.mutations
+     WHERE database = {loom_db:String} AND NOT is_done) AS mutations_pending,
+    -- A level that drains: the facts the last relink pass found with no link at their
+    -- row's current value, which that pass linked, and the links it found without their
+    -- row's sort key, which it keyed. The pass after reads 0.
+    (SELECT argMax(items_planned, version) FROM loom.worker_status
+     WHERE worker = 'graph_relink' AND status IN ('ok', 'idle', 'partial'))
+        AS graph_facts_unlinked
+"""
 
 
-def _invariants_sql() -> str:
-    """The census statement: every invariant from ONE FINAL pass over each of
-    memory, memory_embeddings and entity_vectors.
-
-    The rows are grouped once by the full tenancy identity (org, namespace,
-    agent, user_id, session_id, memory_key), then by the entity-vector identity
-    (no session_id), then by namespace, and each invariant is a sum at the level
-    its join lives at — one FINAL scan per table instead of one per count. The
-    per-invariant statements the CLIs run (`integrity-repair`,
-    `erasure-re-verify`, the namespace census) are their own, and an
-    integration test holds this statement equal to them.
-    """
-    live_chunk_sql = state_inputs().live_chunk_sql
-    return f"""
-        SELECT
-            -- `system.mutations` is materialised from the shared metadata store on Cloud
-            -- (~2 s even for a count of zero rows), too slow for every process's 30 s fast
-            -- probe. A pending mutation is a level that moves at ALTER speed; it reads
-            -- here, on the census clock, from the lease holder.
-            (SELECT count() FROM system.mutations
-             WHERE database = {{loom_db:String}} AND NOT is_done) AS mutations_pending,
-            -- Memories that search should find and cannot: live rows of an embedded
-            -- type and sensitivity (the memory plane's `is_embedded`) with no live
-            -- vector, whether an `embedding_dim = 0` row waits or no embedding row
-            -- exists. Episodic, profile and `high` rows never get a vector.
-            sum(s.pending) AS embed_pending,
-            -- INVARIANTS, not levels: statements that must hold for ALL rows, so
-            -- each catches the next instance of its class. 0 is the only right
-            -- reading for every one below.
-            --
-            -- A live vector whose sorted entities differ from its live memory's.
-            sum(s.divergent) AS divergent_entities,
-            -- A live vector whose memory is gone: a search hit that resolves to nothing.
-            sum(s.orphan_vec) AS orphan_vectors,
-            -- Erasure residue: an entity vector with no live memory under its
-            -- (org, namespace, agent, user_id, memory_key); a namespace with graph
-            -- rows and neither live memory nor live chunks.
-            sum(s.orphan_ev) AS orphan_entity_vectors,
-            countIf(g.has_graph = 1 AND s.live_rows = 0 AND c.has_chunks = 0)
-                AS orphan_graph_namespaces,
-            -- Registry census: live memory in a namespace with no loom.namespaces row.
-            countIf(s.live_rows > 0 AND r.registered = 0) AS live_ns_unregistered,
-            sumIf(s.live_rows, r.registered = 0) AS live_rows_unregistered,
-            -- Row-level invariants: a live vector row with `embedding_dim = 0` and a
-            -- vector (never returned); a tombstoned memory whose status is not
-            -- `tombstoned`; an active memory past its own `valid_to`; a live `high`
-            -- memory with a live embedding row (a high value one similarity query away).
-            sum(s.dim0_vec) AS dim0_with_vector,
-            sum(s.drift) AS tombstone_status_drift,
-            sum(s.past) AS active_past_valid_to,
-            sum(s.high_emb) AS high_with_embedding
-        FROM (
-            SELECT org, namespace,
-                   sum(live5) AS live_rows, sum(pending5) AS pending, sum(div5) AS divergent,
-                   sum(orphan_vec5) AS orphan_vec, sum(orphan_ev5) AS orphan_ev,
-                   sum(dim0_vec5) AS dim0_vec, sum(drift5) AS drift, sum(past5) AS past,
-                   sum(high_emb5) AS high_emb
-            FROM (
-                -- The entity-vector identity: the anti join against live memory.
-                SELECT org, namespace, agent, user_id, memory_key,
-                       sum(m_live) AS live5, sum(pending) AS pending5, sum(div) AS div5,
-                       sum(orphan_vec) AS orphan_vec5,
-                       if(live5 = 0, sum(ev_rows), 0) AS orphan_ev5,
-                       sum(dim0_vec) AS dim0_vec5, sum(drift) AS drift5, sum(past) AS past5,
-                       sum(high_emb) AS high_emb5
-                FROM (
-                    -- The full tenancy identity: the memory <-> vector joins. The same
-                    -- memory_key under two agents, users or sessions is two memories.
-                    SELECT org, namespace, agent, user_id, session_id, memory_key,
-                           sum(is_m AND live) AS m_live,
-                           sum(is_m AND NOT live AND st != 'tombstoned') AS drift,
-                           sum(is_m AND live AND st = 'active' AND valid_to IS NOT NULL
-                               AND assumeNotNull(valid_to) < now()) AS past,
-                           sum(is_e AND dim > 0) AS e_vec,
-                           sum(is_e AND dim = 0 AND vlen > 0) AS dim0_vec,
-                           sum(is_v) AS ev_rows,
-                           if(m_live > 0,
-                              arrayCount(x -> x != anyIf(ents, is_m), groupArrayIf(ents, is_e)),
-                              0) AS div,
-                           if(m_live = 0, e_vec, 0) AS orphan_vec,
-                           if(e_vec = 0, sum(is_m AND live AND embeds), 0) AS pending,
-                           if(m_live > 0 AND maxIf(high, is_m) = 1, countIf(is_e), 0) AS high_emb
-                    FROM (
-                        -- Every memory row after FINAL (the drift count reads the
-                        -- tombstoned ones), live vector rows, live entity vectors.
-                        -- `entities` is an unordered set: both sides arraySort()ed.
-                        -- `embedding.size0` is length(embedding) without reading the
-                        -- vectors; FINAL skips that rewrite on its own.
-                        SELECT org, namespace, agent, user_id, session_id, memory_key,
-                               1 AS is_m, 0 AS is_e, 0 AS is_v,
-                               tombstoned_at IS NULL AS live, toString(status) AS st,
-                               valid_to, sensitivity = 'high' AS high,
-                               memory_type NOT IN {{unembedded:Array(String)}}
-                                   AND sensitivity != 'high' AS embeds,
-                               arraySort(entities) AS ents, 0 AS dim, 0 AS vlen
-                        FROM loom.memory FINAL
-                        UNION ALL
-                        SELECT org, namespace, agent, user_id, session_id, memory_key,
-                               0, 1, 0, 1, '', NULL, 0, 0, arraySort(entities),
-                               embedding_dim, embedding.size0
-                        FROM loom.memory_embeddings FINAL
-                        WHERE tombstoned_at IS NULL
-                        UNION ALL
-                        SELECT org, namespace, agent, user_id, '', memory_key,
-                               0, 0, 1, 1, '', NULL, 0, 0, [], 0, 0
-                        FROM loom.entity_vectors FINAL
-                        WHERE tombstoned_at IS NULL
-                    )
-                    GROUP BY org, namespace, agent, user_id, session_id, memory_key
-                )
-                GROUP BY org, namespace, agent, user_id, memory_key
-            )
-            GROUP BY org, namespace
-        ) AS s
-        FULL OUTER JOIN (
-            SELECT org, namespace, 1 AS has_graph FROM loom.entity_edges GROUP BY org, namespace
-        ) AS g USING (org, namespace)
-        LEFT JOIN (
-            SELECT org, namespace, 1 AS registered FROM loom.namespaces GROUP BY org, namespace
-        ) AS r USING (org, namespace)
-        LEFT JOIN (
-            SELECT org, namespace, 1 AS has_chunks FROM loom.chunks
-            WHERE {live_chunk_sql}
-            GROUP BY org, namespace
-        ) AS c USING (org, namespace)
-        SETTINGS join_use_nulls = 0, {_FINAL_SINGLE_PASS}
-    """
+def _probe_levels() -> dict[str, Any]:
+    """The census's two levels, read whole on every pass of their clock."""
+    mutations, unlinked = _probe_client().query(_LEVELS_SQL).result_rows[0]
+    return {"mutations_pending": int(mutations or 0), "graph_facts_unlinked": int(unlinked or 0)}
 
 
-def _invariants_parameters() -> dict[str, Any]:
-    """The census statement's own parameters; the probe client binds the database names."""
-    return {"unembedded": list(state_inputs().unembedded_memory_types)}
-
-
-def _probe_invariants() -> dict[str, Any]:
-    """The slow-clock half of the state probe: the mutation level, one
-    backlog and the invariants, in one statement (`_invariants_sql`)."""
-    client = _probe_client()
-    row = client.query(_invariants_sql(), parameters=_invariants_parameters()).result_rows
-    if not row:
-        return {}
-    (
-        mutations_pending,
-        embed_pending,
-        divergent_entities,
-        orphan_vectors,
-        orphan_entity_vectors,
-        orphan_graph_namespaces,
-        live_ns_unregistered,
-        live_rows_unregistered,
-        dim0_with_vector,
-        tombstone_status_drift,
-        active_past_valid_to,
-        high_with_embedding,
-    ) = row[0]
-    return {
-        "mutations_pending": int(mutations_pending or 0),
-        "embed_pending": int(embed_pending),
-        "divergent_entities": int(divergent_entities or 0),
-        "orphan_vectors": int(orphan_vectors or 0),
-        "orphan_entity_vectors": int(orphan_entity_vectors or 0),
-        "orphan_graph_namespaces": int(orphan_graph_namespaces or 0),
-        "live_ns_unregistered": int(live_ns_unregistered or 0),
-        "live_rows_unregistered": int(live_rows_unregistered or 0),
-        "dim0_with_vector": int(dim0_with_vector or 0),
-        "tombstone_status_drift": int(tombstone_status_drift or 0),
-        "active_past_valid_to": int(active_past_valid_to or 0),
-        "high_with_embedding": int(high_with_embedding or 0),
-    }
-
-
-# code_index_state keys the freshness gauges read, and the series each feeds.
-_CODE_STATE_GAUGES: dict[str, str] = {
-    "git_head": "code_index_age_seconds",
-    "scip_commit": "code_scip_age_seconds",
-    "scip_commit_py": "code_scip_py_age_seconds",
-    "pr_cursor": "code_pr_cursor_age_seconds",
-}
-
-
+# The code-tier lag census: each configured entry's watermarks, its `clone_head` and
+# `tier_lags` rows, and the state and kind of its tier-health records. One small row per
+# entry and key of loom.code_index_state (a few MB for thousands of entries), no git:
+# the ingest pass counted the lags on the host that holds the mirror.
 _CODE_STATE_SQL = """
-        SELECT org, namespace, concat('state:', state_key) AS k,
-               toFloat64(toUnixTimestamp(updated_at)) AS v, state_value AS s
+        SELECT org, namespace, state_key,
+               if(startsWith(state_key, 'tier_health:'),
+                  if(state_value = '', '',
+                     toJSONString(map('state', JSONExtractString(state_value, 'state'),
+                                      'kind', JSONExtractString(state_value, 'kind')))),
+                  state_value) AS state_value,
+               updated_at
         FROM loom.code_index_state FINAL
-        WHERE state_key IN ('git_head', 'scip_commit', 'scip_commit_py', 'scip_commit_ts',
-                            'scip_commit_go', 'pr_cursor', 'reconcile', 'memory_links_checked')
-        UNION ALL
-        -- The repositories the memory link pass rechecks: those holding a live link, each
-        -- version counted, which is how the pass reads them. Only their link lag is a reading.
-        SELECT DISTINCT org, code_namespace AS namespace, 'links' AS k, 0. AS v, '' AS s
-        FROM loom.memory_code_links
-        WHERE tombstoned_at IS NULL
+        WHERE state_key IN {keys:Array(String)} OR startsWith(state_key, 'tier_health:')
 """
-
-_CODE_COUNTS_SQL = f"""
-        SELECT org, namespace, 'files_errored' AS k,
-               toFloat64(countIf(index_error != '')) AS v, '' AS s
-        FROM loom.code_files FINAL
-        WHERE tombstoned_at IS NULL
-        GROUP BY org, namespace
-        UNION ALL
-        -- countIf over ALL live chunks, not a filtered count(): a namespace
-        -- with no stubs must read 0, not vanish from the series.
-        SELECT org, namespace, 'embed_backlog' AS k,
-               toFloat64(countIf(embedding_dim = 0 AND embed_failed_at IS NULL)) AS v, '' AS s
-        FROM loom.code_chunks FINAL
-        WHERE tombstoned_at IS NULL
-        GROUP BY org, namespace
-        UNION ALL
-        SELECT org, namespace, concat('symbols:', toString(tier)) AS k,
-               toFloat64(count()) AS v, '' AS s
-        FROM loom.code_symbols FINAL
-        WHERE tombstoned_at IS NULL
-        GROUP BY org, namespace, tier
-        UNION ALL
-        -- Memory links by state, per repository: how many read `changed`, `missing` or
-        -- `unresolved`, and how many wait as `pending`.
-        SELECT org, code_namespace AS namespace, concat('links:', toString(state)) AS k,
-               toFloat64(count()) AS v, '' AS s
-        FROM loom.memory_code_links FINAL
-        WHERE tombstoned_at IS NULL
-        GROUP BY org, code_namespace, state
-        UNION ALL
-        -- Parser-tier edge quality. `edges_unqualified`: call edges whose
-        -- target is a bare name (no `::` or `.` qualifier) — the shape a
-        -- repo-wide name match binds when the callee is really an unrelated
-        -- same-named function (~9% of parser call edges on a large C++
-        -- repo). `edges_low_confidence`: the 0.6 grade itself. Both
-        -- are countIf over every parser call edge so a clean namespace
-        -- reads 0, and both ride ONE FINAL scan of the parser call edges:
-        -- the two counts as columns of one aggregate, unfolded into the
-        -- (k, v) rows the series transform reads (one scan instead of two
-        -- cuts the probe's read by ~60%, same values).
-        SELECT org, namespace, kv.1 AS k, kv.2 AS v, '' AS s
-        FROM (
-            SELECT org, namespace,
-                   toFloat64(countIf(to_qualified_name NOT LIKE '%::%'
-                                     AND to_qualified_name NOT LIKE '%.%')) AS unqualified,
-                   toFloat64(countIf(confidence < 0.7)) AS low_confidence
-            FROM loom.code_edges FINAL
-            WHERE tombstoned_at IS NULL AND tier = 'treesitter' AND edge_kind = 'calls'
-            GROUP BY org, namespace
-        )
-        ARRAY JOIN [tuple('edges_unqualified', unqualified),
-                    tuple('edges_low_confidence', low_confidence)] AS kv
-        SETTINGS {_FINAL_SINGLE_PASS}
-"""
-
-_CODE_COUNTS_CACHE: dict[str, Any] = {"at": 0.0, "rows": []}
-
-
-# Retention census: what the store holds that nobody asks
-# for, per org, on the slow clock. One FINAL pass over loom.memory with the
-# narrow columns the census needs plus `value` for the length. The stale
-# predicate is the age from when the fact entered the store (mentioned_at, else created_at),
-# never from valid_at — kept as a count of old, unpinned, non-durable rows
-# nobody recalled. Nothing retires them. Hourly (`otel_retention_census_s`)
-# on the lease holder: the windows are 7 and 45 days.
-_RETENTION_SQL = f"""
-        SELECT org,
-               count() AS active,
-               countIf(created_at < now() - INTERVAL 7 DAY) AS older_7d,
-               countIf(recall_count = 0 AND created_at < now() - INTERVAL 7 DAY)
-                   AS never_recalled_7d,
-               -- `value.size` is length(value) read from the size stream; FINAL skips
-               -- that rewrite and would read every value's bytes.
-               countIf(value.size < 25) AS low_information,
-               countIf(sensitivity != '' AND expires_at IS NULL) AS sensitive_no_expiry,
-               countIf(pinned = 0
-                       AND memory_type NOT IN ('preference', 'procedural')
-                       AND coalesce(mentioned_at, created_at)
-                           < now() - INTERVAL {{stale:UInt32}} DAY
-                       AND (last_recalled_at IS NULL
-                            OR last_recalled_at < now() - INTERVAL {{stale:UInt32}} DAY))
-                   AS stale_candidates
-        FROM loom.memory FINAL
-        WHERE tombstoned_at IS NULL AND status = 'active'
-        GROUP BY org
-        SETTINGS {_FINAL_SINGLE_PASS}
-"""
-
-RETENTION_STALE_DAYS = 45  # the stale window of the retention census
-
-
-def _retention_series_from_rows(rows: list[Any]) -> dict[str, list[tuple[float, dict[str, str]]]]:
-    """Pure transform of `_RETENTION_SQL` rows into per-org gauge series."""
-    out: dict[str, list[tuple[float, dict[str, str]]]] = {}
-    for row in rows:
-        org, active, older_7d, never_7d, low_info, sens_no_exp, stale = row[:7]
-        attrs = {"loom.org": str(org)}
-        older = float(older_7d or 0)
-        ratio = (float(never_7d or 0) / older) if older > 0 else 0.0
-        out.setdefault("retention_active_rows", []).append((float(active or 0), attrs))
-        out.setdefault("retention_never_recalled_ratio", []).append((ratio, attrs))
-        out.setdefault("retention_low_information_rows", []).append((float(low_info or 0), attrs))
-        out.setdefault("retention_sensitive_without_expiry", []).append(
-            (float(sens_no_exp or 0), attrs)
-        )
-        out.setdefault("retention_stale_candidates", []).append((float(stale or 0), attrs))
-    return out
-
-
-# The labels an AGENT wrote in the last day, per namespace and kind — `used`
-# (memory.outcome used / run.complete memories_used), `acted` and `harm`.
-# memory.ask's own `used_cited` credit, `recall`, `evidence` (extraction writes
-# it too) and `contradicted` are server-sourced and left out.
-_AGENT_LABELS_SQL = """
-        SELECT org, namespace, event_type AS kind, sum(event_count) AS labels
-        FROM loom.memory_usage_events
-        WHERE ts > now() - INTERVAL 24 HOUR
-          AND event_type IN {kinds:Array(String)}
-        GROUP BY org, namespace, kind
-"""
-
-
-# The namespace label is capped. A 24 h window can hold ~1,000 namespaces /
-# series — benches mint a namespace per conversation — and a per-namespace gauge exported once a
-# minute per process would write ~1.5M gauge rows a day for figures nobody
-# panels. The top N namespaces by label total keep their name; the rest are
-# summed under `loom.namespace = "other"` per org and kind, so the fleet total
-# is exact and the per-namespace pace (1,000 in a month in ONE namespace) is
-# still read from a second series that needs no namespace label at all:
-# `agent_labels_namespaces_at_pace` counts, per org, the namespaces whose day
-# is at or above that daily pace (1,000 a month / 30), so a tenant
-# out-ranked by twenty busier bench namespaces is still counted.
-# LOOM_OTEL_AGENT_LABELS_MAX_NAMESPACES, default 20, 0 = no cap.
-OTHER_NAMESPACE = "other"
-WORTH_TRIGGER_LABELS_PER_MONTH = 1000
-WORTH_TRIGGER_LABELS_PER_DAY = WORTH_TRIGGER_LABELS_PER_MONTH / 30.0
-
-
-def _agent_labels_series_from_rows(
-    rows: list[Any],
-    *,
-    max_namespaces: int = 0,
-) -> dict[str, list[tuple[float, dict[str, str]]]]:
-    """Pure transform of `_AGENT_LABELS_SQL` rows into one gauge series.
-
-    Rows whose kind is not an agent label (memory.ask's `used_cited`,
-    `recall`, `evidence`, `contradicted`) are dropped here as well as in the
-    statement's parameter: the self-credit never reaches the series even if a
-    caller hands this transform a wider read.
-    """
-    kinds_kept = state_inputs().agent_label_kinds
-    per_ns: dict[tuple[str, str], dict[str, float]] = {}
-    for row in rows:
-        org, namespace, kind, labels = row[:4]
-        if str(kind) not in kinds_kept:
-            continue
-        bucket = per_ns.setdefault((str(org), str(namespace)), {})
-        bucket[str(kind)] = bucket.get(str(kind), 0.0) + float(labels or 0)
-    named, folded = _cap_namespaces(per_ns, max_namespaces)
-    out: list[tuple[float, dict[str, str]]] = []
-    for (org, namespace), kinds in named:
-        for kind, labels in kinds.items():
-            out.append((labels, {"loom.org": org, "loom.namespace": namespace, "loom.kind": kind}))
-    for (org, kind), labels in sorted(folded.items()):
-        out.append(
-            (labels, {"loom.org": org, "loom.namespace": OTHER_NAMESPACE, "loom.kind": kind})
-        )
-    at_pace: dict[str, float] = {}
-    for (org, _namespace), kinds in per_ns.items():
-        at_pace.setdefault(org, 0.0)
-        if sum(kinds.values()) >= WORTH_TRIGGER_LABELS_PER_DAY:
-            at_pace[org] += 1.0
-    return {
-        "agent_labels_24h": out,
-        "agent_labels_namespaces_at_pace": [
-            (n, {"loom.org": org}) for org, n in sorted(at_pace.items())
-        ],
-    }
-
-
-def _cap_namespaces(
-    per_ns: dict[tuple[str, str], dict[str, float]], max_namespaces: int
-) -> tuple[list[tuple[tuple[str, str], dict[str, float]]], dict[tuple[str, str], float]]:
-    """Top `max_namespaces` (org, namespace) pairs by label total keep their
-    rows; the remainder is summed per (org, kind). 0 or less = no cap.
-    Ties break on the name so two probes of the same rows agree."""
-    ordered = sorted(per_ns.items(), key=lambda kv: (-sum(kv[1].values()), kv[0]))
-    if max_namespaces <= 0 or len(ordered) <= max_namespaces:
-        return ordered, {}
-    folded: dict[tuple[str, str], float] = {}
-    for (org, _namespace), kinds in ordered[max_namespaces:]:
-        for kind, labels in kinds.items():
-            folded[(org, kind)] = folded.get((org, kind), 0.0) + labels
-    return ordered[:max_namespaces], folded
-
-
-def _probe_agent_labels() -> dict[str, list[tuple[float, dict[str, str]]]]:
-    """Agent-sourced usage labels per namespace over 24 h; cached on the slow clock."""
-    client = _probe_client()
-    rows = client.query(
-        _AGENT_LABELS_SQL, parameters={"kinds": list(state_inputs().agent_label_kinds)}
-    ).result_rows
-    cap = int(settings.otel_agent_labels_max_namespaces)
-    return _agent_labels_series_from_rows(list(rows), max_namespaces=cap)
-
 
 # The storage housekeeping readings the operator's DROP steps
 # gate on, as gauges. One statement
@@ -641,6 +302,66 @@ _SLI_MISSED_SQL = f"""
 """
 
 
+# Ledger rows the cost rollup will never count: rows of the last two days
+# (UTC) that ClickHouse took before their month's mark but the rollup did not
+# fold (an insert whose part committed after the mark had passed its rows), plus
+# rows taken in the last day whose `ts` falls before the two months the rollup
+# folds. The marks are read before `rolled`, so a refresh that commits between
+# the two only adds to `rolled`: never a false miss. Both sides count every row
+# of the day, whichever query folded it.
+_COST_SENTINEL = "org = '' AND namespace = '' AND agent = '' AND operation = ''"
+_COST_MISSED_SQL = f"""
+        WITH toStartOfMonth(now('UTC')) AS this_month,
+             this_month - toIntervalMonth(1) AS last_month,
+             (SELECT max(ingested_hwm) FROM loom.agent_cost_rollup_daily
+              WHERE {_COST_SENTINEL} AND day = last_month) AS last_mark,
+             (SELECT max(ingested_hwm) FROM loom.agent_cost_rollup_daily
+              WHERE {_COST_SENTINEL} AND day = this_month) AS this_mark,
+             toDate(now('UTC')) - 1 AS from_day
+        SELECT
+            (SELECT sum(greatest(toInt64(ledger.n) - toInt64(rolled.n), 0))
+             FROM (
+                 SELECT toDate(ts, 'UTC') AS day, count() AS n
+                 FROM {ALL_EVENTS}
+                 WHERE org != '' AND ts >= toDateTime64(from_day, 3, 'UTC')
+                   AND ingested_at <= if(ts >= toDateTime64(this_month, 3, 'UTC'),
+                                         this_mark, last_mark)
+                 GROUP BY day
+             ) AS ledger
+             LEFT JOIN (
+                 SELECT day, countMerge(ops_state) + countMerge(marked_ops_state) AS n
+                 FROM loom.agent_cost_rollup_daily
+                 WHERE org != '' AND day >= from_day
+                 GROUP BY day
+             ) AS rolled USING (day))
+          + (SELECT count() FROM {ALL_EVENTS}
+             WHERE org != '' AND ts < toDateTime64(last_month, 3, 'UTC')
+               AND ingested_at > now64(3) - toIntervalDay(1))
+"""
+
+
+# Paid ledger spend (USD) of the three hours before the spend rollup's mark that
+# neither the rollup nor the cap reads' tail counts (docs/architecture/cost-budgets.md).
+_SPEND_MISSED_SQL = f"""
+        WITH ({SPEND_MARK_SQL}) AS mark,
+             toStartOfHour(mark - toIntervalHour(3)) AS since
+        SELECT sum(greatest(ledger.usd - rolled.usd, 0))
+        FROM (
+            SELECT toStartOfHour(ts) AS hour, sum(upstream_cost_usd) AS usd
+            FROM {ALL_EVENTS}
+            WHERE upstream_cost_usd > 0 AND ts >= since
+              AND ingested_at > mark - toIntervalHour(3) AND ingested_at <= mark
+            GROUP BY hour
+        ) AS ledger
+        LEFT JOIN (
+            SELECT hour, sum(cost_usd) AS usd
+            FROM loom.agent_spend_hourly
+            WHERE scope = 'n' AND hour >= since
+            GROUP BY hour
+        ) AS rolled USING (hour)
+"""
+
+
 def _storage_series_from_rows(
     parts_rows: list[Any], refresh_rows: list[Any], *, now: Any
 ) -> dict[str, list[tuple[float, dict[str, str]]]]:
@@ -667,6 +388,263 @@ def _storage_series_from_rows(
             age = max(0.0, (now - ts).total_seconds())
             out.setdefault("storage_view_refresh_age_s", []).append((age, attrs))
     return out
+
+
+# How far behind Slack's deletions and edits the active Slack sources are: each one's
+# oldest finished walk and its recent reply round's served time, from its sync state, and
+# since when its oldest followed channel waits for its notice. A removed source keeps its
+# state until `knowledge_sources.retire`, so only active rows count; a Slack row's `kind` is
+# empty, its `source_kind` names it. ClickHouse-only: under the Postgres authority both
+# tables' rows are the first boot's frozen copy.
+# not a setting: a bound on one gauge's read, far above any deployment's Slack sources.
+SLACK_FOLLOW_LIMIT = 100_000
+_SLACK_FOLLOW_SQL = f"""
+        SELECT JSONExtractString(detail, 'slack_changes_reflected_at') AS walked,
+               JSONExtractString(detail, 'slack_reply_edits_reflected_at') AS replies,
+               JSONExtractString(detail, 'follow_pending_oldest', 'since') AS waiting
+        FROM loom.code_index_state FINAL
+        WHERE startsWith(state_key, 'knowledge_source:')
+          AND (org, namespace, state_key) IN (
+              SELECT org, namespace, concat('knowledge_source:', name)
+              FROM loom.knowledge_sources FINAL
+              WHERE active AND source_kind = 'slack')
+        LIMIT {SLACK_FOLLOW_LIMIT}
+"""
+
+
+def _slack_follow_series(
+    rows: list[tuple[Any, ...]], now: Any, *, notice_bound_s: float
+) -> list[tuple[float, dict[str, str]]]:
+    """The largest lag of each check (`walk`, `recent_replies`), and `notice_overdue`: the
+    seconds the longest waiting followed channel has waited past `notice_bound_s`, 0
+    inside it. An empty or unreadable time is skipped; no point for a check no source has
+    a time for."""
+    import datetime as _dt
+
+    lags: dict[str, list[float]] = {"walk": [], "recent_replies": [], "notice_overdue": []}
+    for walked, replies, waiting in rows:
+        for check, value, bound in (
+            ("walk", walked, 0.0),
+            ("recent_replies", replies, 0.0),
+            ("notice_overdue", waiting, notice_bound_s),
+        ):
+            try:
+                at = _dt.datetime.fromisoformat(str(value or ""))
+            except ValueError:
+                continue
+            if at.tzinfo is not None:
+                lags[check].append(max(0.0, (now - at).total_seconds() - bound))
+    return [(max(found), {"check": check}) for check, found in lags.items() if found]
+
+
+def _notice_bound_s() -> float:
+    """How long a followed channel may wait for its notice, read at each probe so the
+    `notice_overdue` check follows the live setting."""
+    return settings.knowledge_source_pending_notice_incident_days * 86_400.0
+
+
+# Under the Postgres authority, the follow times the source sync worker read after its
+# last pass (`hold_slack_follow`), with when it read them.
+_slack_follow: tuple[list[tuple[str, str, str]], float] | None = None
+
+
+def hold_slack_follow(rows: list[tuple[str, str, str]]) -> None:
+    """Under the Postgres authority, the active Slack sources' follow times, each (walk,
+    recent replies, oldest notice wait), as the source sync worker read them from Postgres
+    after a pass."""
+    global _slack_follow
+    _slack_follow = (rows, time.monotonic())
+
+
+def _slack_follow_fresh() -> bool:
+    """Whether this process holds a reading of the source sync worker's Slack follow times
+    that is still fresh (`_sync_reading_fresh`)."""
+    held = _slack_follow
+    return held is not None and _sync_reading_fresh(held[1])
+
+
+def _sync_reading_fresh(read_at: float) -> bool:
+    """Whether a reading the source sync worker took at `read_at` (time.monotonic()) is no
+    older than twice the longest gap between the ends of two passes: the longer of the sync
+    interval and the idle interval, plus a whole pass. Only a process that runs the worker
+    holds one: every workers pod, else the workers child, each reading every source."""
+    gap = max(
+        settings.knowledge_source_sync_interval_seconds,
+        settings.knowledge_source_sync_idle_interval_seconds,
+    )
+    gap += settings.knowledge_source_sync_max_pass_seconds
+    return time.monotonic() - read_at <= 2 * gap
+
+
+def _slack_follow_reading(now: Any = None) -> _Series | None:
+    """Under the Postgres authority, `loom.knowledge.slack_follow_lag_seconds` from the
+    worker's reading while it is fresh, each lag against `now`; None (no observation)
+    otherwise."""
+    import datetime as _dt
+
+    held = _slack_follow
+    if not settings.knowledge_source_sync_enabled or held is None or not _slack_follow_fresh():
+        return None
+    now = now or _dt.datetime.now(_dt.UTC)
+    return {
+        "slack_follow_lag_s": _slack_follow_series(held[0], now, notice_bound_s=_notice_bound_s())
+    }
+
+
+setattr(_slack_follow_reading, "reads_here", _slack_follow_fresh)  # noqa: B010 — a function declares no field
+
+
+def _probe_slack_follow(now: Any = None) -> _Series:
+    """Under ClickHouse alone, `loom.knowledge.slack_follow_lag_seconds` from the sources'
+    rows and sync state, each lag against `now`; nothing while source sync is off."""
+    import datetime as _dt
+
+    if not settings.knowledge_source_sync_enabled:
+        return {"slack_follow_lag_s": []}
+    rows = list(_probe_client().query(_SLACK_FOLLOW_SQL).result_rows)
+    now = now or _dt.datetime.now(_dt.UTC)
+    return {"slack_follow_lag_s": _slack_follow_series(rows, now, notice_bound_s=_notice_bound_s())}
+
+
+# When each active page store source passes its unshare bound (`unshare.due_by`), a paused
+# one among them, since it still serves its copies. ClickHouse only: under the Postgres
+# authority the source sync worker reads the times after each pass (`hold_unshare`).
+# not a setting: a bound on one gauge's read, far above any deployment's page store sources.
+UNSHARE_LIMIT = 100_000
+_UNSHARE_SQL = f"""
+        SELECT JSONExtractString(detail, 'unshare', 'due_by') AS due_by
+        FROM loom.code_index_state FINAL
+        WHERE startsWith(state_key, 'knowledge_source:')
+          AND (org, namespace, state_key) IN (
+              SELECT org, namespace, concat('knowledge_source:', name)
+              FROM loom.knowledge_sources FINAL
+              WHERE active AND source_kind = 'notion')
+        LIMIT {UNSHARE_LIMIT}
+"""
+
+
+def _unshare_series(dues: list[str], now: Any) -> list[tuple[float, dict[str, str]]]:
+    """The most seconds a source is past its unshare bound at `now`, 0 when every one is
+    inside it; no point when no source holds a readable time."""
+    over: list[float] = []
+    for due in dues:
+        if (at := parse_iso_aware(due)) is not None:
+            over.append(max(0.0, (now - at).total_seconds()))
+    return [(max(over), {})] if over else []
+
+
+# Under the Postgres authority, the times the source sync worker read after its last pass
+# (`hold_unshare`), with when it read them.
+_unshare: tuple[list[str], float] | None = None
+
+
+def hold_unshare(dues: list[str]) -> None:
+    """Under the Postgres authority, each active page store source's `unshare.due_by`, as
+    the source sync worker read them from Postgres after a pass."""
+    global _unshare
+    _unshare = (dues, time.monotonic())
+
+
+def _unshare_fresh() -> bool:
+    held = _unshare
+    return held is not None and _sync_reading_fresh(held[1])
+
+
+def _unshare_reading(now: Any = None) -> _Series | None:
+    """Under the Postgres authority, `loom.knowledge.unshare_pass_overdue_seconds` from the
+    worker's reading while it is fresh, against `now`; None (no observation) otherwise."""
+    import datetime as _dt
+
+    held = _unshare
+    if not settings.knowledge_source_sync_enabled or held is None or not _unshare_fresh():
+        return None
+    return {"unshare_overdue_s": _unshare_series(held[0], now or _dt.datetime.now(_dt.UTC))}
+
+
+setattr(_unshare_reading, "reads_here", _unshare_fresh)  # noqa: B010 — a function declares no field
+
+
+def _probe_unshare(now: Any = None) -> _Series:
+    """Under ClickHouse alone, `loom.knowledge.unshare_pass_overdue_seconds` from the
+    sources' sync state, against `now`; nothing while source sync is off."""
+    import datetime as _dt
+
+    if not settings.knowledge_source_sync_enabled:
+        return {"unshare_overdue_s": []}
+    dues = [str(r[0]) for r in _probe_client().query(_UNSHARE_SQL).result_rows]
+    return {"unshare_overdue_s": _unshare_series(dues, now or _dt.datetime.now(_dt.UTC))}
+
+
+# not a setting: a bound on one gauge's read, far above any deployment's recording sources.
+_RECORDING_STALL_LIMIT = 100_000
+# How long the active recording sources that read by scope have listed no window to its
+# end, in full-listing intervals. An id list walks no windows, and its config names no
+# scope. ClickHouse-only, as the Slack follow lag: under the Postgres authority both tables'
+# rows are the first boot's frozen copy, so no gauge is registered there.
+_RECORDING_STALL_SQL = f"""
+        SELECT JSONExtractString(detail, 'window_advanced_at') AS advanced
+        FROM loom.code_index_state FINAL
+        WHERE startsWith(state_key, 'knowledge_source:')
+          AND (org, namespace, state_key) IN (
+              SELECT org, namespace, concat('knowledge_source:', name)
+              FROM loom.knowledge_sources FINAL
+              WHERE active AND source_kind = 'recording'
+                AND JSONExtractString(config_json, 'scope') NOT IN ('', 'ids'))
+        LIMIT {_RECORDING_STALL_LIMIT}
+"""
+
+
+def _recording_stall_series(
+    rows: list[tuple[Any, ...]], now: Any, *, interval_s: float
+) -> list[tuple[float, dict[str, str]]]:
+    """The largest time since a row's `window_advanced_at`, in `interval_s` units; no point
+    when no row holds a readable time."""
+    import datetime as _dt
+
+    ratios: list[float] = []
+    for (advanced,) in rows:
+        try:
+            at = _dt.datetime.fromisoformat(str(advanced or ""))
+        except ValueError:
+            continue
+        if at.tzinfo is not None:
+            ratios.append(max(0.0, (now - at).total_seconds()) / interval_s)
+    return [(max(ratios), {})] if ratios else []
+
+
+def _probe_recording_stall(now: Any = None) -> _Series:
+    """Under ClickHouse alone, `loom.knowledge.recording_window_stall_ratio` from the
+    sources' rows and sync state, against `now` and the live full-listing interval; nothing
+    while source sync is off."""
+    import datetime as _dt
+
+    if not settings.knowledge_source_sync_enabled:
+        return {"recording_window_stall": []}
+    rows = list(_probe_client().query(_RECORDING_STALL_SQL).result_rows)
+    now = now or _dt.datetime.now(_dt.UTC)
+    interval_s = float(settings.knowledge_source_sync_full_interval_seconds)
+    return {"recording_window_stall": _recording_stall_series(rows, now, interval_s=interval_s)}
+
+
+def _probe_namespace_health() -> _Series:
+    """The check time distinguishes a healthy zero from a cached or missing probe."""
+    try:
+        reading = _probe_client().query(request_health.FLEET_SQL, settings=request_health.LIMITS)
+        ((failing, slow, failing_orgs, slow_orgs, checked),) = reading.result_rows
+    except Exception as e:  # noqa: BLE001 — a failed check leaves the other storage gauges intact
+        log.debug("namespace health probe failed: %s", e)
+        return {}
+    return {
+        "sli_degraded_namespaces": [
+            (float(failing), {"reason": "server"}),
+            (float(slow), {"reason": "latency"}),
+        ],
+        "sli_degraded_orgs": [
+            (float(failing_orgs), {"reason": "server"}),
+            (float(slow_orgs), {"reason": "latency"}),
+        ],
+        "sli_namespace_check_time": [(float(checked), {})],
+    }
 
 
 def _probe_storage() -> dict[str, list[tuple[float, dict[str, str]]]]:
@@ -698,312 +676,448 @@ def _probe_storage() -> dict[str, list[tuple[float, dict[str, str]]]]:
             log.debug("sli rollup missed-rows probe failed: %s", e)
         else:
             series["sli_rollup_missed_rows"] = [(float(missed[0][0] or 0), {})]
+    try:
+        cost_missed = client.query(_COST_MISSED_SQL).result_rows
+    except Exception as e:  # noqa: BLE001 — one reading must not cost the others
+        log.debug("cost rollup missed-rows probe failed: %s", e)
+    else:
+        series["cost_rollup_missed_rows"] = [(float(cost_missed[0][0] or 0), {})]
+    try:
+        spend_missed = client.query(_SPEND_MISSED_SQL).result_rows
+    except Exception as e:  # noqa: BLE001 — a login without SELECT on the ledger
+        log.debug("spend rollup missed-usd probe failed: %s", e)
+    else:
+        series["budget_rollup_missed_usd"] = [(float(spend_missed[0][0] or 0), {})]
+    series.update(_probe_namespace_health())
     return series
 
 
-# How many agents each agent trust has against its --max-agents, counted as
-# `server.auth.agents._made` counts them for the cap: every live namespace in
-# the trust's org carrying its mark (`agents.tag`); a released one does not
-# count. One row per trust and per marked namespace, so the census is small.
+# The agent trusts, folded in SQL: the live agents of every active trust (as
+# `server.auth.agents._made` counts them for the cap: every live namespace in the trust's
+# org carrying its mark, a released one not counted), the trusts at their --max-agents,
+# the active trusts, and those that made `surge` agents or more in the last `window`
+# seconds. A namespace row's later versions keep its created_at, the agent's
+# provisioning time. One row, whatever the number of trusts.
 _AGENT_TRUSTS_SQL = f"""
-        SELECT t.org AS org, t.name AS trust, t.max_agents AS max_agents,
-               countIf(n.namespace != '') AS made
+        SELECT sum(made) AS agents,
+               countIf(made >= max_agents) AS at_cap,
+               count() AS trusts,
+               countIf(recent >= {{surge:UInt32}}) AS surging
         FROM (
-            SELECT org, name, max_agents, concat('machine:', name) AS mark
-            FROM loom.machine_identities FINAL
-            WHERE active = 1 AND agent_claim != ''
-        ) AS t
-        LEFT JOIN (
-            SELECT org, namespace, mark
-            FROM loom.namespaces FINAL
-            ARRAY JOIN tags AS mark
-            WHERE startsWith(mark, 'machine:') AND active = 1
-        ) AS n ON n.org = t.org AND n.mark = t.mark
-        GROUP BY t.org, t.name, t.max_agents
-        SETTINGS {_FINAL_SINGLE_PASS}
+            SELECT t.org, t.name, t.max_agents AS max_agents,
+                   countIf(n.namespace != '') AS made,
+                   countIf(n.namespace != ''
+                           AND n.created_at >= now() - INTERVAL {{window:UInt32}} SECOND) AS recent
+            FROM (
+                SELECT org, name, max_agents, concat('machine:', name) AS mark
+                FROM loom.machine_identities FINAL
+                WHERE active = 1 AND agent_claim != ''
+            ) AS t
+            LEFT JOIN (
+                SELECT org, namespace, mark, created_at
+                FROM loom.namespaces FINAL
+                ARRAY JOIN tags AS mark
+                WHERE startsWith(mark, 'machine:') AND active = 1
+            ) AS n ON n.org = t.org AND n.mark = t.mark
+            GROUP BY t.org, t.name, t.max_agents
+        )
+        SETTINGS {integrity_census.FINAL_SINGLE_PASS}
 """
 
 
-def _agent_trust_series_from_rows(rows: list[Any]) -> dict[str, list[tuple[float, dict[str, str]]]]:
-    """Pure transform of `_AGENT_TRUSTS_SQL` rows: agents made, and the share
-    of --max-agents they use, per trust."""
-    out: dict[str, list[tuple[float, dict[str, str]]]] = {
-        "agent_trust_agents": [],
-        "agent_trust_used_ratio": [],
+# Under the Postgres authority the trusts live in Postgres and the namespaces in
+# ClickHouse: the auth retention worker reads the active agent trusts from Postgres and has
+# ClickHouse count the live namespaces each machine mark tags, binding no list (one row
+# per mark that tags a live namespace), then joins the two here (`read_agent_trusts`). A
+# gauge thread has no event loop to read Postgres on, so the probe exports that reading.
+_AGENT_MARKS_SQL = f"""
+        SELECT org, mark, count() AS made,
+               countIf(created_at >= now() - INTERVAL {{window:UInt32}} SECOND) AS recent
+        FROM loom.namespaces FINAL
+        ARRAY JOIN tags AS mark
+        WHERE startsWith(mark, 'machine:') AND active = 1
+        GROUP BY org, mark
+        SETTINGS {integrity_census.FINAL_SINGLE_PASS}
+"""
+# An org owing a delivery has these columns read from the head, filtered as the statement
+# filters, so only its live machine-tagged rows are bound.
+_AGENT_MARK_COLUMNS = ("org", "tags", "active", "created_at")
+_AGENT_MARK_WHERE = (
+    "active AND EXISTS (SELECT 1 FROM unnest(tags) AS mark WHERE starts_with(mark, 'machine:'))"
+)
+# not a setting: the agent trust gauges' cache period (metrics_gauges), which it matches
+AGENT_TRUSTS_PERIOD_S = 300.0
+_Series = dict[str, list[tuple[float, dict[str, str]]]]
+# The worker's last reading and the monotonic time it was taken, and when it last tried.
+_agent_trusts: tuple[_Series, float] | None = None
+_agent_trusts_tried = 0.0
+
+
+def _agent_trust_series(
+    trusts: list[tuple[str, str, int]], marks: dict[tuple[str, str], tuple[int, int]]
+) -> _Series:
+    """The four totals of `_AGENT_TRUSTS_SQL` from the trusts (org, name, max_agents) and
+    the live namespaces (made, recent) each (org, mark) tags."""
+    surge = int(settings.otel_trust_surge_agents)
+    counts = [(*marks.get((org, f"machine:{name}"), (0, 0)), cap) for org, name, cap in trusts]
+    return {
+        "agent_trust_agents": [(float(sum(made for made, _, _ in counts)), {})],
+        "agent_trusts_at_cap": [(float(sum(made >= cap for made, _, cap in counts)), {})],
+        "agent_trusts": [(float(len(counts)), {})],
+        "agent_trusts_surging": [(float(sum(recent >= surge for _, recent, _ in counts)), {})],
     }
-    for org, trust, max_agents, made in rows:
-        attrs = {"loom.org": str(org), "loom.trust": str(trust)}
-        out["agent_trust_agents"].append((float(made), attrs))
-        out["agent_trust_used_ratio"].append((float(made) / int(max_agents), attrs))
-    return out
+
+
+async def read_agent_trusts(ch: Any) -> None:
+    """Under the Postgres authority, read the agent trusts' totals for the probe to export,
+    at most once every `AGENT_TRUSTS_PERIOD_S`, a failed try included."""
+    from server.auth import pg_machines
+
+    global _agent_trusts, _agent_trusts_tried
+    if _agent_trusts_tried and time.monotonic() - _agent_trusts_tried < AGENT_TRUSTS_PERIOD_S:
+        return
+    _agent_trusts_tried = time.monotonic()
+    trusts = [
+        (str(t["org"]), str(t["name"]), int(t["max_agents"]))
+        for t in await pg_machines.agent_trusts()
+    ]
+    _agent_trusts = (_agent_trust_series(trusts, await _agent_marks(ch)), time.monotonic())
+
+
+async def _agent_marks(ch: Any) -> dict[tuple[str, str], tuple[int, int]]:
+    """The live namespaces (made, recent) each (org, mark) tags, recent within the surge
+    window as it is set at this read."""
+    from server.core import pg_registry
+
+    # An org owing the registry a delivery, such as one provisioning agents now, is counted
+    # from the head: left out, the gauges would read its trusts as empty.
+    params: dict[str, Any] = {"window": settings.otel_trust_surge_window_s}
+    with pg_registry.patching(_AGENT_MARK_COLUMNS, _AGENT_MARK_WHERE) as registry:
+        source = await registry.source(params)
+        sql = _AGENT_MARKS_SQL.replace("loom.namespaces FINAL", source)
+        rows = await ch.query_all(sql, params=params)
+    return {(str(r["org"]), str(r["mark"])): (int(r["made"]), int(r["recent"])) for r in rows}
+
+
+def _agent_trusts_fresh() -> bool:
+    """Whether this process holds a reading younger than two probe periods: only the
+    process that runs the worker does."""
+    held = _agent_trusts
+    return held is not None and time.monotonic() - held[1] <= 2 * AGENT_TRUSTS_PERIOD_S
+
+
+def _agent_trusts_read() -> _Series | None:
+    """The worker's reading while it is fresh; None (no observation) otherwise."""
+    held = _agent_trusts
+    return held[0] if held is not None and _agent_trusts_fresh() else None
+
+
+setattr(_agent_trusts_read, "reads_here", _agent_trusts_fresh)  # noqa: B010 — a function declares no field
 
 
 def _probe_agent_trusts() -> dict[str, list[tuple[float, dict[str, str]]]]:
-    """The agent trusts' headroom; cached five minutes."""
-    rows = _probe_client().query(_AGENT_TRUSTS_SQL).result_rows
-    return _agent_trust_series_from_rows(list(rows))
+    """The agent trusts' deployment totals; cached five minutes."""
+    params = {
+        "surge": settings.otel_trust_surge_agents,
+        "window": settings.otel_trust_surge_window_s,
+    }
+    rows = _probe_client().query(_AGENT_TRUSTS_SQL, parameters=params).result_rows
+    agents, at_cap, trusts, surging = rows[0] if rows else (0, 0, 0, 0)
+    return {
+        "agent_trust_agents": [(float(agents or 0), {})],
+        "agent_trusts_at_cap": [(float(at_cap or 0), {})],
+        "agent_trusts": [(float(trusts or 0), {})],
+        "agent_trusts_surging": [(float(surging or 0), {})],
+    }
+
+
+# The sources whose newest catalogue contract row says a qualification run lost a word.
+# A contract row is written on a change, and rewritten daily while it is set, so a row
+# older than REQUALIFY_FRESH_S is a source the catalogue no longer refreshes: removed, or
+# no longer assigned. ClickHouse-only also keeps to the active registry rows, so a removed
+# source stops counting at once; under the Postgres authority that table's rows are the
+# first boot's frozen copy, and the age alone decides.
+# not a setting: twice the daily rewrite of a set contract row.
+REQUALIFY_FRESH_S = 2 * 86_400
+
+
+def _requalify_sql(active: str) -> str:
+    """The count, of the newest contract rows that `active`, a further filter, keeps."""
+    return f"""
+        SELECT countIf(JSONExtractRaw(body, 'requalify') NOT IN ('', 'null')) AS sources
+        FROM (
+            SELECT argMax(body, computed_at) AS body
+            FROM loom.knowledge_source_stats
+            WHERE kind = 'contract'{active}
+            GROUP BY org, namespace, source_id
+            HAVING max(computed_at) >= now64(3) - toIntervalSecond({REQUALIFY_FRESH_S})
+        )
+"""
+
+
+_REQUALIFY_PG_SQL = _requalify_sql("")
+_REQUALIFY_SQL = (
+    _requalify_sql(
+        """
+              AND (org, namespace, source_id) IN (
+                  SELECT org, namespace, toString(source_id)
+                  FROM loom.knowledge_sources FINAL
+                  WHERE active)"""
+    )
+    + f"        SETTINGS {integrity_census.FINAL_SINGLE_PASS}\n"
+)
+
+
+def _probe_requalify() -> _Series:
+    """The sources whose qualification lost a word, deployment-wide; cached five
+    minutes."""
+    sql = _REQUALIFY_PG_SQL if pg.enabled() else _REQUALIFY_SQL
+    rows = _probe_client().query(sql).result_rows
+    return {"requalify_sources": [(float(rows[0][0] if rows else 0), {})]}
+
+
+# The permission rechecks of the last 15 minutes by source kind: the verify legs' live.leg
+# rows, which only a recheck files under a mirror. A leg ends other than `searched` when
+# the upstream failed and when the caller's access could not be verified, since the access
+# step runs inside the leg. Legs that say the kind cannot be rechecked for the caller are
+# left out, and a kind with fewer than `min_legs` legs gives no row, so the gauge carries a
+# share and never a volume.
+_PERMISSION_RECHECK_SQL = f"""
+SELECT JSONExtractString(subject, 'operation_id') AS kind,
+       countIf(JSONExtractString(subject, 'state') != 'searched') / count() AS unavailable
+FROM loom.audit_log
+WHERE ts > now() - INTERVAL 15 MINUTE
+  AND event_type = 'live.leg'
+  AND {mirror_name_sql("namespace")}
+  AND JSONExtractString(subject, 'engine') = 'native'
+  AND JSONExtractString(subject, 'state') != 'not_found'
+  AND NOT (JSONExtractString(subject, 'state') = 'skipped'
+           AND JSONExtractString(subject, 'reason') = 'identity')
+GROUP BY kind
+HAVING count() >= {{min_legs:UInt32}}
+ORDER BY kind
+LIMIT 1000
+"""
+# not a setting: below it a share says nothing (the live leg alert's floor)
+RECHECK_SHARE_MIN_LEGS = 20
+
+
+def _probe_permission_recheck() -> dict[str, list[tuple[float, dict[str, str]]]]:
+    """The share of permission rechecks that could not be checked live, by source kind;
+    cached five minutes."""
+    rows = (
+        _probe_client()
+        .query(_PERMISSION_RECHECK_SQL, parameters={"min_legs": RECHECK_SHARE_MIN_LEGS})
+        .result_rows
+    )
+    return {
+        "permission_recheck_unavailable": [
+            (float(share), {"kind": str(kind)}) for kind, share in rows
+        ]
+    }
+
+
+# Ops' reads of the document vector index in the last ten minutes, and their vector index
+# cache misses, per replica. A worker's statements carry `worker.<name>` and stay out: the
+# build's reads load graphs on purpose. `system.query_log` is per server, so the read goes
+# through every replica of LOOM_CH_CLUSTER, a name its pattern keeps to [A-Za-z0-9_.-].
+_INDEX_CACHE_SQL = """
+SELECT hostName() AS replica,
+       count() AS reads,
+       sum(ProfileEvents['VectorSimilarityIndexCacheMisses']) AS misses
+FROM {source}
+WHERE event_date >= toDate(now() - INTERVAL 10 MINUTE)
+  AND event_time > now() - INTERVAL 10 MINUTE
+  AND type = 'QueryFinish'
+  AND query_kind = 'Select'
+  AND has(tables, concat({{loom_db:String}}, '.chunk_vectors'))
+  AND NOT startsWith(log_comment, 'worker.')
+GROUP BY replica
+SETTINGS skip_unavailable_shards = 1
+"""
+
+
+def _query_log_rows(sql: str, parameters: dict[str, Any] | None = None) -> list[Any]:
+    """The rows of `sql` with `{source}` read as every replica's query log over
+    LOOM_CH_CLUSTER, or as this server's alone with no cluster or one it does not know."""
+    client = _probe_client()
+    cluster = settings.ch_cluster
+    source = f"clusterAllReplicas('{cluster}', system.query_log)" if cluster else "system.query_log"
+    try:
+        rows: list[Any] = client.query(sql.format(source=source), parameters=parameters).result_rows
+    except Exception as e:
+        if not cluster or error_code(e) != CLUSTER_DOESNT_EXIST:
+            raise
+        local = sql.format(source="system.query_log")
+        rows = client.query(local, parameters=parameters).result_rows
+    return rows
+
+
+def _probe_index_cache() -> dict[str, list[tuple[float, dict[str, str]]]]:
+    """The document index reads and their cache misses, by replica."""
+    rows = _query_log_rows(_INDEX_CACHE_SQL)
+    return {
+        "document_index_reads": [(float(n), {"replica": str(r)}) for r, n, _ in rows],
+        "document_index_cache_misses": [(float(m or 0), {"replica": str(r)}) for r, _, m in rows],
+    }
+
+
+def _probe_backups() -> dict[str, list[tuple[float, dict[str, str]]]]:
+    """Each table group's age from its newest restorable backup, and its recovery point:
+    one read of loom.backup_points (`backup_groups.restorable_set`)."""
+    from server.core import backup_groups, backup_points
+    from server.core.datetimes import naive_utc_now
+
+    result = _probe_client().query(backup_points.RESTORABLE_SQL)
+    rows = [dict(zip(result.column_names, r, strict=True)) for r in result.result_rows]
+    reading = backup_groups.restorable_set(backup_points.head_rows(rows))
+    return backup_groups.age_series(reading, naive_utc_now())
+
+
+def _probe_restore_drill() -> dict[str, list[tuple[float, dict[str, str]]]]:
+    """Whether the newest restore drill failed, no point while none is recorded: its status
+    alone, read apart from the backup ages, so a drill row that does not read never
+    silences them."""
+    from server.core import backup_points
+
+    rows = _probe_client().query(backup_points.LATEST_DRILL_STATUS_SQL).result_rows
+    return {"restore_drill_failed": [(float(status != "completed"), {}) for (status,) in rows]}
+
+
+def _probe_replicas() -> dict[str, list[tuple[float, dict[str, str]]]]:
+    """The ClickHouse replicas of the read receipts' table that are not active
+    (`replica_shape`): 0 on one server and on shared storage, no point when the shape
+    cannot be told."""
+    from server.core import replica_shape
+    from server.core.ch_names import database
+
+    result = _probe_client().query(replica_shape.SHAPE_SQL, parameters={"db": database()})
+    shape = replica_shape.classify(
+        [dict(zip(result.column_names, r, strict=True)) for r in result.result_rows]
+    )
+    if shape.kind == "unknown":
+        return {"replicas_inactive": []}
+    inactive = (
+        0 if shape.kind in ("single_server", "shared_storage") else shape.replicas - shape.active
+    )
+    return {"replicas_inactive": [(float(max(0, inactive)), {})]}
+
+
+# The ClickHouse CPU of each search's statements of a leg over the last ten minutes, and
+# its median and 95th percentile per leg. A leg's statements end their `log_comment` with
+# `leg:<leg>:<search>` (`leg_work.comment_word`), so a statement without one, a build's
+# before it, counts nowhere, and only the named legs make a series. The CPU expression is
+# the usage rollup's. It sums every statement that ran: one that a cut, a deadline or
+# `max_execution_time` stopped is logged as `ExceptionWhileProcessing` with the CPU it
+# spent, and one refused before it started spent none.
+_SEARCH_LEG_CPU_SQL = """
+SELECT leg,
+       count() AS searches,
+       quantileExact(0.5)(cpu_s) AS p50,
+       quantileExact(0.95)(cpu_s) AS p95
+FROM (
+    SELECT extract(log_comment, '(?:^| )leg:([a-z_]+):') AS leg,
+           extract(log_comment, '(?:^| )leg:[a-z_]+:([0-9a-f]+)') AS search,
+           sum(ProfileEvents['UserTimeMicroseconds'] + ProfileEvents['SystemTimeMicroseconds'])
+               / 1e6 AS cpu_s
+    FROM {source}
+    WHERE event_date >= toDate(now() - INTERVAL 10 MINUTE)
+      AND event_time > now() - INTERVAL 10 MINUTE
+      AND type IN ('QueryFinish', 'ExceptionWhileProcessing')
+      AND query_kind = 'Select'
+      AND position(log_comment, 'leg:') > 0
+    GROUP BY leg, search
+)
+WHERE leg IN {{legs:Array(String)}} AND search != ''
+GROUP BY leg
+ORDER BY leg
+SETTINGS skip_unavailable_shards = 1
+"""
+
+
+def _probe_search_legs() -> dict[str, list[tuple[float, dict[str, str]]]]:
+    """Each search leg's searches of the last ten minutes and the median and 95th
+    percentile of their ClickHouse CPU seconds."""
+    rows = _query_log_rows(_SEARCH_LEG_CPU_SQL, {"legs": list(SEARCH_LEGS)})
+    return {
+        "search_leg_cpu_seconds": [
+            (float(cpu or 0), {"leg": str(leg), "quantile": quantile})
+            for leg, _, p50, p95 in rows
+            for quantile, cpu in (("0.5", p50), ("0.95", p95))
+        ],
+        "search_leg_searches": [(float(n), {"leg": str(leg)}) for leg, n, _, _ in rows],
+    }
 
 
 def _state_gauge_probes() -> dict[str, Any]:
     """The probe callables `register_state_gauges` wires, named once."""
-    # The fast probe (per-replica counters, 30 s) runs in
-    # every process; the whole-table censuses run where the lease is.
+    # The fast probe (per-replica counters, 30 s) runs in every process; the whole-table
+    # censuses and the replica-wide cache read run where the lease is.
     return {
         "ch_probe": _probe_state,
         "code_probe": _census_only(_probe_code_state),
-        "retention_probe": _census_only(_probe_retention),
-        "agent_labels_probe": _census_only(_probe_agent_labels),
         "storage_probe": _census_only(_probe_storage),
-        "agent_trusts_probe": _census_only(_probe_agent_trusts),
+        # Under the Postgres authority the auth retention worker's reading, exported where
+        # that worker runs.
+        "agent_trusts_probe": (
+            _agent_trusts_read if pg.enabled() else _census_only(_probe_agent_trusts)
+        ),
+        "index_cache_probe": _census_only(_probe_index_cache),
+        "backup_probe": _census_only(_probe_backups),
+        "restore_drill_probe": _census_only(_probe_restore_drill),
+        "replicas_probe": _census_only(_probe_replicas),
+        "search_leg_probe": _census_only(_probe_search_legs),
+        # Under the Postgres authority the source sync worker's reading, exported where that
+        # worker runs.
+        "slack_follow_probe": (
+            _slack_follow_reading if pg.enabled() else _census_only(_probe_slack_follow)
+        ),
+        "unshare_probe": _unshare_reading if pg.enabled() else _census_only(_probe_unshare),
+        # Both tables stay in ClickHouse under either authority.
+        "requalify_probe": _census_only(_probe_requalify),
+        "recording_stall_probe": None if pg.enabled() else _census_only(_probe_recording_stall),
+        # The audit log is in ClickHouse under either authority.
+        "permission_recheck_probe": _census_only(_probe_permission_recheck),
     }
 
 
-def _probe_retention() -> dict[str, list[tuple[float, dict[str, str]]]]:
-    """Per-org retention census; the caller caches it on the slow clock."""
-    client = _probe_client()
-    rows = client.query(_RETENTION_SQL, parameters={"stale": RETENTION_STALE_DAYS}).result_rows
-    return _retention_series_from_rows(list(rows))
+# The tier-lag series the code probe exports, by the count each reads.
+_LAG_SERIES: dict[str, str] = {
+    "code_tiers_behind": "behind",
+    "code_tiers_measured": "measured",
+    "code_tiers_unmeasured": "unmeasured",
+    "code_tiers_behind_orgs": "behind_orgs",
+    "code_tiers_unmeasured_orgs": "unmeasured_orgs",
+}
 
 
 def _probe_code_state() -> dict[str, list[tuple[float, dict[str, str]]]]:
-    """One round-trip for every per-namespace code-plane gauge.
-
-    Per namespace, so a stalled second repo is not hidden behind a healthy
-    first, with the compiler tiers, the PR cursor, indexing errors, the embed
-    backlog and symbol counts beside the watermarks. One UNION ALL keeps it
-    a single query; its own 60s cache in `register_state_gauges` keeps the
-    watermark read to one a minute, and the FINAL counts ride their own
-    hourly clock (below).
-
-    Returns ``{series_key: [(value, {"loom.org": .., "loom.namespace": ..}), ...]}``.
-    """
-    client = _probe_client()
-    rows = list(client.query(_CODE_STATE_SQL).result_rows)
-    # The FINAL counts over the four code tables read every live code row (GBs a call on
-    # a large deployment) for figures that move once an index run. The statement above
-    # reads the small state table and, of every link row, only its repository. So the
-    # counts refresh on their own, slower clock: LOOM_OTEL_CODE_COUNTS_CACHE_S, default
-    # an hour, 0 = every call.
-    ttl = float(settings.otel_code_counts_cache_s)
-    now_m = time.monotonic()
-    never = float(_CODE_COUNTS_CACHE["at"]) <= 0.0  # monotonic() may be < ttl after boot
-    if ttl <= 0 or never or now_m - float(_CODE_COUNTS_CACHE["at"]) >= ttl:
-        _CODE_COUNTS_CACHE["rows"] = list(client.query(_CODE_COUNTS_SQL).result_rows)
-        _CODE_COUNTS_CACHE["at"] = now_m
-    rows.extend(_CODE_COUNTS_CACHE["rows"])
-    import datetime as _dt
-
-    series = _code_series_from_rows(rows, now=_dt.datetime.now(_dt.UTC))
-    series.update(_code_lag_series(rows))
-    series.update(_grep_wrong_abstain_series(client, now_m))
-    return series
-
-
-# The code.grep wrong-abstain gate — the ledger's literal
-# abstains of the trailing 24 h recounted against the live chunks, one scan
-# per namespace that has any (hundreds of MB of `content` on a large repo). Its
-# own clock: LOOM_OTEL_CODE_GREP_REPLAY_CACHE_S, default an hour, 0 = off.
-_GREP_REPLAY_CACHE: dict[str, Any] = {"at": 0.0, "series": {}}
-
-
-def _grep_wrong_abstain_series(
-    client: Any, now_m: float
-) -> dict[str, list[tuple[float, dict[str, str]]]]:
-    ttl = float(settings.otel_code_grep_replay_cache_s)
-    if ttl <= 0:
-        return {}
-    never = float(_GREP_REPLAY_CACHE["at"]) <= 0.0
-    if never or now_m - float(_GREP_REPLAY_CACHE["at"]) >= ttl:
-        from server.observability import grep_replay_probe
-
-        _GREP_REPLAY_CACHE["series"] = grep_replay_probe.probe(client, hours=24)
-        _GREP_REPLAY_CACHE["at"] = now_m
-    return dict(_GREP_REPLAY_CACHE["series"])
-
-
-# A git object id. The watermarks come from `loom.code_index_state`, and a
-# compiler-tier watermark is the `commit_sha` a namespace writer sent to
-# code.scip_ingest: a value starting with `-` would reach `git log` as an
-# option (`--output=<path>` writes a file), so anything else is refused.
-_OBJECT_ID = re.compile(r"[0-9a-f]{7,64}")
-
-
-def _git_lag(git_dir: str, since: str, until: str) -> tuple[int, float]:
-    """First-parent commits in since..until and the committer time (unix s) of the
-    oldest of them, via the bare clone; (0, 0.0) when caught up, (-1, 0.0) if unknown
-    (including a watermark that is not an object id). Synchronous on purpose: the
-    probe runs off the export thread."""
-    import subprocess
-
-    if since == until:
-        return 0, 0.0
-    if not (_OBJECT_ID.fullmatch(since) and _OBJECT_ID.fullmatch(until)):
-        return -1, 0.0
-    try:
-        out = subprocess.run(
-            ["git", "-C", git_dir, "log", "--first-parent", "--format=%ct", f"{since}..{until}"],
-            capture_output=True,
-            text=True,
-            timeout=20,  # not a setting: past it the probe reports unknown, not a slow mirror
-            check=True,
-        ).stdout.split()
-        # newest first: the last line is the first commit the watermark has not reached
-        return len(out), float(out[-1]) if out else 0.0
-    except Exception:  # noqa: BLE001 — unknown, never a crash in the probe
-        return -1, 0.0
-
-
-def _git_tip(git_dir: str, branch: str) -> str:
-    import subprocess
-
-    try:
-        return subprocess.run(
-            ["git", "-C", git_dir, "rev-parse", f"refs/heads/{branch}"],
-            capture_output=True,
-            text=True,
-            timeout=20,  # not a setting: past it the probe reports unknown, not a slow mirror
-            check=True,
-        ).stdout.strip()
-    except Exception:  # noqa: BLE001 — an unreadable repo exports no lag point
-        return ""
-
-
-def _code_lag_series(
-    rows: Any, *, tip_of: Any = _git_tip, lag_of: Any = _git_lag, now: float | None = None
-) -> dict[str, list[tuple[float, dict[str, str]]]]:
-    """Per-tier lag between a watermark and what it trails, per configured repo.
-
-    The age gauges measure time since a watermark last advanced, which for a
-    release branch that receives a backport a week apart is the age of the
-    last commit, not staleness. Lag is the honest signal, in two units:
-
-    - commits: `index_lag_commits` = git_head..tip, `scip_lag_commits{tier}` =
-      <tier watermark>..git_head for every compiler tier with a watermark;
-    - seconds: `tier_lag_seconds{tier}` = now minus the committer time of the
-      oldest commit the tier has not reached (tier `fast` against the tip, a
-      compiler tier against git_head); 0 when caught up. A watermark that stops
-      while git_head moves grows this without bound, whatever the worker's last
-      status says.
-
-    A repository holding a live memory link (a `links` row) also reads how far its
-    links trail the index, `memory_links_checked`..git_head, as `memory_link_lag_commits`
-    and `memory_link_lag_seconds`; one holding none reads neither.
-
-    -1 commits (unknown) is not observed, nor is a repo whose mirror is not on this
-    host (still cloning, or LOOM_GIT_HISTORY=none)."""
-    import time as _time
-
-    if settings.git_history == "none":
-        return {}
-    try:
-        inputs = state_inputs()
-        repos = inputs.code_repos()
-    except Exception:  # noqa: BLE001 — an unreadable repo config exports no lag points
-        return {}
-    now_s = _time.time() if now is None else now
-    state: dict[tuple[str, str], dict[str, str]] = {}
-    linked: set[tuple[str, str]] = set()
-    for org, namespace, key, _value, text in rows:
-        key = str(key)
-        if key.startswith("state:"):
-            state.setdefault((str(org), str(namespace)), {})[key[len("state:") :]] = str(text or "")
-        elif key == "links":
-            linked.add((str(org), str(namespace)))
-    out: dict[str, list[tuple[float, dict[str, str]]]] = {}
-
-    def _lag(git_dir: str, since: str, until: str) -> tuple[float, float] | None:
-        """(commits, seconds) `since` trails `until` by; None when unknown."""
-        n, oldest = lag_of(git_dir, since, until)
-        if n < 0:
-            return None
-        return float(n), max(0.0, now_s - oldest) if n > 0 and oldest > 0 else 0.0
-
-    def _emit(
-        git_dir: str, series: str, since: str, until: str, base: dict[str, str], tier: str
-    ) -> None:
-        lag = _lag(git_dir, since, until)
-        if lag is None:
-            return
-        # the fast tier's commit series carries no tier attribute
-        out.setdefault(series, []).append(
-            (lag[0], base if tier == "fast" else {**base, "tier": tier})
-        )
-        out.setdefault("code_tier_lag_seconds", []).append((lag[1], {**base, "tier": tier}))
-
-    for cfg in repos:
-        st = state.get((cfg.org, cfg.namespace))
-        if not st or not st.get("git_head"):
-            continue
-        base = {"loom.org": cfg.org, "loom.namespace": cfg.namespace}
-        head = st["git_head"]
-        tip = tip_of(cfg.git_dir, cfg.git_branch)
-        if tip:
-            _emit(cfg.git_dir, "code_index_lag_commits", head, tip, base, "fast")
-        for t in inputs.compiler_tiers:
-            if st.get(t.watermark_key):
-                wm = st[t.watermark_key]
-                _emit(cfg.git_dir, "code_scip_lag_commits", wm, head, base, t.producer)
-        if (cfg.org, cfg.namespace) in linked:
-            # '' before the first recheck and while a full one is owed: unknown, no point
-            behind = _lag(cfg.git_dir, st.get("memory_links_checked", ""), head)
-            if behind is not None:
-                out.setdefault("memory_link_lag_commits", []).append((behind[0], base))
-                out.setdefault("memory_link_lag_seconds", []).append((behind[1], base))
+    """The fleet code-tier lag counts and the entries whose content drift outpaces
+    repair (a `reconcile` count of stale paths above what one pass heals), over the
+    configured entries this deployment indexes itself: one read of
+    loom.code_index_state, no git and no code-row table. Every count exports its zeros,
+    one point per tier the deployment runs."""
+    inputs = state_inputs()
+    entries = {(c.org, c.namespace) for c in inputs.code_repos()}
+    keys = [*inputs.code_lag_state_keys, "reconcile"]
+    rows = _probe_client().query(_CODE_STATE_SQL, parameters={"keys": keys}).result_rows
+    states: dict[tuple[str, str], dict[str, Any]] = {e: {} for e in entries}
+    for org, namespace, key, value, updated_at in rows:
+        state = states.get((str(org), str(namespace)))
+        if state is not None:
+            state[str(key)] = {"value": str(value or ""), "updated_at": updated_at}
+    counts = inputs.code_tier_lag_counts(states)
+    out: dict[str, list[tuple[float, dict[str, str]]]] = {
+        series: [(float(c[name]), {"tier": tier}) for tier, c in sorted(counts.items())]
+        for series, name in _LAG_SERIES.items()
+    }
+    heal = settings.code_reconcile_heal_per_pass
+    stale = sum(_stale_paths(state) > heal for state in states.values())
+    out["code_entries_with_stale_files"] = [(float(stale), {})]
     return out
 
 
-def _code_series_from_rows(rows: Any, *, now: Any) -> dict[str, list[tuple[float, dict[str, str]]]]:
-    """Pure transform of `_probe_code_state`'s rows into gauge series.
-
-    Ages are `now - updated_at` of the watermark row, except `pr_cursor`,
-    whose VALUE is the datetime that matters (the `updated_at` of the newest
-    merged PR the sync has seen — how far behind GitHub the history is); the
-    row's own `updated_at` is the fallback when the value does not parse.
-    """
-    import datetime as _dt
-
-    out: dict[str, list[tuple[float, dict[str, str]]]] = {}
-    for org, namespace, key, value, text in rows:
-        attrs = {"loom.org": str(org), "loom.namespace": str(namespace)}
-        key = str(key)
-        if key.startswith("state:"):
-            state_key = key[len("state:") :]
-            if state_key == "reconcile":
-                # value column = stale path count written by the ingest worker's
-                # content reconciliation (code/app/index/reconcile.py)
-                try:
-                    out.setdefault("code_stale_files", []).append((float(text or 0), attrs))
-                except (TypeError, ValueError):
-                    pass
-                continue
-            series = _CODE_STATE_GAUGES.get(state_key)
-            if series is None:
-                continue
-            ts = _dt.datetime.fromtimestamp(float(value), tz=_dt.UTC)
-            if state_key == "pr_cursor" and text:
-                try:
-                    cursor = _dt.datetime.fromisoformat(str(text))
-                    if cursor.tzinfo is None:
-                        cursor = cursor.replace(tzinfo=_dt.UTC)
-                    ts = cursor
-                except ValueError:
-                    pass
-            out.setdefault(series, []).append((max(0.0, (now - ts).total_seconds()), attrs))
-        elif key == "files_errored":
-            out.setdefault("code_files_errored", []).append((float(value), attrs))
-        elif key == "embed_backlog":
-            out.setdefault("code_embed_backlog", []).append((float(value), attrs))
-        elif key == "edges_unqualified":
-            out.setdefault("code_edges_unqualified", []).append((float(value), attrs))
-        elif key == "edges_low_confidence":
-            out.setdefault("code_edges_low_confidence", []).append((float(value), attrs))
-        elif key.startswith("symbols:"):
-            tier = key[len("symbols:") :]
-            tier = tier if tier in ("treesitter", "scip") else "other"
-            out.setdefault("code_symbols", []).append((float(value), {**attrs, "tier": tier}))
-        elif key.startswith("links:"):
-            link_state = key[len("links:") :]
-            out.setdefault("memory_code_links", []).append(
-                (float(value), {**attrs, "state": link_state})
-            )
-    return out
+def _stale_paths(state: dict[str, Any]) -> int:
+    """The stale paths the entry's last content reconciliation found; 0 when unread."""
+    value = str((state.get("reconcile") or {}).get("value") or "")
+    return int(value) if value.isdigit() else 0

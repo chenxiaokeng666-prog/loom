@@ -8,7 +8,7 @@ import threading
 from collections.abc import AsyncIterator, Callable
 from contextlib import nullcontext
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import google.auth
 import httpx
@@ -16,6 +16,7 @@ import pytest
 from google.auth import transport
 from google.auth.exceptions import DefaultCredentialsError
 
+from server.clients import _retry
 from server.clients._http import _build, _on_request
 from server.core.errors import AssistantUpstreamError, GatewayRequiredError
 from server.llm import customer, traits, vertex, vertex_auth
@@ -49,7 +50,7 @@ def credentials(monkeypatch: pytest.MonkeyPatch) -> Credentials:
     monkeypatch.setattr(traits, "_TRAITS", {})
     monkeypatch.setattr(settings, "vertex_project", _PROJECT)
     monkeypatch.setattr(settings, "vertex_location", "us-central1")
-    monkeypatch.setattr(settings, "llm_retry_max_wait_s", 0)
+    monkeypatch.setattr(_retry, "_sleep", AsyncMock())  # a retry's backoff waits no time
     return adc
 
 
@@ -312,6 +313,53 @@ async def test_adc_network_call_obeys_the_completion_deadline(
     assert 0 < timeout <= 1.0
 
 
+async def test_a_credential_refresh_answered_a_redirect_asks_no_other_address(
+    credentials: Credentials, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a credential refresh answered a redirect sends a request to the
+    address its `Location` names, or ends with another error than the one a credential
+    service that cannot be reached gives."""
+    import requests
+    from requests.adapters import BaseAdapter
+
+    asked: list[requests.PreparedRequest] = []
+
+    class Recording(BaseAdapter):
+        def send(self, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
+            asked.append(request)
+            answer = requests.Response()
+            answer.request, answer.url, answer._content = request, str(request.url), b"{}"
+            answer.status_code = 200
+            if httpx.URL(str(request.url)).host == "identity.example":
+                answer.status_code = 307
+                answer.headers["Location"] = "https://other.example/token"
+            return answer
+
+        def close(self) -> None:
+            return None
+
+    class Session(requests.Session):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mount("https://", Recording())
+
+    def refresh(request: transport.Request, method: str, url: str, headers: dict[str, str]) -> None:
+        request(
+            "https://identity.example/token",
+            method="POST",
+            body=b"assertion=word-a",
+            headers={"x-made-up": "word-b"},
+        )
+        headers["authorization"] = "Bearer test-token-1"
+
+    monkeypatch.setattr(requests, "Session", Session)
+    monkeypatch.setattr(credentials, "before_request", refresh)
+    with pytest.raises(httpx.ConnectError) as unreached:
+        await vertex_auth.headers("https://aiplatform.googleapis.com", 5.0)
+    assert str(unreached.value) == "Could not reach the Google credential service"
+    assert [str(request.url) for request in asked] == ["https://identity.example/token"]
+
+
 async def test_vertex_cannot_bypass_gateway_or_an_assistant_tool_budget(
     credentials: Credentials,
     model_responses: tuple[list[httpx.Request], list[httpx.Response]],
@@ -411,10 +459,33 @@ async def test_empty_token_limited_reply_counts_both_completions_before_returnin
     first, second = (
         json.loads(request.content)["generationConfig"]["maxOutputTokens"] for request in sent
     )
-    assert second > first == 20
+    # The re-send asks for the caller's cap plus the reserve ceiling.
+    assert (first, second) == (20, 20 + settings.llm_hidden_reasoning_reserve_max)
     assert result.text == "answer"
+    # The result counts both sends, as the ledger does.
+    assert (result.tokens_in, result.tokens_out, result.cached_input_tokens) == (120, 22, 40)
     assert usage.llm_calls == 2
     assert usage.llm_output_tokens == 22
+
+
+async def test_a_cut_request_that_already_carried_the_ceiling_is_not_sent_again(
+    credentials: Credentials, model_responses: tuple[list[httpx.Request], list[httpx.Response]]
+) -> None:
+    sent, responses = model_responses
+    responses.append(_completion("", stop="MAX_TOKENS"))
+    client = vertex.VertexLLMClient(_MODEL)
+    # A reserve at the ceiling: the first request carries the caller's cap plus the
+    # ceiling, all the room a re-send would ask for.
+    ceiling = settings.llm_hidden_reasoning_reserve_max
+    traits.note_hidden(client.model, ceiling)
+    with cost_accumulator.isolated_op() as usage:
+        result = await client.complete("", "my note", 20)
+    (request,) = sent
+    assert json.loads(request.content)["generationConfig"]["maxOutputTokens"] == 20 + ceiling
+    assert (result.text, result.stop_reason) == ("", "length")
+    # The result and the ledger count the one send.
+    assert (result.tokens_in, result.tokens_out, result.cached_input_tokens) == (60, 11, 20)
+    assert (usage.llm_calls, usage.llm_output_tokens) == (1, 11)
 
 
 @pytest.mark.parametrize("model", ["https://other.example/model", "gemini-foo/../bar", ""])

@@ -27,6 +27,7 @@ async def test_content_identity_and_pending_head_are_exact() -> None:
     ch = get_client()
     set_query_tag("test.checked_document_content")
     row = documents.build_document_row(
+        prior=None,
         org=org,
         namespace=mirror,
         source_uri=uri,
@@ -48,7 +49,9 @@ async def test_content_identity_and_pending_head_are_exact() -> None:
     )
     try:
         await ch.connect()
-        await ch.insert("loom.documents", [row])
+        # A copy: the insert stamps the namespace's retention on the row it is given,
+        # and `row` stays what the read answers.
+        await ch.insert("loom.documents", [{**row}])
         if pg.enabled():
             assert await source_documents.contents(org, mirror, uri, 10, 0) is None
             await pg_documents.commit([row], over={}, targets={uri: 1})
@@ -66,7 +69,7 @@ async def test_content_identity_and_pending_head_are_exact() -> None:
         if pg.enabled():
             await pg_documents.commit([next_row], over={uri: 10}, targets={uri: 1})
         else:
-            await ch.insert("loom.documents", [next_row])
+            await ch.insert("loom.documents", [{**next_row}])
         assert await source_documents.contents(org, mirror, uri, 10, 0) is None
         current = await source_documents.contents(org, mirror, uri, 11, 0)
         assert current is not None and current.model_dump() == next_row
@@ -155,6 +158,7 @@ async def test_list_projection_and_count_stay_in_one_live_copy(content: str) -> 
     ch = get_client()
     set_query_tag("test.checked_list_projection")
     row = documents.build_document_row(
+        prior=None,
         org=org,
         namespace=mirror,
         source_uri=uri,
@@ -193,7 +197,7 @@ async def test_list_projection_and_count_stay_in_one_live_copy(content: str) -> 
     ]
     try:
         await ch.connect()
-        await ch.insert("loom.documents", [row])
+        await ch.insert("loom.documents", [{**row}])
         await ch.insert(
             "loom.chunks",
             [*chunks, {**chunks[0], "chunk_idx": 99, "chunk_metadata": '{"revision":1}'}],
@@ -217,6 +221,7 @@ async def test_list_projection_and_count_stay_in_one_live_copy(content: str) -> 
                 "version",
                 "revision",
                 "title",
+                "source_class",
                 "description",
                 "tags",
                 "ingested_at",
@@ -225,8 +230,26 @@ async def test_list_projection_and_count_stay_in_one_live_copy(content: str) -> 
                 "blob_size",
                 "blob_content_type",
                 "original_filename",
+                "actor",
+                "format",
+                "ingestion_id",
             )
-        } | {"content_preview": content.encode("utf-8")[:220].decode("utf-8", "replace")}
+        } | {
+            "content_preview": content.encode("utf-8")[:220].decode("utf-8", "replace"),
+            # The row's metadata holds no source link, date, name, repository path or
+            # ingested format.
+            "source_link": "",
+            "source_modified_at": "",
+            "source_name": "",
+            "repo_path": "",
+            "ingested_format": "",
+            # Its extraction found no hidden passage, and nobody has reviewed one.
+            "hidden_json": "",
+            "hidden_checked": 0,
+            "hidden_visible": [],
+            "hidden_visible_by": "",
+            "hidden_reviewed": [],
+        }
         assert await source_documents.list_chunk_count(org, mirror, uri, 0, serving) == 2
         assert (
             await source_documents.list_projection(org + "-other", mirror, uri, row["version"], 0)
@@ -281,8 +304,12 @@ async def test_list_discovery_pages_all_families_and_shadows_ordinary_rows(monke
     set_query_tag("test.checked_list_discovery")
     at = datetime.now(UTC).replace(microsecond=0, tzinfo=None)
 
-    def document(namespace, uri, tags):
+    listed = to_json(AccessList(anyone=True))
+
+    def document(namespace, uri, tags, access=listed):
+        """A mirror's copy with its list, or with `access=""` an ordinary document."""
         return documents.build_document_row(
+            prior=None,
             org=org,
             namespace=namespace,
             source_uri=uri,
@@ -296,7 +323,7 @@ async def test_list_discovery_pages_all_families_and_shadows_ordinary_rows(monke
             agent="fixture",
             actor="process:fixture",
             source_class="external",
-            access_json=to_json(AccessList(anyone=True)),
+            access_json=access,
         )
 
     rows = [document(first, f"gdrive:{i:04d}#" + sid, ["source-id:" + sid]) for i in range(130)]
@@ -340,13 +367,13 @@ async def test_list_discovery_pages_all_families_and_shadows_ordinary_rows(monke
         async with source_documents.list_candidates(org + "-other", sources, ["anyone"]) as stream:
             assert [row async for row in stream] == []
 
-        published = document("team", "gdrive:0000", [])
-        retired = {**document("team", "gdrive:retired", []), "superseded_at": at}
+        published = document("team", "gdrive:0000", [], access="")
+        retired = {**document("team", "gdrive:retired", [], access=""), "superseded_at": at}
         await ch.insert("loom.documents", [published, retired])
         pairs = [("team", uri) for uri in ("gdrive:0000", "gdrive:retired", "gdrive:head-only")]
         expected_shadows = {("team", "gdrive:0000")}
         if pg.enabled():
-            head_only = document("team", "gdrive:head-only", [])
+            head_only = document("team", "gdrive:head-only", [], access="")
             await pg_documents.commit([head_only], over={}, targets={head_only["source_uri"]: 1})
             expected_shadows.add(("team", "gdrive:head-only"))
         assert await source_documents.ordinary_families(org, pairs) == expected_shadows

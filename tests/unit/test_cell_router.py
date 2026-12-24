@@ -247,6 +247,7 @@ def test_a_new_org_records_at_default_settings(monkeypatch: pytest.MonkeyPatch) 
     from server.core import pg
 
     monkeypatch.setattr(pg, "fetchval", _fetchval)
+    monkeypatch.setattr(pg, "fetchval_in_transaction", _fetchval)
     monkeypatch.setattr(cell, "mode", lambda: "recording")
     monkeypatch.setattr(tenancy, "_held", set())
     asyncio.run(tenancy.ensure_held("new", None))
@@ -266,6 +267,7 @@ def test_a_cli_with_the_router_token_records_in_recording(monkeypatch: pytest.Mo
         return 1 if sql == tenancy._RECORD else None
 
     monkeypatch.setattr(pg, "fetchval", _fetchval)
+    monkeypatch.setattr(pg, "fetchval_in_transaction", _fetchval)
     monkeypatch.setattr(cell, "mode", lambda: "recording")
     monkeypatch.setattr(tenancy, "_held", set())
     asyncio.run(tenancy.ensure_held("acme", None))
@@ -452,7 +454,7 @@ def enforced(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pg, "fetchval", AsyncMock(return_value=None))
     monkeypatch.setattr(cell, "mode", lambda: "enforced")
     monkeypatch.setattr(tenancy, "_held", set())
-    monkeypatch.setattr(tenancy, "_elsewhere", {})
+    tenancy._elsewhere.clear()
     monkeypatch.setattr(tenancy, "_place", AsyncMock(side_effect=AssertionError("placed")))
 
 

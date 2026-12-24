@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import typing
 from typing import Any
 
 import pytest
@@ -18,34 +17,9 @@ from server.operations.registry import ALL_OPERATIONS, OPERATIONS_BY_NAME
 from server.tracker.api.models import TrackerSourceAddInput, TrackerSourceRotateInput
 from server.transport import _common as common
 from server.transport import post_rows
+from tests.unit._credential_fields import credential_fields
 
 SECRET = "s3cret-value-never-audited"
-
-
-def _models_in(annotation: Any) -> list[type[BaseModel]]:
-    """The BaseModel types an annotation holds, through list, Optional and unions."""
-    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-        return [annotation]
-    return [model for arg in typing.get_args(annotation) for model in _models_in(arg)]
-
-
-def _credential_fields(
-    model: type[BaseModel], prefix: str = "", seen: frozenset[type] = frozenset()
-) -> list[str]:
-    """Credential-named fields of a model and of the models its fields hold. A
-    `dict[str, Any]` field has no declared keys, so it cannot be checked here;
-    what the audited ops put in one (a tracker mapping, a contract report) holds
-    no credential."""
-    if model in seen:  # a model that holds itself, directly or not
-        return []
-    seen = seen | {model}
-    found = []
-    for name, info in model.model_fields.items():
-        if is_credential(name):
-            found.append(prefix + name)
-        for inner in _models_in(info.annotation):
-            found.extend(_credential_fields(inner, f"{prefix}{name}.", seen))
-    return found
 
 
 def _subject(op_name: str, input_obj: Any, response: dict[str, Any]) -> dict[str, Any]:
@@ -131,6 +105,38 @@ def test_code_repo_add_audits_what_was_registered_not_what_was_asked() -> None:
     assert subject["authenticated"] is False
 
 
+def test_grants_accept_invite_audits_the_invitation_by_its_hash() -> None:
+    from server.identity.api.models_grants import GrantsAcceptInviteInput
+    from server.identity.domain.invites import invite_id
+
+    accept = GrantsAcceptInviteInput(org="acme", namespace="team", secret=SECRET)
+    subject = _subject("grants.accept_invite", accept, {"namespace": "team", "role": "writer"})
+    _assert_no_credential(subject)
+    assert subject == {
+        "org": "acme",
+        "namespace": "team",
+        "invite_id": invite_id(SECRET),
+        "role": "writer",
+    }
+
+
+def test_grants_invite_audits_who_got_the_role_never_the_address() -> None:
+    from server.identity.api.models_grants import GrantsInviteInput
+
+    asked = GrantsInviteInput(org="acme", namespace="team", to="m@example.com", role="writer")
+    granted = {"outcome": "granted", "role": "writer", "subject": "robin"}
+    assert _subject("grants.invite", asked, granted) == {
+        "org": "acme",
+        "namespace": "team",
+        "role": "writer",
+        "outcome": "granted",
+        "subject": "robin",
+    }
+    invited = {"outcome": "invited", "role": "writer", "subject": "", "invite_id": "h"}
+    subject = _subject("grants.invite", asked, invited)
+    assert subject["invite_id"] == "h" and "m@example.com" not in json.dumps(subject)
+
+
 def test_the_matcher_tells_credentials_from_lookalikes() -> None:
     for name in (
         "password",
@@ -155,7 +161,7 @@ class _Node(BaseModel):
 
 
 def test_the_scan_stops_at_a_model_that_holds_itself() -> None:
-    assert _credential_fields(_Node) == ["password"]
+    assert credential_fields(_Node) == ["password"]
 
 
 def test_the_audit_row_of_a_real_op_carries_its_subject(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -188,13 +194,14 @@ def test_the_audit_row_of_a_real_op_carries_its_subject(monkeypatch: pytest.Monk
 
 
 def test_every_audited_op_with_a_credential_field_declares_its_audit_subject() -> None:
-    # Without one the subject is `audit.input_subject`'s shape, which hashes a
-    # credential: a hash of a short password can be recovered by guessing, so an op
-    # that takes one must leave it out of its row.
+    # Without one the subject is `audit.input_subject`'s shape, which keeps a credential's
+    # length: an op that takes one leaves it out of its row altogether. A `dict[str, Any]`
+    # field has no declared keys, so it cannot be checked here; what the audited ops put
+    # in one (a tracker mapping, a contract report) holds no credential.
     missing = {}
     for op in ALL_OPERATIONS:
         if op.audit and op.audit_subject is None:
-            fields = _credential_fields(op.input_model)
+            fields = credential_fields(op.input_model)
             if fields:
                 missing[op.name] = fields
     assert missing == {}

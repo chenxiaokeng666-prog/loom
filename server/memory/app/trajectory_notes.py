@@ -38,11 +38,17 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from server.core.ch_writes import batched_insert_settings
 from server.core.datetimes import naive_utc_now
 from server.llm import customer
 from server.memory.api.models_crud import MemoryDeleteInput, MemorySetInput
 from server.memory.domain.extraction_policy import with_policy
-from server.memory.domain.transcript_rows import EVENT_SOURCE_TRACE, EVENT_TAG, FROM_OBSERVATION_TAG
+from server.memory.domain.transcript_rows import (
+    EVENT_SOURCE_TRACE,
+    EVENT_TAG,
+    FROM_OBSERVATION_TAG,
+    HINT_KEY_PREFIX,
+)
 from server.observability.genai import llm_stage
 from server.settings.budgets import llm_max_tokens
 
@@ -370,7 +376,7 @@ def hint_entities_for(observations: list[Observation]) -> list[str]:
 
 
 def hint_memory_key(session_id: str) -> str:
-    return f"hint:{hashlib.sha1(session_id.encode()).hexdigest()[:16]}"
+    return f"{HINT_KEY_PREFIX}{hashlib.sha1(session_id.encode()).hexdigest()[:16]}"
 
 
 def session_tag(session_id: str) -> str:
@@ -517,7 +523,7 @@ async def distill_events(
                 from server.core.ch import get_client
 
                 ch = get_client()
-            await ch.insert("loom.operator_edges", edge_rows)
+            await ch.insert("loom.operator_edges", edge_rows, settings=batched_insert_settings())
             res.edges_written = len(edge_rows)
         except Exception as e:  # noqa: BLE001 — recorded in failures
             res.failures.append(f"edges: {type(e).__name__}: {e}")

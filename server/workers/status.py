@@ -11,6 +11,7 @@ right now and when did it last run?".
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -114,16 +115,202 @@ def get_registry() -> WorkerStatusRegistry:
 
 
 def shown_worker_row(row: dict[str, Any]) -> dict[str, Any]:
-    """A registry row as a caller other than the platform admin reads it: without
-    `last_error`, its outcome cut to numbers and flags. The registry is process-wide,
-    so a pass's text and an outcome's strings can name another org."""
-    out = {k: v for k, v in row.items() if k != "last_error"}
+    """A worker's row without the text its pass wrote: no `last_error`, no `namespace`,
+    and its `last_outcome` and `detail` cut to their numbers and flags. A pass runs for
+    every org, so its text and an outcome's strings can name any of them. `/v1/health`
+    and `ops.health` serve a registry row this way to every caller, and
+    `/v1/admin/workers.status` a merged row to a caller some org refuses."""
+    out = {k: v for k, v in row.items() if k not in ("last_error", "namespace")}
     if "last_outcome" in row:
-        outcome = row["last_outcome"] or {}
-        out["last_outcome"] = {
-            k: v for k, v in outcome.items() if isinstance(v, bool | int | float)
-        }
+        out["last_outcome"] = _numbers_and_flags(row["last_outcome"])
+    if "detail" in row:
+        try:
+            stored = json.loads(row["detail"] or "{}")
+        except ValueError:  # a detail cut at its bound is no JSON object
+            stored = None
+        kept = _numbers_and_flags(stored)
+        out["detail"] = json.dumps(kept, sort_keys=True) if kept else ""
     return out
+
+
+def _numbers_and_flags(outcome: Any) -> dict[str, Any]:
+    """The members of `outcome` that are a number or a flag; none of what is no object."""
+    if not isinstance(outcome, dict):
+        return {}
+    return {k: v for k, v in outcome.items() if isinstance(v, bool | int | float)}
+
+
+# The counts of a pass that its `loom.worker_status` row keeps, by worker: the keys a
+# pass may declare with `pass_context.public_counts`. A private pass's row carries them
+# beside its code, so a key here holds a number that names no org, namespace or source.
+PUBLIC_COUNTS: dict[str, frozenset[str]] = {
+    "governance_journal_drainer": frozenset(
+        {
+            "configured",
+            "audit_key_gone",
+            "store_fault",
+            "store_failed",
+            "appended",
+            "stragglers",
+            "dropped_days",
+            "genesis_waiting",
+            "undrained",
+            "oldest_undrained_seconds",
+            "lag_seconds",
+            "head_seq",
+        }
+    ),
+    "knowledge_source_retire": frozenset({"expired_silent", "expired_waiting", "silent_over_day"}),
+    "decision_cascade": frozenset(
+        {
+            "retired",
+            "deleted",
+            "derived_deleted",
+            "kept",
+            "backfilled",
+            "namespaces",
+            "review_records_backfilled",
+        }
+    ),
+    "doc_decision_links": frozenset(
+        {
+            "links_checked",
+            "marks_opened",
+            "marks_updated",
+            "parts_closed",
+            "namespaces",
+            "namespaces_skipped_quiet",
+            "namespaces_behind",
+            "oldest_unchecked_s",
+            "targets_failing",
+            "low_water_age_s",
+        }
+    ),
+    "knowledge_document_purge": frozenset({"purged", "deferred", "left", "records_cleared"}),
+    "link_suggestions": frozenset({"done", "skipped", "failed", "suggested", "capped_namespaces"}),
+    "discussion_turn_backfill": frozenset({"turn", "marker", "section", "pending"}),
+    "knowledge_item_derive": frozenset(
+        {
+            "sources",
+            "examined",
+            "derived",
+            "rewritten",
+            "key_texts_read",
+            "strip_texts_read",
+            "unprocessed",
+            "busy",
+            "aliases_written",
+        }
+    ),
+    "link_target_check": frozenset(
+        {
+            "resolved",
+            "unresolved",
+            "unresolvable_skipped",
+            "rechecked",
+            "retracted",
+            "failed",
+            "namespaces",
+        }
+    ),
+    "knowledge_store_check": frozenset({"checked", "missing", "failed"}),
+    "knowledge_source_probes": frozenset({"planned", "probed", "failed", "skipped", "left"}),
+    "knowledge_source_governance": frozenset(
+        {
+            "released",
+            "cancelled",
+            "held_unreadable",
+            "erasures_finished",
+            "removed",
+            "deferred",
+            "shortened",
+            "candidates_cancelled",
+            "sources",
+            "blocked",
+            "retired_links",
+            "tags_rewritten",
+            "tags_pending",
+            "cards_refreshed",
+            "cards_probed",
+            "index_refreshed",
+            "optout_namespaces",
+            "optout_rewritten",
+            "rolling_sources",
+            "rolling_removed_sources",
+            "rolling_purged_unrederived",
+            "rolling_expired_retired",
+            "rolling_versions_purged",
+            "rolling_deferred",
+            "rolling_decisions_marked",
+            "rolling_decisions_held",
+            "rolling_overdue",
+            "advice_namespaces",
+            "advice_moves",
+            "revocations_done",
+            "revocations_pending",
+        }
+    ),
+    "audit_verifier": frozenset({"lag_seconds", "pending_windows", "windows_closed"}),
+    "oauth_signin_state_sweep": frozenset(
+        {"expired_seen", "batches_deleted", "batches_voided", "reads", "stopped_short"}
+    ),
+    "code_pr_history": frozenset(
+        {
+            "links_resolved",
+            "links_pending",
+            "trailer_markers",
+            "trailers_ambiguous",
+            "pr_reads_queued",
+            "prs_unchanged",
+        }
+    ),
+    "code_pr_decisions": frozenset(
+        {
+            "prs_read",
+            "prs_skipped_too_short",
+            "prs_skipped_daily_cap",
+            "prs_skipped_cost_cap",
+            "prs_skipped_no_model",
+            "prs_skipped_switch_off",
+            "prs_skipped_replaced",
+            "prs_retries_over",
+            "decisions_written",
+            "decisions_already_in_block",
+            "decisions_already_recorded",
+            "decisions_revised",
+            "decisions_retired",
+            "cost_micro_usd",
+        }
+    ),
+}
+
+
+def public_counts_of(ctx: pass_context.PassContext | None) -> dict[str, int]:
+    """The counts `ctx`'s pass declared that its status row keeps: the keys
+    `PUBLIC_COUNTS` names for its worker whose value is an integer of 0 or more. Any
+    other key, a negative number, a float, a bool and a string are dropped."""
+    if ctx is None:
+        return {}
+    return _kept_counts(ctx.worker, ctx.public_counts)
+
+
+def stored_public_counts(worker: str, detail: str) -> dict[str, int]:
+    """The counts a status row's `detail` holds for `worker`, as `public_counts_of`
+    keeps them; empty for a detail that is no JSON object or holds none."""
+    try:
+        body = json.loads(detail) if detail else {}
+    except ValueError:
+        return {}
+    return _kept_counts(worker, body) if isinstance(body, dict) else {}
+
+
+def _kept_counts(worker: str, counts: dict[str, Any]) -> dict[str, int]:
+    kept = PUBLIC_COUNTS.get(worker, frozenset())
+    return {
+        key: value
+        for key, value in counts.items()
+        if key in kept and type(value) is int and value >= 0
+    }
 
 
 @dataclass
@@ -272,10 +459,13 @@ def log_pass_errors(
 
 
 __all__ = [
+    "PUBLIC_COUNTS",
     "WorkerStatus",
     "WorkerStatusRegistry",
     "get_registry",
     "log_pass_errors",
+    "public_counts_of",
     "record_pass",
     "set_worker_identity",
+    "stored_public_counts",
 ]

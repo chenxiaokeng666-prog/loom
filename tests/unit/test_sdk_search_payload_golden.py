@@ -35,6 +35,7 @@ _ONE_AT_A_TIME: list[tuple[str, Any]] = [
     ("alpha", 0.0),
     ("auto_touch", False),
     ("namespace_scope", "all_mine"),
+    ("namespace_scope", "taken_up"),
     ("namespace_scope", ""),
     ("bodies", "unit"),
     ("bodies", ""),
@@ -66,6 +67,7 @@ _ONE_AT_A_TIME: list[tuple[str, Any]] = [
     ("exclude_keys", []),
     ("explain", False),
     ("explain", True),
+    ("coverage", "full"),
     ("as_of_basis", "knowledge_time"),  # a server field through **extra
 ]
 _COMBOS: list[dict[str, Any]] = [

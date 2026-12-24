@@ -79,7 +79,7 @@ async def test_a_merged_row_that_reads_as_high_gets_no_vector(
     async def _no_head(*_a: Any, **_k: Any) -> None:
         return None
 
-    monkeypatch.setattr("server.memory.store.get_by_key", _no_head)
+    monkeypatch.setattr("server.memory.store.get_by_key_for_write", _no_head)
     row = await consolidate._write_canonical(
         _CH(),
         MemoryConsolidateInput(org="o", namespace="n", agent="a"),
@@ -106,15 +106,21 @@ async def test_reindex_stamps_its_rows_above_the_keys_newest_row() -> None:
             self.calls = 0
 
         async def query_all(self, sql: str, params: Any = None) -> list[Any]:
+            if "AS stored_excerpt" in sql or "OFFSET {last:UInt32}" in sql:
+                return []  # no vector whose excerpt holds an escape
             self.calls += 1
             if self.calls == 1:
-                return [{**ident, "version": 10}, {**ident, "memory_key": "k2", "version": 20}]
+                return [
+                    {**ident, "version": 10, "created_at_s": 2},
+                    {**ident, "memory_key": "k2", "version": 20, "created_at_s": 1},
+                ]
             assert "max(version) AS ev" in sql and params["model"] == "m"
             return [{**ident, "ev": 15}]
 
-    rows = await memory_repo.find_memories_to_reindex(
+    rows, position = await memory_repo.find_memories_to_reindex(
         "o", "n", embedding_model="m", force=False, limit=5, ch=_CH()
     )
+    assert position is None  # a page short of the limit is the last
     # above the newer embedding row of k; above its own memory row for k2
     assert [r["version"] for r in rows] == [16, 21]
 
@@ -133,7 +139,12 @@ async def test_restoring_a_high_row_writes_no_embedding_row() -> None:
             raise AssertionError("no embeddings row for a high row")
 
     await restore._restore_embedding_mirror(
-        _CH(), SimpleNamespace(), SimpleNamespace(sensitivity="high"), "semantic", version=1
+        _CH(),
+        SimpleNamespace(),
+        SimpleNamespace(sensitivity="high"),
+        "semantic",
+        version=1,
+        status="active",
     )
 
 

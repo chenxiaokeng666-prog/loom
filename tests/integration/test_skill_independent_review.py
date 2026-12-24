@@ -1,14 +1,17 @@
-"""Only an administrator signed in as a person, who saved no part of a skill revision,
-publishes it.
+"""Only an administrator signed in as a person publishes a skill revision: where the
+namespace requires independent review, one who saved no part of it.
 
-Over HTTP with minted tokens: check, save, decide, get. These tests fail when the author
-of a draft, a service account, a writer or a caller with no token publishes it; when a
+Over HTTP with minted tokens: check, save, decide, get. These tests fail when a service
+account, a writer or a caller with no token publishes a draft, or under independent
+review its author; when the author of a draft cannot publish it, or is not recorded as
+publishing their own, where the review rule is off; when a dry run writes; when a
 reader below WRITER is served a draft or anything but the published revision; when an
-administrator publishes a draft that a token they minted or a child of that token
-saved, before or after that token is revoked; when a draft no person saved is not
-published by one administrator; or when the folder `loom skill pull` writes for a
+administrator publishes, under independent review, a draft that a token they minted or a
+child of that token saved, before or after that token is revoked; when a draft no person saved is not
+published by one administrator; when the folder `loom skill pull` writes for a
 reader is not the published revision, or `loom skill status` calls it current after a
-second publish.
+second publish; or when `skill.usage` counts a look as a fetch, misses a fetch the
+ledger holds, or tells who fetched to a caller below ADMIN.
 
 Runs against a real Control Plane + ClickHouse (LOOM_BASE_URL, LOOM_CH_*).
 """
@@ -25,7 +28,8 @@ import jwt as pyjwt
 import pytest
 
 from server.settings import settings
-from tests.integration._eventually import acl_change_adopted
+from tests.integration._eventually import acl_change_adopted, wait_until
+from tests.integration._resources import decides_as_single_user, require_independent_review
 from tests.integration._skills import Space, folder, manifest_sha
 
 
@@ -46,6 +50,7 @@ def _audit_rows(ch_client: Any, space: Space) -> list[dict[str, Any]]:
 def test_publishing_a_skill_requires_an_independent_human_administrator(
     space: Space, ch_client: Any
 ) -> None:
+    require_independent_review(ch_client, space.org, space.ns)
     name = space.name()
     files = folder(name)
     author = space.person("author@example.test", "writer")
@@ -61,8 +66,11 @@ def test_publishing_a_skill_requires_an_independent_human_administrator(
     assert space.ok("skill.get", viewer, name=name)["found"] is False
     assert space.ok("skill.list", viewer, kind="team")["total"] == 0
 
-    anonymous = space.publish(None, name, saved)
-    assert anonymous.status_code == (401 if settings.auth_required else 403), anonymous.text
+    # A call with no token is no person, except on a single-user server only this machine
+    # reaches, where it is the one user publishing (tests/unit/test_skill_decide.py).
+    if not decides_as_single_user(space.base):
+        anonymous = space.publish(None, name, saved)
+        assert anonymous.status_code == (401 if settings.auth_required else 403), anonymous.text
     refusals = {
         # The op is an administrator's.
         "a writer": (author, ""),
@@ -98,6 +106,10 @@ def test_publishing_a_skill_requires_an_independent_human_administrator(
         "state": "published",
         "revision_state": "published",
         "published_revision": 1,
+        # The draft's text names no operation.
+        "operations": [],
+        "self_published": False,
+        "dry_run": False,
     }
     # The same decision again writes nothing and answers the same.
     assert space.publish(reviewer, name, saved).json() == published.json()
@@ -116,7 +128,6 @@ def test_publishing_a_skill_requires_an_independent_human_administrator(
         "decision": "publish",
         "author": "human:author@example.test",
         "contributors": ["author@example.test"],
-        "note_sha256": recorded["note_sha256"],
         "note_chars": 0,
     }
 
@@ -153,9 +164,10 @@ def _revoke(base: str, org: str, subject: str) -> None:
     assert revoked.status_code == 200, revoked.text
 
 
-def test_an_administrator_never_publishes_what_a_token_they_minted_saved(
+def test_under_independent_review_no_administrator_publishes_what_their_token_saved(
     space: Space, ch_client: Any
 ) -> None:
+    require_independent_review(ch_client, space.org, space.ns)
     alice, bob = space.person("alice@example.test"), space.person("bob@example.test")
     # A token Alice minted, and a token minted from that one: both name her as creator,
     # and act within the grant she holds.
@@ -199,6 +211,42 @@ def test_an_administrator_never_publishes_what_a_token_they_minted_saved(
         assert [(row["act"], row["actor"]) for row in space.acts(ch_client, name)][1:] == [
             ("publish", "human:bob@example.test")
         ]
+
+
+def test_where_the_rule_is_off_the_author_publishes_their_own_draft(
+    space: Space, ch_client: Any
+) -> None:
+    """Fails when the author, an administrator signed in as a person, cannot publish
+    their draft in a namespace whose review rule is off, when a dry run of it writes, or
+    when the publish is not recorded as their own; or when a service account that
+    administers the namespace publishes it there."""
+    name = space.name()
+    author = space.person("author@example.test")
+    saved = space.save(author, folder(name))
+    robot = space.publish(space.token("sa:skill-admin", "admin"), name, saved)
+    assert robot.status_code == 403, robot.text
+
+    fields = {"revision": saved["revision"], "approved_sha256": saved["content_sha256"]}
+    plan = space.ok("skill.decide", author, name=name, decision="publish", dry_run=True, **fields)
+    assert (plan["dry_run"], plan["self_published"], plan["state"]) == (True, True, "published")
+    assert [row["act"] for row in space.acts(ch_client, name)] == ["save"]
+    assert _audit_rows(ch_client, space) == []
+
+    published = space.publish(author, name, saved)
+    assert published.status_code == 200, published.text
+    answer = published.json()
+    assert (answer["state"], answer["self_published"], answer["dry_run"]) == (
+        "published",
+        True,
+        False,
+    )
+    assert [row["act"] for row in space.acts(ch_client, name)] == ["save", "publish"]
+    [recorded] = _audit_rows(ch_client, space)
+    assert (recorded["actor"], recorded["contributors"], recorded["self_published"]) == (
+        "human:author@example.test",
+        ["author@example.test"],
+        True,
+    )
 
 
 def test_one_administrator_publishes_a_draft_no_person_saved(space: Space) -> None:
@@ -284,3 +332,75 @@ def test_a_reader_pulls_the_published_revision_and_status_follows_the_server(
     assert cli.main(["skill", "status", str(to), *scope]) == 1
     assert f"{skill} revision 2  unchanged, no longer served" in capsys.readouterr().out
     assert (to / name / "SKILL.md").is_file()
+
+
+def test_a_fetch_is_counted_once_it_is_flushed(
+    space: Space,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A viewer's read of a published skill appears in `fetches` once the ledger holds
+    its row, and the command's `show` appears only in `inspector_fetches`. A writer's
+    read of the draft before it was published is no fetch, and who fetched is told to
+    an administrator alone."""
+    from loom import cli
+
+    name = space.name()
+    author, reviewer = space.token("sa:skill-author"), space.person("reviewer@example.test")
+    reader = space.token("sa:skill-reader", "viewer")
+    saved = space.save(author, folder(name))
+    # The author reads the draft: the hash is not published yet, so this is no fetch.
+    assert space.ok("skill.get", author, name=name, revision=1)["revision_state"] == "draft"
+    assert space.publish(reviewer, name, saved).status_code == 200
+    # A publish is recorded in whole seconds, and a fetch counts from the next one.
+    time.sleep(1.1)
+
+    # The reader fetches twice in one session, then looks with the command.
+    for _ in range(2):
+        got = space.ok("skill.get", reader, name=name, session_id="usage-session")
+        assert got["content_sha256"] == saved["content_sha256"]
+    monkeypatch.setenv("LOOM_API_KEY", reader)
+    monkeypatch.delenv("LOOM_PROFILE", raising=False)
+    monkeypatch.setattr("loom.credentials.CREDENTIALS_FILE", tmp_path / "credentials")
+    skill, scope = f"{space.ns}/{name}", ["--org", space.org, "--server", space.base]
+    assert cli.main(["skill", "show", skill, *scope]) == 0
+    capsys.readouterr()
+
+    def counted() -> dict[str, Any] | None:
+        [reported] = space.ok("skill.usage", reader, name=name)["skills"]
+        fetches = reported["fetches"]
+        flushed = fetches and fetches[0]["sessions"] and fetches[0]["inspector_fetches"]
+        return reported if flushed else None
+
+    reported = wait_until(counted, max_wait=30, interval=0.5, description="the ledger to flush")
+    [fetched] = reported["fetches"]
+    assert fetched["last_at"] is not None
+    assert {k: v for k, v in fetched.items() if k != "last_at"} == {
+        "revision": 1,
+        "content_sha256": saved["content_sha256"],
+        "sessions": 1,
+        "subjects": 1,
+        "inspector_fetches": 1,
+    }
+    assert (reported["published_revision"], reported["stale"], reported["subjects"]) == (1, [], [])
+    assert reported["statement"] == (
+        "Revision 1 was fetched by at least 1 session of at least 1 principal in the last 30 days."
+    )
+
+    # The command prints the server's sentences.
+    assert cli.main(["skill", "usage", skill, *scope]) == 0
+    out = capsys.readouterr().out
+    assert reported["statement"] in out and "Counts cover the last 30 days" in out
+
+    # Who fetched is an administrator's to read: the reader and the author are refused.
+    for token in (reader, author):
+        refused = space.post("skill.usage", token, name=name, by_subject=True)
+        assert refused.status_code == 403, refused.text
+        assert "sa:skill-reader" not in refused.text
+    [named] = space.ok("skill.usage", reviewer, name=name, by_subject=True)["skills"]
+    who = {(s["subject"], s["revision"], s["transport"], s["consumer"]) for s in named["subjects"]}
+    assert who == {
+        ("sa:skill-reader", 1, "http", "service-account"),
+        ("sa:skill-reader", 1, "http", "loom-cli-inspect"),
+    }

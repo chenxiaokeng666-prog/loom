@@ -14,6 +14,7 @@ import pytest
 from server.core import pg
 from server.core.errors import NotFoundError, PreconditionFailedError, ValidationError
 from server.knowledge.app import document_reads
+from server.knowledge.domain.drafts import OpenRow
 from server.knowledge.store import documents as documents_repo
 from server.knowledge.store import pg_documents
 from server.memory.api.models_stewardship import (
@@ -29,7 +30,7 @@ from server.memory.app import stewardship as app
 from tests.unit.ch_fake import RecordingCH
 from tests.unit.clickhouse_local import CLICKHOUSE, KeptCH, ddl
 from tests.unit.principals import acting_as, principal
-from tests.unit.test_stewardship_assign import ANA, NS, ORG, _World
+from tests.unit.test_stewardship_assign import ANA, NS, ORG, STAMP, _World
 from tests.unit.test_stewardship_assign import world as world  # the table and the grants
 
 URI = "handbook/refunds.md"
@@ -45,6 +46,9 @@ class _Library:
     def __init__(self) -> None:
         self.rows: dict[str, documents_repo.DocumentInsertRow] = {}
         self.read: list[list[str]] = []
+        # The agents' drafts waiting on the documents, and the reads of them.
+        self.drafts: list[OpenRow] = []
+        self.drafts_asked: list[list[tuple[str, str]]] = []
 
     def write(
         self, uri: str = URI, *, title: str = TITLE, content: str = TEXT, **fields: Any
@@ -52,6 +56,7 @@ class _Library:
         """Store the document's next version and answer the hash its row holds."""
         version = self.rows[uri]["version"] + 1 if uri in self.rows else 1
         row = documents_repo.build_document_row(
+            prior=None,
             org=ORG,
             namespace=NS,
             source_uri=uri,
@@ -63,6 +68,12 @@ class _Library:
         self.rows[uri] = row
         return row["content_sha256"]
 
+    async def open_rows_for(
+        self, org: str, docs: list[tuple[str, str]], *, writer_namespaces: set[str]
+    ) -> list[OpenRow]:
+        self.drafts_asked.append(docs)
+        return [d for d in self.drafts if (d.namespace, d.source_uri) in docs]
+
     def blank_hash(self, uri: str = URI) -> None:
         """The row as a build that stored no hash left it."""
         self.rows[uri]["content_sha256"] = ""
@@ -73,7 +84,9 @@ class _Library:
         self.read.append(list(uris))
         assert (org, namespace) == (ORG, NS)
         return {
-            uri: documents_repo.DocumentHead(row["version"], row["content_sha256"], row["user_id"])
+            uri: documents_repo.DocumentHead(
+                row["version"], row["content_sha256"], row["user_id"], row["revision"]
+            )
             for uri, row in self.rows.items()
             if uri in uris and row["superseded_at"] is None
         }
@@ -83,6 +96,7 @@ class _Library:
 def library(world: _World, monkeypatch: pytest.MonkeyPatch) -> _Library:
     held = _Library()
     monkeypatch.setattr(document_reads, "document_heads", held.heads)
+    monkeypatch.setattr(app.drafts, "open_rows_for", held.open_rows_for)
     held.write()
     return held
 
@@ -128,6 +142,40 @@ async def _get(uri: str = URI) -> StewardshipGetOutput:
 async def _listed() -> list[StewardshipItem]:
     out = await app.handle_stewardship_list(StewardshipListInput(org=ORG, namespace=NS))
     return out.items
+
+
+async def test_a_dry_run_of_a_document_answers_as_the_write_and_appends_no_row(
+    world: _World, library: _Library
+) -> None:
+    """Fails when a dry run of a document's assignment appends a row, passes a document
+    the write refuses, or answers another item than the write answers and the get then
+    reads back."""
+    library.write("notes/mine.md", user_id="u-7")
+    for uri in ("notes/mine.md", "notes/absent.md"):
+        with pytest.raises(NotFoundError) as refused:
+            await _assign(uri, dry_run=True)
+        assert refused.value.message == f"no live document {uri} in team"
+    judged = await _assign(dry_run=True)
+    assert world.rows == [] and not (await _get()).found
+    assert judged.changed and judged.dry_run and judged.item is not None
+    assert (judged.item.target_kind, judged.item.target_key, judged.item.agent) == (
+        "document",
+        URI,
+        "-",
+    )
+    assert (judged.item.steward, judged.item.review_every_days) == (ANA, 90)
+    assert judged.item.state == "never_reviewed"
+
+    written = await _assign()
+    assert written.item is not None and not written.dry_run and len(world.rows) == 1
+    assert judged.item.model_dump(exclude=STAMP) == written.item.model_dump(exclude=STAMP)
+    assert (await _get()).item == written.item
+
+    # The end of its stewardship is judged, and the stored assignment stays.
+    ended = await _assign(steward=None, review_every_days=0, dry_run=True)
+    assert ended.changed and ended.item is not None
+    assert (ended.item.review_every_days, ended.item.state) == (0, None)
+    assert (await _get()).item == written.item and len(world.rows) == 1
 
 
 @pytest.mark.usefixtures("as_ana")
@@ -305,13 +353,14 @@ _TEXT_COLUMN = re.compile(r"(?<![\w.])(content|title|content_preview)(?![\w])")
 
 
 def _head_row(
-    uri: str, version: int, sha: str, user: str = "-", deleted: int = 0
+    uri: str, version: int, sha: str, user: str = "-", deleted: int = 0, revision: int = 1
 ) -> dict[str, Any]:
     return {
         "source_uri": uri,
         "version": version,
         "content_sha256": sha,
         "user_id": user,
+        "revision": revision,
         "deleted": deleted,
     }
 
@@ -330,7 +379,7 @@ async def test_the_heads_statement_reads_no_content(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(pg, "fetch", fetch)
     heads = await documents_repo.document_heads(ORG, NS, [URI], ch=ch)
-    assert heads == {URI: documents_repo.DocumentHead(7, "a" * 64, "-")}
+    assert heads == {URI: documents_repo.DocumentHead(7, "a" * 64, "-", 1)}
 
     (statement,) = ch.statements(_HEADS_SQL)
     assert not _TEXT_COLUMN.search(statement.sql), statement.sql
@@ -343,6 +392,50 @@ async def test_the_heads_statement_reads_no_content(monkeypatch: pytest.MonkeyPa
     assert "CASE WHEN h.version > s.version THEN h.row->>'content_sha256' END" in sql
     assert len(re.findall(r"\brow\b", sql)) == 1, sql
     assert args == (ORG, NS, [URI], [7])
+
+
+async def test_the_heads_read_returns_the_revision_under_both_authorities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The head names the revision its row stores: ClickHouse's column under either
+    authority, and the Postgres head's own where that head is the newer one. It fails
+    when a statement stops reading the column, or when a head ClickHouse does not hold
+    yet answers with the revision ClickHouse holds."""
+    from server.memory.domain.stewardship import document_head_of
+
+    sha = "a" * 64
+    rows = [_head_row("published", 20, sha, revision=5), _head_row("behind", 10, sha, revision=2)]
+    uris = ["published", "behind", "unpublished"]
+    monkeypatch.setattr(pg, "enabled", lambda: False)
+    alone = RecordingCH().on(_HEADS_SQL, rows)
+    heads = await documents_repo.document_heads(ORG, NS, uris, ch=alone)
+    assert {uri: head.revision for uri, head in heads.items()} == {"published": 5, "behind": 2}
+    assert " revision," in alone.statements(_HEADS_SQL)[0].sql
+
+    sent: list[str] = []
+
+    async def fetch(sql: str, *args: Any) -> list[dict[str, Any]]:
+        sent.append(sql)
+        return [
+            # At ClickHouse's version: its copy answers, the revision with it.
+            {**_head_row("published", 20, "", revision=9), "content_sha256": None},
+            _head_row("behind", 30, sha, revision=3),
+            _head_row("unpublished", 40, sha, revision=1),
+        ]
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(pg, "fetch", fetch)
+    both = RecordingCH().on(_HEADS_SQL, rows)
+    heads = await documents_repo.document_heads(ORG, NS, uris, ch=both)
+    assert {uri: (head.version, head.revision) for uri, head in heads.items()} == {
+        "published": (20, 5),
+        "behind": (30, 3),
+        "unpublished": (40, 1),
+    }
+    (sql,) = sent
+    assert "h.revision" in sql
+    # The head stewardship derives from it carries the same number.
+    assert document_head_of(heads["behind"]).revision == 3
 
 
 async def test_the_heads_read_takes_the_newer_of_the_two_stores(
@@ -368,10 +461,10 @@ async def test_the_heads_read_takes_the_newer_of_the_two_stores(
         asked.append(dict(held))
         return {
             # Not newer than ClickHouse's row: Postgres answers no hash for it.
-            "published": pg_documents.HeadHash(20, False, "", "u-1"),
-            "behind": pg_documents.HeadHash(30, False, new, "-"),
-            "unpublished": pg_documents.HeadHash(40, False, new, "u-7"),
-            "deleted-head": pg_documents.HeadHash(50, True, new, "-"),
+            "published": pg_documents.HeadHash(20, False, "", "u-1", 9),
+            "behind": pg_documents.HeadHash(30, False, new, "-", 2),
+            "unpublished": pg_documents.HeadHash(40, False, new, "u-7", 1),
+            "deleted-head": pg_documents.HeadHash(50, True, new, "-", 3),
         }
 
     monkeypatch.setattr(pg, "enabled", lambda: True)
@@ -379,9 +472,9 @@ async def test_the_heads_read_takes_the_newer_of_the_two_stores(
     uris = ["published", "behind", "unpublished", "deleted-head", "deleted-in-ch", "absent"]
     assert await documents_repo.document_heads(ORG, NS, uris, ch=ch) == {
         # At one version ClickHouse's copy answers.
-        "published": documents_repo.DocumentHead(20, old, "-"),
-        "behind": documents_repo.DocumentHead(30, new, "-"),
-        "unpublished": documents_repo.DocumentHead(40, new, "u-7"),
+        "published": documents_repo.DocumentHead(20, old, "-", 1),
+        "behind": documents_repo.DocumentHead(30, new, "-", 2),
+        "unpublished": documents_repo.DocumentHead(40, new, "u-7", 1),
     }
     # Superseded rows are read too: a deleted row's version is what a head is newer than.
     assert "superseded_at IS NULL" not in ch.statements(_HEADS_SQL)[0].sql
@@ -399,10 +492,47 @@ async def test_the_heads_read_takes_the_newer_of_the_two_stores(
     monkeypatch.setattr(pg, "enabled", lambda: False)
     alone = RecordingCH().on(_HEADS_SQL, [_head_row("published", 20, old)])
     assert await documents_repo.document_heads(ORG, NS, uris, ch=alone) == {
-        "published": documents_repo.DocumentHead(20, old, "-")
+        "published": documents_repo.DocumentHead(20, old, "-", 1)
     }
     assert "AND superseded_at IS NULL" in alone.statements(_HEADS_SQL)[0].sql
     assert await documents_repo.document_heads(ORG, NS, [], ch=alone) == {}
+
+
+async def test_the_heads_read_returns_a_deleted_head_when_asked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a read that asks for deleted heads drops one, returns it unmarked,
+    marks a live head, or keeps the filter on live rows under either authority; or when
+    the default read returns a deleted head."""
+    sha = "a" * 64
+    rows = [_head_row("live", 20, sha), _head_row("deleted-in-ch", 10, sha, deleted=1)]
+    uris = ["live", "deleted-in-ch", "deleted-head", "absent"]
+    head = documents_repo.DocumentHead
+
+    monkeypatch.setattr(pg, "enabled", lambda: False)
+    alone = RecordingCH().on(_HEADS_SQL, rows)
+    assert await documents_repo.document_heads(ORG, NS, uris, deleted=True, ch=alone) == {
+        "live": head(20, sha, "-", 1, False),
+        "deleted-in-ch": head(10, sha, "-", 1, True),
+    }
+    assert "superseded_at IS NULL" not in alone.statements(_HEADS_SQL)[0].sql
+
+    async def head_hashes(org: str, namespace: str, held: dict[str, int]) -> dict[str, Any]:
+        return {"deleted-head": pg_documents.HeadHash(50, True, sha, "-", 4)}
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(pg_documents, "head_hashes", head_hashes)
+    both = RecordingCH().on(_HEADS_SQL, rows)
+    assert await documents_repo.document_heads(ORG, NS, uris, deleted=True, ch=both) == {
+        "live": head(20, sha, "-", 1, False),
+        "deleted-in-ch": head(10, sha, "-", 1, True),
+        "deleted-head": head(50, sha, "-", 4, True),
+    }
+    # The default answers the live heads alone.
+    assert await documents_repo.document_heads(ORG, NS, uris, ch=both) == {
+        "live": head(20, sha, "-", 1)
+    }
+    assert head(20, sha, "-", 1) == head(20, sha, "-", 1, False)
 
 
 async def test_postgres_reads_the_row_only_of_a_head_newer_than_clickhouse(
@@ -417,15 +547,15 @@ async def test_postgres_reads_the_row_only_of_a_head_newer_than_clickhouse(
     async def fetch(sql: str, *args: Any) -> list[dict[str, Any]]:
         sent.append((sql, *args))
         return [
-            _head_row("a", 30, sha, deleted=0),
+            _head_row("a", 30, sha, deleted=0, revision=6),
             {**_head_row("b", 10, "", "u-7", deleted=1), "content_sha256": None},
         ]
 
     monkeypatch.setattr(pg, "fetch", fetch)
     heads = await pg_documents.head_hashes(ORG, NS, {"b": 10, "a": 20, "bad\x00key": 0})
     assert heads == {
-        "a": pg_documents.HeadHash(30, False, sha, "-"),
-        "b": pg_documents.HeadHash(10, True, "", "u-7"),
+        "a": pg_documents.HeadHash(30, False, sha, "-", 6),
+        "b": pg_documents.HeadHash(10, True, "", "u-7", 1),
     }
     sql, *args = sent[0]
     assert "CASE WHEN h.version > s.version THEN h.row->>'content_sha256' END " in sql
@@ -447,11 +577,17 @@ async def test_the_heads_statement_reads_the_live_row_of_each_source(
 
     def stored(uri: str, version: int, **fields: Any) -> dict[str, Any]:
         row = documents_repo.build_document_row(
-            org=ORG, namespace=NS, source_uri=uri, title=TITLE, content=TEXT, version=version
+            prior=None,
+            org=ORG,
+            namespace=NS,
+            source_uri=uri,
+            title=TITLE,
+            content=TEXT,
+            version=version,
         )
         return {**row, **fields}
 
-    first, rewritten = stored(URI, 1), stored(URI, 2, user_id="u-7")
+    first, rewritten = stored(URI, 1), stored(URI, 2, user_id="u-7", revision=2)
     gone = stored("gone.md", 3, superseded_at="2026-01-01 00:00:00")
     other = stored("other.md", 4, namespace="elsewhere")
     twin = stored("copy.md", 5)
@@ -462,8 +598,13 @@ async def test_the_heads_statement_reads_the_live_row_of_each_source(
     heads = await documents_repo.document_heads(ORG, NS, uris, ch=db)
     sha = first["content_sha256"]
     assert heads == {
-        URI: documents_repo.DocumentHead(2, sha, "u-7"),
-        "copy.md": documents_repo.DocumentHead(5, sha, "-"),
+        URI: documents_repo.DocumentHead(2, sha, "u-7", 2),
+        "copy.md": documents_repo.DocumentHead(5, sha, "-", 0),
+    }
+    # Asked for deleted heads too, the deleted document answers, marked.
+    assert await documents_repo.document_heads(ORG, NS, uris, deleted=True, ch=db) == {
+        **heads,
+        "gone.md": documents_repo.DocumentHead(3, sha, "-", 0, True),
     }
     # One document, one value: the get's field and the duplicate cluster's are the column.
     (got,) = [r for r in await documents_repo._read(ORG, NS, ["copy.md"], False, db)]

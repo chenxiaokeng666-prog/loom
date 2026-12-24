@@ -10,6 +10,25 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from server.core.ifc import HOLD_COLUMNS_MIGRATION, PROVENANCE_MIGRATION
+from server.core.schema.partition_layout import TENANT_PARTITIONED
+from server.identity.domain.vocabulary import CODE_REFS_MIGRATION, VOCABULARY_MIGRATION
+from server.insights.domain.audit_chain import AUDIT_CHAIN_MIGRATION
+from server.knowledge.domain.derived_rules import DERIVED_RULES_MIGRATION
+from server.knowledge.domain.item_links import SERVED_TEXT_MIGRATION
+from server.knowledge.domain.link_checks import LINK_CHECKS_MIGRATION
+from server.knowledge.domain.recording_scope import RECORDING_SCOPE_MIGRATION
+from server.knowledge.store.catalog import INDEX_MIGRATION
+from server.live.domain.cards import CATALOG_LINES_MIGRATION
+from server.memory.app.private_notes import PRIVATE_NOTES_MIGRATION
+from server.memory.domain.change_requests import CHANGE_REQUESTS_MIGRATION
+from server.memory.domain.entity_kinds import (
+    ENTITY_PAIRS_MIGRATION,
+    ENTITY_PERSON_MIGRATION,
+    ENTITY_RECORDS_MIGRATION,
+)
+from server.memory.domain.protection import MEMORY_PROTECTION_MIGRATION
+from server.memory.domain.usage_score import USAGE_FORMULA_MIGRATION
 from tests.unit.schema_ddl import ddl, objects, schema_text, tables, ttl, views
 
 MIGRATIONS = Path(__file__).resolve().parents[2] / "schemas" / "migrations"
@@ -20,14 +39,25 @@ BASELINE = MIGRATIONS / "016_baseline.sql"
 # other census table carries no TTL: Loom deletes memory only when its writer
 # asks.
 TRANSIENT_TABLES = {
+    "delegation_consents": (
+        "consent versions a year past expiry; the audit log and journal keep the history"
+    ),
+    "instance_transfer_orgs": "the orgs a transfer names, kept a day past its ledger row",
     "events": "the raw event stream; the per-event views copy what is kept",
+    "knowledge_source_stats": "catalogue counts and clocks per refresh generation, rebuilt",
     "search_trace_log": "a per-search trace for tuning, not a record anyone wrote",
     "search_misses": "the searches that found nothing, kept to group into knowledge gaps",
     "knowledge_gaps": "the gaps grouped from the misses, rebuilt daily",
     "memory_exposures": "an access log of which rows a read served",
-    "read_receipts": "which revision of an item a read served: identifiers and a hash",
     "code_search_trace": "a per-search trace of code search",
     "code_search_outcome": "the outcome of each traced code search",
+    "code_hook_events": "a code hook's record of the local reads and searches it checked",
+    "code_scip_batches": "the ledger of compiler-tier index uploads, applied into the index tables",
+    "code_scip_parts": "the staged parts of an upload, applied into the index tables",
+    "code_paths_batches": "the ledger of shipped index uploads, applied into the index tables",
+    "code_paths_parts": "the uploaded parts of a shipped index, applied into the index tables",
+    "code_search_memo": "memoised search results, recomputed on a miss",
+    "code_commit_cache": "per-commit results kept for reuse, recomputed on a miss",
     "context_blobs": "offloaded context whose writer sets expires_at",
     "idempotency": "replay records of idempotency keys, gone at expires_at",
     "llm_response_cache": "a cache of model responses, refilled on a miss",
@@ -42,6 +72,19 @@ TRANSIENT_TABLES = {
     "knowledge_uploads": "a verified upload waiting for its ingestion; the document keeps the file",
     "knowledge_ingestions": "the ingestion job queue and its status; the document holds the result",
     "knowledge_ingest_cancels": "a cancel of an ingestion job, a row of its own beside the job",
+    "document_mark_events": "the opens and closes of section marks that precision counts over",
+    "run_state": "a run's live state, rewritten on every report; the run row keeps its record",
+    "run_intents": "advisory intents of active runs, expire 30 days after last seen",
+    "memory_suggestion_jobs": "the suggestion pass's queue of captures (ids only)",
+    "run_reads": "a run older than run_reads_retention_days can no longer be cited",
+    "memory_suggestions": (
+        "advisory suggestions; every state ages out by retain_until, and a refusal stays in"
+        " memory_suggestion_rejections"
+    ),
+    "live_handles": (
+        "pages of a cut live result, unread past expires_at and dropped by TTL within 90"
+        " minutes of it; the upstream remains the record"
+    ),
 }
 
 # Objects that are gone and must not come back.
@@ -187,7 +230,303 @@ def test_the_journal_files() -> None:
         "134_memory_copy_rules.sql",
         "135_knowledge_suite_drafts.sql",
         "137_knowledge_reports.sql",
+        "138_knowledge_suite_required.sql",
+        "139_curator_draft_evidence.sql",
+        "140_conflict_allowlist_hashes.sql",
+        "141_namespace_invites.sql",
+        "142_document_source_columns.sql",
+        "144_memory_code_link_covered.sql",
+        "148_read_receipts_consumer.sql",
+        "149_knowledge_report_resolution.sql",
+        "150_corrections.sql",
+        "151_graph_links_by_fact.sql",
+        "152_chunk_doc_len.sql",
+        "153_namespace_reminder_inbox.sql",
+        "154_chunk_vectors.sql",
+        "155_chunk_vector_state.sql",
+        "156_instance_transfers.sql",
+        "157_knowledge_schema_checks.sql",
+        "158_query_history_sources_query_log.sql",
+        "159_namespace_finding_counts.sql",
+        "160_copy_rule_schedule.sql",
+        "161_memory_copy_rule_runs.sql",
+        "162_authority_copy.sql",
+        "163_conflict_allowlist_confirmed.sql",
+        "164_reinforcement_usage_counters.sql",
+        "165_code_chunks_unpartitioned.sql",
+        "166_org_registry_gate.sql",
+        "167_shared_versions.sql",
+        "168_cost_rollup_ingested_at.sql",
+        "169_blob_upload_location.sql",
+        "170_agent_spend_hourly.sql",
+        "171_retention_stamps.sql",
+        "172_usage_meter.sql",
+        "173_memory_embeddings_dim_index.sql",
+        "174_memory_vectors.sql",
+        "175_local_org_directory.sql",
+        "176_retention_restamp.sql",
+        "177_org_usage.sql",
+        "178_ttl_merge_interval.sql",
+        "179_read_receipts_as_of.sql",
+        "180_memory_versions_by_key.sql",
+        "181_oauth_signin_state_key_limit.sql",
+        "182_org_usage_counts_gate.sql",
+        "183_sql_runs_view.sql",
+        "184_usage_totals_by_bumped.sql",
+        "185_memory_spelling_word_indexes.sql",
+        "186_captured_conflict_provenance.sql",
+        "187_name_lookup_projections.sql",
+        "188_namespace_review_policy.sql",
+        "189_knowledge_suite_documents.sql",
+        "190_stewardship_target_revision.sql",
+        "191_graph_link_row_key.sql",
+        "192_knowledge_report_search.sql",
+        "193_memory_instruction_refs.sql",
+        "194_session_writers.sql",
+        "195_entity_type_rows.sql",
+        "196_memory_event_refs.sql",
+        "197_org_directory_state.sql",
+        "198_search_miss_rule.sql",
+        "199_session_lexical.sql",
+        "200_session_term_backfill.sql",
+        "201_drop_dead_claim_tables.sql",
+        "202_code_contract_facets.sql",
+        "203_run_used_versions.sql",
+        "204_chunk_terms.sql",
+        "205_session_erasure.sql",
+        "206_code_pr_history_head_ref.sql",
+        "207_code_commit_cache.sql",
+        "208_code_repo_groups.sql",
+        "209_code_trace_identity.sql",
+        "210_usage_events_retention.sql",
+        "211_scope_ending.sql",
+        "212_code_hook_events.sql",
+        "213_drop_org_usage.sql",
+        "214_instruction_close_cut.sql",
+        "215_org_deletion.sql",
+        "216_memory_user_corrections.sql",
+        "217_memory_spelling_freq.sql",
+        "218_provider_participant_exit_evidence.sql",
+        "219_document_parses.sql",
+        "220_document_anchors.sql",
+        "221_knowledge_suite_ids.sql",
+        "222_document_marks.sql",
+        "223_oauth_state_connection.sql",
+        "224_document_rules.sql",
+        "225_documents_auto_anchors_off.sql",
+        "226_agent_runs_summary.sql",
+        "227_hidden_text_marks.sql",
+        "228_entity_decisions.sql",
+        "229_document_links.sql",
+        "230_document_parses_links.sql",
+        "231_hidden_text_review.sql",
+        "232_document_check_columns.sql",
+        "233_run_state.sql",
+        "234_code_chunk_doc_lines.sql",
+        "235_code_repo_embed_exclude.sql",
+        "236_code_repo_indexing_fields.sql",
+        "237_slack_source_gate.sql",
+        "238_document_protection.sql",
+        "239_run_checks.sql",
+        "240_entity_name_keys.sql",
+        "241_document_review_policy.sql",
+        "242_document_drafts.sql",
+        "243_run_intents.sql",
+        "244_legal_holds.sql",
+        "245_decision_sources.sql",
+        "246_code_run_links.sql",
+        "247_discussion_turns.sql",
+        "248_tasks_question_columns.sql",
+        "249_code_repair_done.sql",
+        "250_document_removals.sql",
+        "251_decision_reviews.sql",
+        "252_erasure_storage_clear_at.sql",
+        "253_erasure_hold_waits.sql",
+        "254_knowledge_source_controls.sql",
+        "255_decision_mark_cause.sql",
+        "256_session_brief_workstreams.sql",
+        "257_operator_edges_declared_at.sql",
+        "258_memory_suggestions.sql",
+        "259_code_pr_decision_reads.sql",
+        "260_knowledge_source_rules.sql",
+        "261_speaker_suppressions.sql",
+        "262_report_resolution_action.sql",
+        "263_idempotency_row_namespace.sql",
+        "264_code_repo_removed_tokens.sql",
+        "265_idempotency_handler_checks.sql",
+        "266_conversation_states.sql",
+        "267_ledger_turn_identity.sql",
+        "268_issuer_conditions_gate.sql",
+        "269_upstream_budgets_km.sql",
+        "270_tracker_source_removed_passwords.sql",
+        "271_vector_state_class.sql",
+        "272_operator_edges_author_key.sql",
+        "273_legal_hold_targets.sql",
+        "274_egress_gate.sql",
+        "275_memory_excerpt_text_indexes.sql",
+        "276_read_receipts_private.sql",
+        "277_read_receipts_remove_ttl.sql",
+        "278_turn_usage_prompt.sql",
+        "279_governance_outbox.sql",
+        "280_knowledge_source_archive_imports.sql",
+        "281_source_max_documents_gate.sql",
+        "282_revoked_purge_gate.sql",
+        "283_relation_registry.sql",
+        "284_knowledge_source_cards.sql",
+        "285_discussion_turn_author_kind.sql",
+        "286_memory_client_op_id.sql",
+        "287_native_kind_options_gate.sql",
+        "288_suite_case_pins_gate.sql",
+        "289_removal_requester.sql",
+        "290_live_sources.sql",
+        "291_gdrive_formats_gate.sql",
+        "292_document_removal_mechanism.sql",
+        "293_dated_at_before_1970.sql",
+        "294_slack_backfill_bound_gate.sql",
+        "295_source_rule_kinds_gate.sql",
+        "296_keep_out_upstream_ids.sql",
+        "297_authority_copy_gate.sql",
+        "298_decision_lineage.sql",
+        "299_slack_follow_gate.sql",
+        "300_sql_surface_sources.sql",
+        "301_knowledge_source_stats.sql",
+        "302_card_examples.sql",
+        "303_repo_documents_collection.sql",
+        "304_source_lifecycle.sql",
+        "305_attribution_opt_out.sql",
+        "306_access_lists_gate.sql",
+        "307_control_state.sql",
+        "308_access_lists_in_mirrors.sql",
+        "309_document_screening.sql",
+        "310_discoverability_gate.sql",
+        "311_access_switch_gate.sql",
+        "312_held_decisions_gate.sql",
+        "313_knowledge_ingestion_media.sql",
+        "314_person_aliases.sql",
+        "315_ontology_vocabulary.sql",
+        "316_ontology_code_refs.sql",
+        "317_item_links.sql",
+        "318_live_handles.sql",
+        "319_code_paths_staging.sql",
+        "320_slack_private_channels_gate.sql",
+        "321_bot_flags.sql",
+        "322_egress_implicit_gate.sql",
+        "323_bot_flags_gate.sql",
+        "324_item_link_writers.sql",
+        "325_entity_records.sql",
+        "326_knowledge_source_card_contract.sql",
+        "327_person_erasure_sources_gate.sql",
+        "328_gdrive_rolling_gate.sql",
+        "329_knowledge_source_card_deletion_action.sql",
+        "330_knowledge_catalog_index.sql",
+        "331_provenance_columns.sql",
+        "332_code_repo_indexer.sql",
+        "333_code_repo_name_stem.sql",
+        "334_recording_scope_gate.sql",
+        "335_delegation_consents.sql",
+        "336_delegation_gate.sql",
+        "337_sender_constrained_gate.sql",
+        "338_agent_spend_by_bot.sql",
+        "339_branch_inheritance.sql",
+        "340_receipt_commit_gate.sql",
+        "341_live_catalog_lines_gate.sql",
+        "342_ingestion_failure_class_route_format.sql",
+        "343_upstream_disabled_gate.sql",
+        "344_audit_keys.sql",
+        "345_github_source_gate.sql",
+        "346_linear_issues_gate.sql",
+        "347_audience_gate.sql",
+        "348_linear_app_credential_gate.sql",
+        "349_require_audience_gate.sql",
+        "350_label_state.sql",
+        "351_group_consents.sql",
+        "352_slack_name_rules_gate.sql",
+        "353_read_receipts_reserved_names.sql",
+        "354_repo_audience.sql",
+        "355_audit_chain_receipts.sql",
+        "356_source_recheck_age_gate.sql",
+        "357_consent_audiences.sql",
+        "358_compliance_exports.sql",
+        "359_slack_mining_notice_gate.sql",
+        "360_sql_views_leave_out_shadows.sql",
+        "361_chunk_ivf.sql",
+        "362_security_canaries.sql",
+        "363_vector_centroids.sql",
+        "364_context_plane_columns.sql",
+        "365_source_pause_gate.sql",
+        "366_usage_formula_gate.sql",
+        "367_backup_points.sql",
+        "368_delete_check_refuse_value.sql",
+        "369_code_registrations.sql",
+        "370_copy_backfill_gate.sql",
+        "371_speaker_mirror_versions_gate.sql",
+        "372_memory_protection_gate.sql",
+        "373_run_reads.sql",
+        "374_receipt_coverage_gate.sql",
+        "375_memory_change_requests.sql",
+        "376_github_retention_gate.sql",
+        "377_private_notes_gate.sql",
+        "378_notion_workspace_gate.sql",
+        "379_entity_pairs.sql",
+        "380_speaker_scope_versions_gate.sql",
+        "381_link_target_checks.sql",
+        "382_code_registrations_created_at.sql",
+        "383_knowledge_composites.sql",
+        "384_notion_unshare_gate.sql",
+        "385_namespace_ontology_derived.sql",
+        "386_served_text_derive_gate.sql",
+        "387_linear_lifecycle_gate.sql",
+        "388_github_links_gate.sql",
+        "389_memory_schema_link.sql",
+        "390_namespace_facet_person_grouping.sql",
+        "391_entity_person_erasure.sql",
+        "392_speaker_unnamed_label_gate.sql",
     ]
+
+
+def test_the_gate_constants_name_their_files() -> None:
+    """A write of a vocabulary or provenance field or a derived rule, and the usage fold's
+    one pass over every total, wait for the fleet at the constant's migration, so a
+    renumber that misses the constant would wait on another file."""
+    assert (MIGRATIONS / f"{VOCABULARY_MIGRATION}_ontology_vocabulary.sql").is_file()
+    assert (MIGRATIONS / f"{CHANGE_REQUESTS_MIGRATION}_memory_change_requests.sql").is_file()
+    assert (MIGRATIONS / f"{CODE_REFS_MIGRATION}_ontology_code_refs.sql").is_file()
+    assert (MIGRATIONS / f"{ENTITY_RECORDS_MIGRATION}_entity_records.sql").is_file()
+    assert (MIGRATIONS / f"{ENTITY_PAIRS_MIGRATION}_entity_pairs.sql").is_file()
+    assert (MIGRATIONS / f"{ENTITY_PERSON_MIGRATION}_entity_person_erasure.sql").is_file()
+    assert (MIGRATIONS / f"{LINK_CHECKS_MIGRATION}_link_target_checks.sql").is_file()
+    assert (MIGRATIONS / f"{DERIVED_RULES_MIGRATION}_namespace_ontology_derived.sql").is_file()
+    assert (MIGRATIONS / f"{SERVED_TEXT_MIGRATION}_served_text_derive_gate.sql").is_file()
+    assert (MIGRATIONS / f"{PROVENANCE_MIGRATION}_provenance_columns.sql").is_file()
+    assert (MIGRATIONS / f"{HOLD_COLUMNS_MIGRATION}_context_plane_columns.sql").is_file()
+    assert (MIGRATIONS / f"{MEMORY_PROTECTION_MIGRATION}_memory_protection_gate.sql").is_file()
+    assert (MIGRATIONS / f"{PRIVATE_NOTES_MIGRATION}_private_notes_gate.sql").is_file()
+    assert (MIGRATIONS / f"{RECORDING_SCOPE_MIGRATION}_recording_scope_gate.sql").is_file()
+    assert (MIGRATIONS / f"{USAGE_FORMULA_MIGRATION}_usage_formula_gate.sql").is_file()
+
+
+def test_the_catalogue_index_constant_names_its_file() -> None:
+    """The catalogue index writes no line until the fleet runs the constant's migration, so
+    a renumber that misses the constant would open the gate on another file."""
+    assert (MIGRATIONS / f"{INDEX_MIGRATION}_knowledge_catalog_index.sql").is_file()
+
+
+def test_the_live_catalog_lines_constant_names_its_file() -> None:
+    """No live line reaches the catalogue index until the fleet runs the constant's
+    migration, so a renumber that misses the constant would open the gate on another
+    file."""
+    assert (MIGRATIONS / f"{CATALOG_LINES_MIGRATION}_live_catalog_lines_gate.sql").is_file()
+
+
+def test_no_baseline_replaces_the_audit_chain_migration() -> None:
+    """The receipt stream starts at the audit chain migration's ledger row
+    (`audit_chain.RECEIPTS_FROM_SQL`). A database built from a baseline that replaced the
+    file holds no such row, and every receipt delete would then refuse, so a baseline
+    that covers it must make that lookup read the baseline's row as well."""
+    from server.core.schema.journal import baseline_map
+
+    covers = baseline_map(MIGRATIONS.glob("*.sql"))
+    assert all(n < AUDIT_CHAIN_MIGRATION for n in covers.values()), covers
 
 
 def test_the_baseline_covers_every_file_before_it() -> None:
@@ -253,19 +592,88 @@ def test_memory_content_tables_carry_no_ttl_unless_transient() -> None:
     )
 
 
-def test_code_chunks_is_partitioned_by_repository_index() -> None:
-    """Each repository index has its own parts, so a retired index leaves by
-    DROP PARTITION. A partition key is CREATE-only, so the baseline declares it."""
-    key = "\nPARTITION BY (org, namespace)\nORDER BY (org, namespace, embedding_model, path, chunk_id)"
-    assert key in ddl("code_chunks")
-    baseline = BASELINE.read_text()
-    create = baseline.split("CREATE TABLE IF NOT EXISTS loom.code_chunks\n", 1)[1].split(";", 1)[0]
-    assert key in create
+# Tables partitioned by a hash of the tenant modulo a constant: that many partitions
+# whatever the number of tenants, so a namespace's rows share parts with other tenants'
+# and a mutation walks a fixed number of partitions.
+TENANT_BUCKETED = {"chunk_terms": "cityHash64(org, namespace) % 16"}
+# Tables partitioned by a column whose default places the tenant: a tenant shares one of
+# a fixed number of hashed buckets until it is given a band of its own, which owns a fixed
+# number of partitions. The partitions follow the bands given, never the tenants.
+TENANT_BANDED = {"chunk_ivf": "if(band = 0, cityHash64(org, namespace) % 64, band + (cid % 8))"}
+_BAND_RULE = re.compile(
+    r"if\(band = 0, cityHash64\(org, namespace\) % (\d+), band \+ \(cid % (\d+)\)\)"
+)
+_TENANT = re.compile(r"\b(org|namespace)\b")
 
 
-def test_no_vector_index_is_declared() -> None:
-    """No table declares an HNSW index: vector search is an exact cosineDistance scan."""
-    assert "vector_similarity(" not in schema_text()
+def _tenant_partitions(ddls: dict[str, str]) -> tuple[dict[str, str], dict[str, str]]:
+    """Of these tables' DDL: those partitioned by an expression that names the tenant, and
+    those partitioned by one column whose default names it, with that default."""
+    by_expression, by_column = {}, {}
+    for name, text in ddls.items():
+        m = re.search(r"^PARTITION BY (.+)$", text, re.M)
+        if m is None:
+            continue
+        if _TENANT.search(m.group(1)):
+            by_expression[name] = m.group(1)
+        elif column := re.fullmatch(r"`?(\w+)`?", m.group(1)):
+            default = re.search(
+                rf"^\s*`{column.group(1)}` .+? (?:DEFAULT|MATERIALIZED|ALIAS) (.+?),?$", text, re.M
+            )
+            if default and _TENANT.search(default.group(1)):
+                by_column[name] = default.group(1)
+    return by_expression, by_column
+
+
+def _bounded_band(rule: str) -> bool:
+    """A band rule of at most 100 shared buckets and 8 partitions a band."""
+    m = _BAND_RULE.fullmatch(rule)
+    return m is not None and int(m.group(1)) <= 100 and int(m.group(2)) <= 8
+
+
+def test_no_table_gains_a_partition_per_tenant() -> None:
+    by_expression, by_column = _tenant_partitions({name: ddl(name) for name in tables()})
+    assert by_expression == TENANT_PARTITIONED | TENANT_BUCKETED
+    for name, by in TENANT_BUCKETED.items():
+        buckets = re.fullmatch(r"cityHash64\([\w, ]+\) % (\d+)", by)
+        assert buckets and int(buckets.group(1)) <= 100, (name, by)
+    assert by_column == TENANT_BANDED
+    assert all(_bounded_band(rule) for rule in TENANT_BANDED.values())
+
+
+def test_the_partition_guard_finds_a_column_that_places_the_tenant() -> None:
+    """A table partitioned by another column whose default names the tenant is found, and
+    a band of more than 8 partitions is refused."""
+    table = (
+        "CREATE TABLE IF NOT EXISTS loom.t\n(\n    `org` String,\n"
+        "    `p` UInt64 DEFAULT cityHash64(org),\n    `kind` String\n)\n"
+        "ENGINE = MergeTree\nPARTITION BY {by}\nORDER BY org"
+    )
+    assert _tenant_partitions({"t": table.format(by="p")}) == ({}, {"t": "cityHash64(org)"})
+    assert _tenant_partitions({"t": table.format(by="kind")}) == ({}, {})
+    assert not _bounded_band("if(band = 0, cityHash64(org, namespace) % 64, band + (cid % 64))")
+    assert not _bounded_band("cityHash64(org, namespace)")
+
+
+def test_vector_indexes_are_declared_only_on_index_tables() -> None:
+    """Exactly two migration statements declare an HNSW index, the CREATEs of
+    loom.chunk_vectors and loom.memory_vectors, one index each, and the schema holds those
+    two alone: every other vector search is an exact cosineDistance scan."""
+    from server.core.schema.journal import sorted_migrations, split_statements
+    from server.core.schema.vector_index_ddl import INDEX_TABLES, declares_index
+
+    declaring = [
+        stmt
+        for path in sorted_migrations(MIGRATIONS.glob("*.sql"))
+        for stmt in split_statements(path.read_text())
+        if "vector_similarity" in stmt.lower()
+    ]
+    assert [stmt.split("\n", 1)[0] for stmt in declaring] == [
+        f"CREATE TABLE IF NOT EXISTS loom.{table}" for table in INDEX_TABLES
+    ]
+    assert all(declares_index(stmt) and stmt.count("vector_similarity(") == 1 for stmt in declaring)
+    assert schema_text().count("vector_similarity(") == len(INDEX_TABLES) == 2
+    assert all("vector_similarity(" in ddl(table) for table in INDEX_TABLES)
     assert "vector_similarity(" not in BASELINE.read_text()
 
 

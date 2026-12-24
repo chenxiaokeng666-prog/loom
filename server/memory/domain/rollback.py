@@ -8,7 +8,8 @@ Pure planning over two views of the same keys:
 
 `version` on loom.memory is a wall-clock epoch-ns stamp taken at write
 time (`memory_repo.next_version`), so "the head as of T" is exactly "the
-largest version ≤ T_ns". That is head-state rollback: each key returns to
+largest version ≤ T_ns", where T_ns is the last nanosecond of T's microsecond
+(`server.core.past_time.record_bound_ns`). That is head-state rollback: each key returns to
 the row it had at T. It is not exact-state rollback — derived aggregates
 and embeddings are regenerated from the reinstated heads by
 the existing workers, not restored byte-for-byte. The planner never sees
@@ -18,16 +19,7 @@ ClickHouse; the handler feeds it join rows and applies the plan.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from typing import Any
-
-
-def version_at(as_of: datetime) -> int:
-    """Epoch-ns version threshold for `as_of` (naive values are UTC)."""
-    if as_of.tzinfo is None:
-        as_of = as_of.replace(tzinfo=UTC)
-    elapsed = as_of - datetime(1970, 1, 1, tzinfo=UTC)
-    return ((elapsed.days * 86_400 + elapsed.seconds) * 1_000_000 + elapsed.microseconds) * 1_000
 
 
 @dataclass(frozen=True)
@@ -63,6 +55,8 @@ class RollbackPlan:
     skipped_no_head: int = 0
     # Keys created after T that are already tombstoned: nothing to do.
     skipped_already_gone: int = 0
+    # Keys whose head only a person may change.
+    skipped_protected: int = 0
 
     @property
     def changes(self) -> int:
@@ -76,11 +70,15 @@ def plan_rollback(rows: list[dict[str, Any]]) -> RollbackPlan:
       version_now      head version now, 0 when the key has no head row
       tombstoned_now   1 when that head is a tombstone
       version_at       highest version ≤ T, 0 when the key did not exist at T
+      protected_now    1 when only a person may change that head: the key stays
+      protected        how many keys that differ are, on every row
     Rows where the two versions agree are already filtered by the query but
     are tolerated here.
     """
-    plan = RollbackPlan()
+    plan = RollbackPlan(skipped_protected=int(rows[0].get("protected") or 0) if rows else 0)
     for r in rows:
+        if r.get("protected_now"):
+            continue
         v_now = int(r.get("version_now") or 0)
         v_at = int(r.get("version_at") or 0)
         tomb_now = bool(int(r.get("tombstoned_now") or 0))

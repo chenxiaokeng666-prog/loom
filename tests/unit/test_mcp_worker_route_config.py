@@ -18,7 +18,7 @@ from pydantic import ValidationError
 
 from server.core import pg
 from server.knowledge.app.mcp_worker_route_config import load_worker_routes
-from server.knowledge.app.mcp_worker_routes import open_worker_routes
+from server.knowledge.app.mcp_worker_routes import ProfileFields, open_worker_routes
 from server.knowledge.app.mcp_worker_runtime import current_directory, source_worker_runtime
 from server.settings import Settings
 
@@ -110,6 +110,92 @@ def test_an_enrollment_verifier_is_the_workers_own_public_key(tmp_path) -> None:
         _provision(tmp_path, grant, {**_ROUTE, "enrollment_verifier_file": file})
         with pytest.raises(ValueError, match="^invalid source worker route configuration in "):
             load_worker_routes(tmp_path / "routes.json")
+
+
+def _person_route(tmp_path, **changes) -> dict:
+    verifier = Ed25519PrivateKey.generate()
+    (tmp_path / "verifier.pem").write_bytes(
+        verifier.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+    )
+    profiles = [
+        {"digest": "f" * 64, "modes": ["live"], "person_authorization": True},
+        {"digest": "e" * 64, "modes": ["live"]},
+    ]
+    route = {**_ROUTE, "enrollment_verifier_file": "verifier.pem", "profiles": {"org": profiles}}
+    return route | changes
+
+
+@pytest.mark.asyncio
+async def test_a_profile_entry_may_allow_a_persons_authorization(tmp_path) -> None:
+    _provision(tmp_path, Ed25519PrivateKey.generate(), _person_route(tmp_path))
+    (route,) = load_worker_routes(tmp_path / "routes.json")
+    # Off unless the entry says so, and carried to the profile the handlers read.
+    assert [profile.person_authorization for profile in route.profiles] == [True, False]
+    async with open_worker_routes((route,)) as routes:
+        allowed = routes.profile(route.worker_id, "org", "f" * 64)
+        other = routes.profile(route.worker_id, "org", "e" * 64)
+    assert allowed is not None and allowed.person_authorization
+    assert other is not None and not other.person_authorization
+    # The key is a boolean: a string is refused, as every other value of the file is.
+    wrong = _person_route(tmp_path)
+    wrong["profiles"]["org"][0]["person_authorization"] = "yes"
+    _provision(tmp_path, Ed25519PrivateKey.generate(), wrong)
+    with pytest.raises(ValueError, match=r"profiles\.\[org\]\.0\.person_authorization"):
+        load_worker_routes(tmp_path / "routes.json")
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {"keep": []},
+        {"keep": ["id"] * 501},
+        {"keep": ["id"], "redact": ["id: mask"] * 501},
+        {"keep": ["x" * 1101]},
+        {"keep": "id"},
+        {"keep": ["id"], "hash": ["id"]},
+        {"keep": ["id"], "contact.email_cnry-7d1f": "domain"},
+        {"redact": ["id: mask"]},
+    ],
+)
+def test_a_profile_entry_may_state_its_field_profile(tmp_path, wrong) -> None:
+    """Fails when a stated field profile out of its bounds loads, or when the startup
+    error names a key beside `keep` and `redact`: it may be a path of the upstream
+    record, pasted with a token in it."""
+    route = json.loads(json.dumps(_ROUTE))
+    stated = {"keep": ["contact.email", "id"], "redact": ["contact.email: domain"]}
+    route["profiles"]["org"] = [
+        {"digest": "f" * 64, "modes": ["live"], "fields": stated},
+        {"digest": "e" * 64, "modes": ["live"]},
+    ]
+    _provision(tmp_path, Ed25519PrivateKey.generate(), route)
+    (loaded,) = load_worker_routes(tmp_path / "routes.json")
+    assert [profile.fields for profile in loaded.profiles] == [
+        ProfileFields(("contact.email", "id"), ("contact.email: domain",)),
+        None,
+    ]
+    route["profiles"]["org"][0]["fields"] = wrong
+    _provision(tmp_path, Ed25519PrivateKey.generate(), route)
+    with pytest.raises(ValueError, match=r"profiles\.\[org\]\.0\.fields") as refused:
+        load_worker_routes(tmp_path / "routes.json")
+    # The location stops at the object, as the worker names a key there.
+    location = str(refused.value).rsplit(" at ", 1)[1]
+    assert location in {f"workers.0.profiles.[org].0.fields{k}" for k in ("", ".keep", ".redact")}
+    assert "cnry-7d1f" not in str(refused.value)
+
+
+def test_person_authorization_without_an_enrollment_verifier_is_refused(tmp_path) -> None:
+    # The account a person authorizes is linked through the worker's enrollment.
+    route = _person_route(tmp_path)
+    del route["enrollment_verifier_file"]
+    _provision(tmp_path, Ed25519PrivateKey.generate(), route)
+    with pytest.raises(ValueError, match="^invalid source worker route configuration in ") as e:
+        load_worker_routes(tmp_path / "routes.json")
+    assert "workers.0" in str(e.value)
+    # The same worker without the key loads.
+    for profile in route["profiles"]["org"]:
+        profile.pop("person_authorization", None)
+    _provision(tmp_path, Ed25519PrivateKey.generate(), route)
+    assert len(load_worker_routes(tmp_path / "routes.json")) == 1
 
 
 @pytest.mark.asyncio

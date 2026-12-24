@@ -211,6 +211,7 @@ function listEntry(m: DemoMemory) {
     memory_type: m.type,
     confidence: 0.95,
     version: m.version ?? 1,
+    version_text: String(m.version ?? 1),
     created_at: ago(m.hours),
     updated_at: ago(m.hours),
     expires_at: null,
@@ -393,6 +394,7 @@ const CODE_REPOS = [
 function coverage() {
   const lang = (name: string, files: number, symbols: number, scip: number) => ({
     lang: name,
+    tier: scip ? "compiler" : "fast",
     files,
     files_errored: 0,
     files_first_at: agoCh(900),
@@ -411,6 +413,7 @@ function coverage() {
     namespace: CODE_NS,
     as_of_commit: "4be19a0c7d2e5f13",
     languages: [lang("python", 1042, 15880, 15880), lang("typescript", 242, 2462, 0)],
+    text_languages: [],
     tiers: [{ tier: "scip", edges: 52110, edges_last_at: agoCh(0.4) }],
     gaps: null,
     pr_history_from: "2024-01-03",
@@ -603,6 +606,10 @@ function recallHitsFor(query: string) {
       memory_key: key,
       memory_type: m?.type ?? "semantic",
       content_excerpt: m?.value ?? "",
+      agent: m?.agent ?? "",
+      user_id: "-",
+      session_id: "-",
+      version_text: String(m?.version ?? 1),
       distance: 1 - sim,
       similarity: sim,
       rank_score: sim + boost,
@@ -920,8 +927,22 @@ function assistantStream(): string {
     support: "supported",
     unknown_names: [],
     steps: [
-      { op: "knowledge.search", text: "Searched documents", ok: true },
-      { op: "memory.search", text: "Searched memories", ok: true },
+      {
+        op: "memory.search",
+        ok: true,
+        origin: "host_context",
+        duration_ms: 40,
+        phase: "searching",
+        label: "Searching memories",
+      },
+      {
+        op: "knowledge.search",
+        ok: true,
+        origin: "model_tool",
+        duration_ms: 90,
+        phase: "searching",
+        label: "Searching Handbook",
+      },
     ],
   });
   return `${events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("")}data: [DONE]\n\n`;
@@ -1142,6 +1163,16 @@ async function installDemoApi(page: Page): Promise<void> {
           epistemic: "exact",
           truncated: false,
         });
+      case "/v1/code.repo_group.list":
+        return json({ groups: [] });
+      case "/v1/knowledge.covering":
+        return json({
+          repo: "",
+          code_namespace: CODE_NS,
+          rows: [],
+          total: 0,
+          checked: { state: "checked", reason: "", note: "" },
+        });
       case "/v1/code.callees":
         return json({
           edges: [],
@@ -1149,6 +1180,9 @@ async function installDemoApi(page: Page): Promise<void> {
           epistemic: "exact",
           truncated: false,
         });
+      // A deployment that checks history policies, so the admin drawer lists Policies.
+      case "/v1/health":
+        return json({ status: "ok", policy_mode: "shadow" });
       case "/v1/health/ready":
         return json({ ready: true, checks: { assistant: { ok: true, required: false } } });
       case "/v1/assistant/chat/completions":
@@ -1216,7 +1250,7 @@ const steps = {
     await expect(page.getByRole("dialog").getByText("Linked code")).toBeVisible();
   },
   async documentSearch(page: Page) {
-    await page.goto("/library");
+    await page.goto("/documents");
     await expect(page.getByText("Refunds policy").first()).toBeVisible();
     await page.getByRole("button", { name: "Find a passage" }).click();
     const field = page.getByRole("textbox", { name: "Passage to find" });
@@ -1261,7 +1295,7 @@ test.describe("docs screenshots", () => {
     await page.goto("/memories");
     await expect(page.getByText("deploys/policy/windows").first()).toBeVisible();
     // The list, not the audit and mentor panels above it, is the subject.
-    await page.getByPlaceholder(/Search memories/).evaluate((el) => {
+    await page.getByLabel("Search memories").evaluate((el) => {
       // A little air between the header and the search box.
       (el as HTMLElement).style.scrollMarginTop = "14px";
       el.scrollIntoView({ block: "start" });
@@ -1277,7 +1311,7 @@ test.describe("docs screenshots", () => {
     await expect(drawer.getByText("Conflicts with 1 other memory")).toBeVisible();
     await drawer.getByRole("button", { name: /History/ }).click();
     await drawer.getByRole("button", { name: /Provenance/ }).click();
-    const older = drawer.getByRole("button", { name: /^v1\b/ });
+    const older = drawer.locator("[data-history-row]").last();
     await older.click();
     await older.evaluate((el) => el.scrollIntoView({ block: "center" }));
     await capture(page, "dashboard-memory-detail");
@@ -1308,6 +1342,8 @@ test.describe("docs screenshots", () => {
     await page.getByRole("button", { name: "New token" }).click();
     await expect(page.getByRole("radio", { name: "Everything you belong to" })).toBeChecked();
     await capture(page, "dashboard-new-token");
+    // A signed-in person picks the credential type before Create token is enabled.
+    await page.getByRole("radio", { name: "Standard token" }).click();
     await page.getByRole("button", { name: "Create token" }).click();
     const dialog = page.getByRole("dialog");
     await expect(dialog.getByText("Token created")).toBeVisible();

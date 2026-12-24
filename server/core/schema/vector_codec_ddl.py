@@ -29,13 +29,11 @@ from typing import Any
 CODEC_SETTING = "enable_quantized_codec"
 # Lets a general codec follow Quantized in one CODEC(...) (`entity_vectors`' LZ4).
 CHAIN_SETTING = "allow_suspicious_codecs"
-# Gated the codec on 26.7; only the provider rebuild still accepts it.
-EXPERIMENTAL_CODEC_SETTING = "allow_experimental_codecs"
 
 # Read before a coded statement is sent: a setting goes only where this user may turn it on.
 CODEC_SETTINGS_SQL = (
     "SELECT name, value, readonly, min, max, disallowed_values FROM system.settings "
-    f"WHERE name IN ('{CODEC_SETTING}', '{CHAIN_SETTING}', '{EXPERIMENTAL_CODEC_SETTING}')"
+    f"WHERE name IN ('{CODEC_SETTING}', '{CHAIN_SETTING}')"
 )
 _COLUMNS = ("name", "value", "readonly", "min", "max", "disallowed_values")
 _ON = ("1", "true")
@@ -134,6 +132,8 @@ CODED_TABLES: dict[str, tuple[tuple[str, ...], str | None]] = {
     "session_summaries": (("summary_embedding",), None),
     "conversation_embeddings": (("embedding",), None),
     "chunks": (("embedding",), None),
+    # the narrow copy of each chunk vector, which a codes-first scan reads
+    "chunk_ivf": (("embedding",), None),
     "entity_summaries": (("summary_embedding",), None),
     "code_answers": (("question_embedding",), None),
     "categories": (("embedding",), None),
@@ -169,6 +169,14 @@ def codec_clause(dim: int, chain: str | None) -> str:
     return f"CODEC({inner})"
 
 
+def vector_column_re(col: str) -> re.Pattern[str]:
+    """A vector column's declaration in a migration's `CREATE`: its type, its DEFAULT
+    (group 1) and any plain `CODEC(...)`."""
+    return re.compile(
+        rf"`{re.escape(col)}`\s+Array\((?:Float32|BFloat16)\)((?:\s+DEFAULT\s+[^,\n]*?)?)(?:\s+CODEC\([^)]*\))?(?=\s*,|\s*\n|\s*\))"
+    )
+
+
 def rewrite_statement(stmt: str, dim: int) -> str | None:
     """The statement to run instead of `stmt` — `stmt` itself when it does
     not touch a coded table's vector column, `None` when it must be skipped."""
@@ -177,11 +185,8 @@ def rewrite_statement(stmt: str, dim: int) -> str | None:
         cols, chain = CODED_TABLES[m.group(1)]
         out = stmt
         for col in cols:
-            pat = re.compile(
-                rf"`{re.escape(col)}`\s+Array\((?:Float32|BFloat16)\)((?:\s+DEFAULT\s+[^,\n]*?)?)(?:\s+CODEC\([^)]*\))?(?=\s*,|\s*\n|\s*\))"
-            )
             replacement = f"`{col}` Array(BFloat16)\\1 {codec_clause(dim, chain)}"
-            out = pat.sub(replacement, out, count=1)
+            out = vector_column_re(col).sub(replacement, out, count=1)
         return out
     m = _ALTER_RE.search(stmt)
     if m and m.group(1) in CODED_TABLES:

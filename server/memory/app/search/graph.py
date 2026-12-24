@@ -4,11 +4,16 @@ matching, the intent-weighted graph policy and the graph evidence counts."""
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 from server.core.ch import get_client
-from server.memory.app.search.context import SearchContext
+from server.core.error_summary import error_summary
+from server.memory.app import identity as identity_app
+from server.memory.app.search.context import SearchContext, entities_for, identity_of
 from server.memory.app.search.scope import _SearchRun
+
+log = logging.getLogger(__name__)
 
 
 def _graph_seed_mode(input: Any) -> str:
@@ -56,24 +61,28 @@ async def _run_graph_expansion(ctx: SearchContext) -> None:
     # memories join the query's entities as seeds for the expansion only — never as the entity
     # FILTER, which would narrow the legs to whatever the last turn mentioned.
     recent_seeds = await _recent_graph_seeds(ctx, _ch)
-    seeds = list(ctx.effective_entity_filter)
-    for e in recent_seeds:
-        if e not in seeds:
-            seeds.append(e)
     if recent_seeds:
         ctx.actual_work["graph_recent_seeds"] = len(recent_seeds)
-    if not seeds:
+    if not (ctx.effective_entity_filter or recent_seeds):
         return
     from server.memory.app.retrieval import fetch_graph_neighbors
 
-    graph_query_date = (
-        input.as_of.isoformat()
-        if input.as_of is not None
-        else (ctx.query_anchor_iso or ctx.obs_date or None)
-    )
+    graph_query_date = ctx.query_anchor_iso or ctx.obs_date or None
 
     async def _neighbors_for(ns: str) -> list[str]:
-        return await fetch_graph_neighbors(
+        # A name a person hides in this namespace seeds nothing and is reached by nothing.
+        identity = identity_of(ctx, ns)
+        hidden_seeds = await identity_app.hidden_among(
+            identity, recent_seeds, op="memory.search", ch=_ch
+        )
+        seeds = [
+            n
+            for n in dict.fromkeys([*entities_for(ctx, ns), *recent_seeds])
+            if n not in hidden_seeds
+        ]
+        if not seeds:
+            return []
+        found = await fetch_graph_neighbors(
             _ch,
             org=input.org,
             namespace=ns,
@@ -86,10 +95,14 @@ async def _run_graph_expansion(ctx: SearchContext) -> None:
             # namespaces this search reads (`ctx.namespaces`: the addressed
             # one, plus the all_mine fan-out under its cap), so always on.
             accessible_namespaces=ctx.namespaces,
-            # Edge-level temporal validity: replay `as_of` wins, else the
-            # resolved query/observation date. NULL bounds always-valid.
+            # Edge-level temporal validity at the resolved query/observation
+            # date. NULL bounds always-valid.
             query_date=graph_query_date,
         )
+        hidden = await identity_app.hidden_among(identity, found, op="memory.search", ch=_ch)
+        for name in hidden:
+            ctx.graph_paths_by_ns[ns].pop(name, None)
+        return [n for n in found if n not in hidden]
 
     # Per-namespace neighbor expansions are independent CH reads;
     # gather concurrently. Result map is order-independent.
@@ -107,7 +120,7 @@ def _graph_via_path(ctx: SearchContext, ns: str, hit: Any) -> list[str]:
         return []
     from server.memory.domain.graph_paths import via_path
 
-    return via_path(ents, ctx.effective_entity_filter, ctx.graph_paths_by_ns.get(ns, {}))
+    return via_path(ents, entities_for(ctx, ns), ctx.graph_paths_by_ns.get(ns, {}))
 
 
 async def _run_graph_stages(ctx: SearchContext) -> None:
@@ -144,7 +157,7 @@ async def _run_triple_matching(ctx: SearchContext) -> None:
     # An LLM-free read makes no LLM call; graph expansion still runs.
     if input.search_mode != "graph" or ctx.llm_free:
         return
-    from server.memory.app.search_llm import extract_query_triples_llm
+    from server.memory.app.search_llm import expand_verb_synonyms, extract_query_triples_llm
 
     ctx.actual_work["llm_graph_triple_calls"] = 1
     ctx.query_triples = await extract_query_triples_llm(
@@ -154,7 +167,23 @@ async def _run_triple_matching(ctx: SearchContext) -> None:
         return
     from server.core.ch import get_client as _get_ch_t
     from server.memory.app.retrieval import fetch_triple_matched_memories
+    from server.memory.domain.graph_quality import canonical_relation
 
+    # Expand each distinct verb once for every namespace: a failed expansion
+    # is not cached, so asking again would repeat the slow call. The expansion
+    # stems each verb once, the form an operand's predicate is stored in
+    # (`co-founded` is `co-found`); a triple's relation also turns punctuation
+    # into `_` (`co_found`, as `lemma_relation` does), so each set is asked in
+    # that form.
+    verbs = list(dict.fromkeys(v for (_, v, _) in ctx.query_triples))
+    expanded = await asyncio.gather(
+        *[expand_verb_synonyms(v, on_llm_call=ctx.search_budget.note_llm_call) for v in verbs]
+    )
+    synonyms = {
+        verb: list(dict.fromkeys(canonical_relation(stem).verb for stem in stems))
+        for verb, stems in zip(verbs, expanded, strict=True)
+    }
+    verb_sets = [synonyms[v] for (_, v, _) in ctx.query_triples]
     _ch_t = _get_ch_t()
     for ns in ctx.namespaces:
         matched = await fetch_triple_matched_memories(
@@ -163,11 +192,34 @@ async def _run_triple_matching(ctx: SearchContext) -> None:
             namespace=ns,
             query_triples=ctx.query_triples,
             max_keys=50,
-            expand_synonyms=True,
-            as_of=input.as_of,
-            on_llm_call=ctx.search_budget.note_llm_call,
+            verb_sets=await _with_aliases(input.org, ns, verb_sets),
         )
         ctx.triple_matched_by_ns[ns] = matched
+
+
+async def _with_aliases(org: str, namespace: str, verb_sets: list[list[str]]) -> list[list[str]]:
+    """Each set of stored verbs widened by the forms of the namespace's registered verbs
+    that state the same as stated: a verb's name with its aliases (`alias_forms`). Never
+    its inverse: a query triple fixes which end is the subject. The sets as given when the
+    namespace registers no verb, and when its ontology cannot be read: the leg fails open.
+    The search pipeline names every leg's degradation `memory.search`, whichever op ran it."""
+    from server.identity.app.namespace_ontology import load_snapshot
+    from server.observability import degradations
+
+    try:
+        rmap = (await load_snapshot(org, namespace)).relation_map
+    except Exception as e:  # noqa: BLE001 — the triple leg is additive; it reads the verbs sent
+        degradations.partial("memory.search", "ontology_unread", e)
+        log.warning(
+            "memory.search: ontology unread (%s); matching the verbs sent", error_summary(e)
+        )
+        return verb_sets
+    if rmap.identity:
+        return verb_sets
+    return [
+        list(dict.fromkeys(f for v in vset for f in sorted(rmap.alias_forms(v))))
+        for vset in verb_sets
+    ]
 
 
 def _count_graph_evidence(ctx: SearchContext, run: _SearchRun) -> None:

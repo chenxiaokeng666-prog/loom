@@ -4,9 +4,12 @@ opt-out."""
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 import time
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -27,6 +30,9 @@ from server.code.api.models_search import CodeSearchInput, CodeSearchOutput
 from server.code.app import result_lessons, search_memo
 from server.code.domain.units import CodeUnit
 from server.memory.app import code_plane_reads, for_file, path_lessons
+from server.memory.domain import code_change, trust
+from server.memory.domain.use_guidance import guidance_for_row
+from server.memory.store.code_links import LINK_COLS
 from server.operations.registry import OPERATIONS_BY_NAME
 from server.settings import settings
 
@@ -90,7 +96,7 @@ async def test_query_relevance_keeps_older_matching_lessons_inside_the_cap(
     # Listing order would spend the cap on the unrelated row.
     lesson = path_lessons._lesson(older, "a.py")
     assert lesson is not None
-    cap = path_lessons._tokens(lesson)
+    cap = code_plane_reads.lesson_tokens(lesson)
     rows = await _lessons(
         monkeypatch, {"a.py": [recent, older]}, ["a.py"], budget=cap, query="retries"
     )
@@ -133,13 +139,15 @@ async def test_code_matches_preserve_lessons_with_uncertain_or_nested_links(
         "constraint": ("Other::run", 1, "fresh"),
     }
     links = {
-        f"mem-home/{k}": [{"qualified_name": f"a::{name}", "complete": complete, "state": state}]
+        f"mem-home/{k}": [
+            LINK_COLS | {"qualified_name": f"a::{name}", "complete": complete, "state": state}
+        ]
         for k, (name, complete, state) in names.items()
     }
 
     class _Files:
         async def query_all(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
-            return rows if params["ns"] == "mem-home" and "arrayExists" in sql else []
+            return rows if params.get("ls_t0") == "mem-home" and "arrayExists" in sql else []
 
     async def linked(*_args: Any) -> dict[str, list[dict[str, Any]]]:
         return links
@@ -270,7 +278,7 @@ async def test_query_matches_in_later_files_can_use_the_shared_token_budget(
     relevant = _hit("retry", files=("b.py",), value="A retry preserves the request identifier.")
     lesson = path_lessons._lesson(relevant, "b.py")
     assert lesson is not None
-    cap = path_lessons._tokens(lesson)
+    cap = code_plane_reads.lesson_tokens(lesson)
     by_path = {"a.py": [unrelated], "b.py": [relevant]}
     found = await _lessons(monkeypatch, by_path, ["a.py", "b.py"], budget=cap, query="retry")
     assert [(row["path"], row["memory_key"]) for row in found] == [("b.py", "retry")]
@@ -359,8 +367,6 @@ async def test_a_lesson_whose_code_changed_names_the_commit(
 
 def _moved_link(**over: Any) -> dict[str, Any]:
     """A link row written against `a::fetch_rows`, now `a::load_rows` in a.py."""
-    from server.memory.store.code_links import LINK_COLS
-
     was = {"path": "a.py", "name": "a::fetch_rows"}
     row = {
         "code_namespace": "code-repo",
@@ -424,6 +430,121 @@ def test_a_lesson_for_a_source_window_names_only_the_moved_code_in_it() -> None:
     assert "code_moved" not in lesson
 
 
+def test_a_lesson_names_the_changed_code_that_its_own_code_relies_on() -> None:
+    def relies_on(name: str, **over: Any) -> dict[str, Any]:
+        mark = {"path": "b.py", "name": name, "commit": "c" * 40, "at": datetime(2026, 9, 11)}
+        return _moved_link(deps_changed=[mark], **over)
+
+    def named(lesson: dict[str, Any] | None) -> list[str]:
+        assert lesson is not None
+        return [c["symbol"] for c in lesson.get("dependencies_changed", [])]
+
+    inside = relies_on("b::one")
+    outside = relies_on("b::two", qualified_name="a::other", start_line=200, end_line=220)
+    hit = _hit("rule/calls", state="moved") | {"links": [inside, outside]}
+    assert named(path_lessons._lesson(hit, "a.py")) == ["b::one", "b::two"]
+    # the marks are trunk's: a branch may not have the commit they name
+    assert named(path_lessons._lesson(hit, "a.py", unchecked=True)) == []
+    # a source window has the links to the code in it, and none when they all miss it
+    spans = path_lessons.SourceSpans({}, {"a.py": {"a" * 40}}, {"a.py": [(10, 20)]})
+    hit |= {"pinned": True, "source_links": [inside, outside]}
+    assert named(path_lessons._source_lesson(hit, "a.py", spans)) == ["b::one"]
+    assert (
+        named(path_lessons._source_lesson(hit | {"source_links": [outside]}, "a.py", spans)) == []
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_changed_code_a_lesson_names_leaves_no_lesson_out_of_the_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mark = {"path": "b.py", "name": "b::one", "commit": "c" * 40, "at": datetime(2026, 9, 11)}
+    marked = _hit("calls", state="moved") | {"links": [_moved_link(deps_changed=[mark])]}
+    hits = {"a.py": [marked, _hit("plain")]}
+    first, second = await _lessons(monkeypatch, hits, ["a.py"])
+    assert first["dependencies_changed"]
+    alone = code_change.without_dependencies(first)
+    for rows in ([first, second], [alone, second], [alone]):
+        cap = sum(map(code_plane_reads.lesson_tokens, rows))
+        assert await _lessons(monkeypatch, hits, ["a.py"], budget=cap) == rows
+
+
+@pytest.mark.parametrize("state", ["unresolved", "missing"])
+def test_a_pinned_row_whose_code_is_gone_reads_fresh_once_somebody_said_it_holds(
+    state: str,
+) -> None:
+    marked = datetime(2026, 9, 11, 12)
+    lost = _moved_link(state=state, changed_at=marked, checked_at=marked)
+    spans = path_lessons.SourceSpans({}, {"a.py": {"a" * 40}}, {"a.py": [(10, 20)]})
+    for said, shown in ((None, "unresolved"), (marked, "fresh")):
+        links = code_change.standing([lost], said, None)
+        listed = links[0]["state"]
+        hit = _hit("rule/gone", state=listed)
+        hit |= {"pinned": True, "source_links": links, "use_guidance": _guided(listed)}
+        lesson = path_lessons._source_lesson(hit, "a.py", spans)
+        assert lesson is not None and lesson["code_state"] == shown
+    assert lesson["use_guidance"] == _guided("fresh")
+
+
+async def test_a_file_is_read_first_for_a_lesson_that_is_current_or_still_true(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marked, sha = datetime(2026, 9, 11, 12), "b" * 64
+    head = {
+        "namespace": "mem-home",
+        "user_id": "-",
+        "sha": sha,
+        "tags": [],
+        "files": [],
+        "confirmed_at": None,
+        "verified_by": "",
+        "verified_at": None,
+        "verified_sha256": "",
+    }
+    attested = {"verified_by": "human:ana", "verified_at": marked, "verified_sha256": sha}
+    heads = {
+        "fresh": head,
+        "moved": head,
+        "changed": head,
+        "confirmed": head | {"confirmed_at": marked},
+        "attested": head | attested,
+        "rewritten": head | {"confirmed_at": marked, "sha": "c" * 64},
+    }
+    links = [
+        _moved_link(
+            path=f"{name}.py",
+            mid=name,
+            namespace="mem-home",
+            qualified_name=f"{name}::load_rows",
+            inputs_hash=path_lessons.inputs_now("acme", head),
+            state=name if name in ("fresh", "moved") else "changed",
+            changed_at=marked,
+            checked_at=marked,
+        )
+        for name in heads
+    ]
+
+    async def linked(*_: Any, **kw: Any) -> list[dict[str, Any]]:
+        return links
+
+    async def found(org: str, candidates: list[tuple[str, str]], **kw: Any) -> Any:
+        return [heads[mid] | {"mid": mid} for _, mid in candidates]
+
+    monkeypatch.setattr(path_lessons.code_links, "path_hint_links", linked)
+    monkeypatch.setattr(path_lessons.code_links, "path_hint_heads", found)
+    paths = [f"{name}.py" for name in heads]
+    first = await path_lessons.paths_with_matched_links(
+        "acme",
+        ["mem-home"],
+        "code-repo",
+        paths,
+        {path: {"load_rows"} for path in paths},
+        path_lessons.SourceSpans({}, {path: {"a" * 40} for path in paths}),
+        timeout_s=5,
+    )
+    assert first == {"fresh.py", "moved.py", "confirmed.py", "attested.py"}
+
+
 async def _left_out(paths: list[str]) -> int:
     """`lessons_left_out` of the read `_lessons` last stubbed."""
     found = await path_lessons.lessons_for_paths(
@@ -484,7 +605,7 @@ async def test_a_row_left_out_for_one_file_but_served_for_another_is_not_counted
         path_lessons, "listing_rows", _listing({deep: [big, shared], "x.py": [shared]}, [])
     )
     # the cap fits the shared row under the short path only: a row's cost includes its path
-    cap = path_lessons._tokens(path_lessons._lesson(shared, "x.py") or {})
+    cap = code_plane_reads.lesson_tokens(path_lessons._lesson(shared, "x.py") or {})
     found = await path_lessons.lessons_for_paths(
         "acme", ["mem-home"], "", [deep, "x.py"], token_budget=cap
     )
@@ -501,7 +622,7 @@ async def test_the_token_cap_holds_on_serialized_rows_without_cutting_notes(
     first = path_lessons._lesson(by_path["a.py"][0], "a.py")
     second = path_lessons._lesson(by_path["a.py"][1], "a.py")
     assert first is not None and second is not None
-    cap = path_lessons._tokens(first) + path_lessons._tokens(second)
+    cap = code_plane_reads.lesson_tokens(first) + code_plane_reads.lesson_tokens(second)
     rows = await _lessons(monkeypatch, by_path, ["a.py"], budget=cap)
     # The first whole note and the short note fit; the next whole note does not.
     assert [r["memory_key"] for r in rows] == ["k/long", "k/short"]
@@ -926,8 +1047,12 @@ def test_every_code_result_op_is_wrapped_with_its_files() -> None:
     }
     for name, (inner, paths_of) in wanted.items():
         op = OPERATIONS_BY_NAME[name]
-        assert op.handler.handler is inner, name
-        assert op.handler.paths_of is paths_of, name
+        # A receipted op's read-receipt wrapper holds it (code.search's), outside the lessons.
+        held = op.handler
+        if not isinstance(held, result_lessons.WithLessons):
+            held = held.__wrapped__
+        assert held.handler is inner, name
+        assert held.paths_of is paths_of, name
         assert {"include_lessons", "lesson_namespaces"} <= set(op.input_model.model_fields)
         assert "lessons" in op.output_model.model_fields
 
@@ -1091,6 +1216,271 @@ async def test_unlimited_lessons_keep_all_selected_rows(monkeypatch: pytest.Monk
     ]
     found = await _lessons(monkeypatch, {"a.py": rows}, ["a.py"], budget=0)
     assert {row["memory_key"] for row in found} == {str(i) for i in range(8)}
+
+
+def test_a_lesson_keeps_the_links_the_code_moved_to() -> None:
+    from server.code.domain.lesson import code_lessons
+
+    moved = [{"path": "b.py", "symbol": "g", "state": "moved", "was_path": "a.py"}]
+    [kept] = code_lessons.validate_python([{"memory_key": "k", "code_moved": moved}])
+    assert kept["code_moved"] == moved
+
+
+def _keys_written_on_a_lesson(source: str) -> set[str]:
+    """The keys `source` writes on a `lesson`: those of the literal it starts from, those
+    it sets by subscript and those of a literal it merges in (`lesson | {...}`,
+    `lesson |= {...}`, `lesson.update({...})` and its keywords)."""
+
+    def named(node: ast.AST) -> bool:
+        return isinstance(node, ast.Name) and node.id == "lesson"
+
+    def literal(node: ast.AST) -> set[str]:
+        keys = node.keys if isinstance(node, ast.Dict) else []
+        return {str(k.value) for k in keys if isinstance(k, ast.Constant)}
+
+    written: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Assign | ast.AnnAssign) and node.value is not None:
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                if named(target):
+                    written |= literal(node.value)
+                elif isinstance(target, ast.Subscript) and named(target.value):
+                    written.add(str(ast.literal_eval(target.slice)))
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr) and named(node.left):
+            written |= literal(node.right)
+        elif isinstance(node, ast.AugAssign) and isinstance(node.op, ast.BitOr):
+            if named(node.target):
+                written |= literal(node.value)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "update"
+            and named(node.func.value)
+        ):
+            for arg in node.args:
+                written |= literal(arg)
+            written |= {str(kw.arg) for kw in node.keywords if kw.arg}
+    return written
+
+
+def test_the_lesson_key_scan_reads_every_way_a_key_is_added() -> None:
+    source = """
+lesson: dict[str, object] = {"a": 1}
+lesson["b"] = 2
+merged = lesson | {"c": 3}
+lesson |= {"d": 4}
+lesson.update({"e": 5})
+lesson.update(f=6)
+other = {"not_a_lesson": 7}
+"""
+    assert _keys_written_on_a_lesson(source) == {"a", "b", "c", "d", "e", "f"}
+
+
+@pytest.mark.parametrize(
+    ("module", "known"),
+    [
+        (path_lessons, {"path", "memory_key", "code_state", "rev", "use_guidance"}),
+        (code_plane_reads, {"memory_key", "code_state", "suggestion", "use_guidance"}),
+    ],
+)
+def test_every_key_written_on_a_lesson_is_declared_on_the_wire(
+    module: Any, known: set[str]
+) -> None:
+    """A code answer validates its lessons against `CodeLesson`, which drops a key it does
+    not declare: a key a lesson writer adds is declared there, or it never reaches a caller."""
+    from server.code.domain.lesson import CodeLesson
+
+    written = _keys_written_on_a_lesson(Path(module.__file__).read_text())
+    assert known <= written, "the scan no longer reads this module's lesson"
+    assert written <= set(CodeLesson.__annotations__)
+
+
+def test_a_lesson_keeps_its_revision_and_first_written_time() -> None:
+    from server.code.domain.lesson import code_lessons
+
+    [kept] = code_lessons.validate_python([{"memory_key": "k", "rev": "2", "first_written": "t0"}])
+    assert (kept["rev"], kept["first_written"]) == ("2", "t0")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("searched", "unchecked"), [("code-repo", False), ("code-repo-branch", True)]
+)
+async def test_a_branch_search_reads_its_lessons_without_trunk_checked_guidance(
+    monkeypatch: pytest.MonkeyPatch, searched: str, unchecked: bool
+) -> None:
+    seen: list[Any] = []
+
+    async def namespaces(*_args: Any) -> list[str]:
+        return ["mem-home", "code-repo"]
+
+    async def read(*_args: Any, **kwargs: Any) -> path_lessons.Lessons:
+        seen.append(kwargs["unchecked"])
+        return path_lessons.Lessons([])
+
+    monkeypatch.setattr(code_plane_reads, "lesson_namespaces", namespaces)
+    monkeypatch.setattr("server.code.app.memory_links.trunk_namespace", lambda *_: "code-repo")
+    monkeypatch.setattr("server.identity.app.request_scope.request_narrowed", lambda: False)
+    monkeypatch.setattr(path_lessons, "lessons_for_paths", read)
+    await result_lessons.lessons_for(
+        CodeSearchInput(org="acme", namespace=searched, query="run"), ["a.py"], time.monotonic()
+    )
+    assert seen == [unchecked]
+
+
+def _guided(code_state: str) -> dict[str, Any]:
+    """The guidance memory.for_file builds for a human-verified row at `code_state`."""
+    row = {
+        "status": "active",
+        "source_class": "asserted",
+        "source_trace": "",
+        "source_resource_id": "",
+        "requires_review": 0,
+        "verified_by": "human:alice",
+        "verified_sha256": "a" * 64,
+        "content_sha256": "a" * 64,
+    }
+    return guidance_for_row(row, code_state=code_state).model_dump()
+
+
+async def _on_trunk_and_branch(
+    monkeypatch: pytest.MonkeyPatch, hit: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The lesson of `hit` on a trunk answer, and on one from a branch its links were not
+    checked against."""
+    monkeypatch.setattr(path_lessons, "listing_rows", _listing({"a.py": [hit]}, []))
+    found = [
+        await path_lessons.lessons_for_paths(
+            "acme", ["mem-home"], "code-repo", ["a.py"], token_budget=0, unchecked=unchecked
+        )
+        for unchecked in (False, True)
+    ]
+    return found[0].rows[0], found[1].rows[0]
+
+
+def _linked(state: str) -> dict[str, Any]:
+    """A listed row whose links to the file read `state` on trunk, with every fact of that
+    check a lesson can carry."""
+    return dict(
+        _hit("rule", state=state),
+        code_rev="ab" * 20,
+        code_changed_since="cd" * 20,
+        code_moved=[{"path": "b.py", "symbol": "g", "state": state, "was_path": "a.py"}],
+        use_guidance=_guided(state),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["fresh", "moved"])
+async def test_a_lesson_trunk_found_current_reads_unknown_on_an_unchecked_branch(
+    monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    """The links were checked against trunk: a clean verdict, the commit it rests on and
+    where trunk has the code now vouch for nothing on the branch the answer is from."""
+    hit = _linked(state)
+    on_trunk, on_branch = await _on_trunk_and_branch(monkeypatch, hit)
+    assert on_trunk["code_state"] == on_trunk["use_guidance"]["freshness"]["code"] == state
+    assert {"rev", "changed_since", "code_moved"} <= on_trunk.keys()
+    assert on_trunk["use_guidance"]["next_step"] == "follow_if_applicable"
+    assert on_branch["code_state"] == on_branch["use_guidance"]["freshness"]["code"] == "unknown"
+    assert not {"rev", "changed_since", "code_moved"} & on_branch.keys()
+    assert on_branch["use_guidance"] == _guided("unknown")
+    assert on_branch["use_guidance"]["next_step"] == "validate_lead"
+    assert "code_unchanged" not in on_branch["use_guidance"]["reasons"]
+    assert hit["use_guidance"] == _guided(state)  # the row the listing served is not rewritten
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["changed", "unresolved", "missing"])
+async def test_a_problem_trunk_found_still_asks_for_a_check_on_an_unchecked_branch(
+    monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    """A warning is not held back: the lesson reads as trunk has it, with the commit that
+    put it there, and its guidance agrees."""
+    on_trunk, on_branch = await _on_trunk_and_branch(monkeypatch, _linked(state))
+    assert on_branch == on_trunk
+    assert on_branch["code_state"] == on_branch["use_guidance"]["freshness"]["code"] == state
+    assert on_branch["use_guidance"]["next_step"] == "recheck_source"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("value", "state"), [("The rule is in src/a.py.", "unlinked"), ("Keep 32.", "")]
+)
+async def test_a_lesson_with_no_link_in_the_file_reads_the_same_on_an_unchecked_branch(
+    monkeypatch: pytest.MonkeyPatch, value: str, state: str
+) -> None:
+    """`unlinked` and '' are no verdict of trunk's check, so a branch answer keeps them;
+    guidance that rests on the row's links to other files is trunk's and is held back."""
+    hit = dict(_hit("rule", value=value), use_guidance=_guided("not_applicable"))
+    on_trunk, on_branch = await _on_trunk_and_branch(monkeypatch, hit)
+    assert on_trunk["code_state"] == on_branch["code_state"] == state
+    assert on_branch == on_trunk
+    assert on_branch["use_guidance"]["next_step"] == "follow_if_applicable"
+    elsewhere = dict(hit, use_guidance=_guided("fresh"))
+    on_trunk, on_branch = await _on_trunk_and_branch(monkeypatch, elsewhere)
+    assert on_trunk["code_state"] == on_branch["code_state"] == state
+    assert on_trunk["use_guidance"]["next_step"] == "follow_if_applicable"
+    assert on_branch["use_guidance"] == _guided("unknown")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("searched", "followed"), [("code-repo", True), ("code-repo-branch", False)]
+)
+async def test_a_lesson_fresh_on_trunk_but_changed_on_a_second_branch_is_not_followed_there(
+    monkeypatch: pytest.MonkeyPatch, searched: str, followed: bool
+) -> None:
+    """A human-verified lesson whose link was checked fresh against trunk: a search of trunk
+    follows it. A search of a second branch, where the definition changed and nothing checked
+    the link, serves it with an unknown code state and no positive step."""
+    value = json.dumps("Keep 32.")
+    digest = trust.sha256_value_json(value)
+    row = _hit("rule", "code-repo", state="fresh", value="Keep 32.")
+    row.update(
+        status="active",
+        verified_by="human:alice",
+        verified_sha256=digest,
+        content_sha256=digest,
+        requires_review=0,
+        value=value,
+    )
+
+    class _Files:
+        async def query_all(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            return (
+                [dict(row)] if params.get("ls_t0") == "code-repo" and "arrayExists" in sql else []
+            )
+
+    async def fresh(_org: str, rows: list[Any]) -> list[str]:
+        return ["fresh"] * len(rows)
+
+    async def unchanged(_org: str, rows: list[Any]) -> list[str]:
+        return ["unchanged"] * len(rows)
+
+    async def namespaces(*_args: Any) -> list[str]:
+        return ["code-repo"]
+
+    async def linked(_input: Any, _path: str, nss: list[str]) -> dict[str, list[dict[str, Any]]]:
+        link = LINK_COLS | {"qualified_name": "a::run", "namespace": "code-repo"}
+        return {"code-repo/rule": [link]} if "code-repo" in nss else {}
+
+    monkeypatch.setattr(for_file, "_linked", linked)
+    monkeypatch.setattr(for_file, "get_client", _Files)
+    monkeypatch.setattr(for_file, "guidance_code_states", fresh)
+    monkeypatch.setattr(for_file, "guidance_source_states", unchanged)
+    monkeypatch.setattr(code_plane_reads, "lesson_namespaces", namespaces)
+    monkeypatch.setattr(
+        "server.code.app.memory_links.trunk_namespace", lambda _org, ns: "code-repo"
+    )
+    monkeypatch.setattr("server.identity.app.request_scope.request_narrowed", lambda: False)
+    found = await result_lessons.lessons_for(
+        CodeSearchInput(org="acme", namespace=searched, query="run"), ["a.py"], time.monotonic()
+    )
+    guidance = found.rows[0]["use_guidance"]
+    assert guidance["next_step"] == ("follow_if_applicable" if followed else "validate_lead")
+    assert guidance["freshness"]["code"] == ("fresh" if followed else "unknown")
+    assert found.rows[0]["code_state"] == ("fresh" if followed else "unknown")
 
 
 @pytest.mark.asyncio

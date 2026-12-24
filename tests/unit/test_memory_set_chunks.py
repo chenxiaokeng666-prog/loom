@@ -11,6 +11,7 @@ never fails the write.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from datetime import datetime, timedelta
@@ -145,6 +146,10 @@ def _input(value: Any, **kw: Any) -> MemorySetInput:
     return MemorySetInput(**base)
 
 
+# The memory row each value below was written in: one with no label columns.
+_ROW: dict[str, Any] = {}
+
+
 def _live_row(index: int, text: str, *, sha: Any = None) -> dict[str, Any]:
     return {
         "agent": "sre",
@@ -178,7 +183,12 @@ def _chunking_on(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_a_5kb_semantic_string_writes_chunks_under_its_key() -> None:
     ch, emb = _CH(), _BatchEmbedder()
     n = await sc.write_set_chunks(
-        _input(_NOTE_5KB, run_id="run-9"), memory_type="semantic", limit=_LIMIT, ch=ch, embedder=emb
+        _input(_NOTE_5KB, run_id="run-9"),
+        head=_ROW,
+        memory_type="semantic",
+        limit=_LIMIT,
+        ch=ch,
+        embedder=emb,
     )
     rows = ch.rows_for("loom.memory_chunks")
     assert n == len(rows) >= 5, "a 5 KB note is several 800-char chunks"
@@ -207,7 +217,12 @@ async def test_a_5kb_semantic_string_writes_chunks_under_its_key() -> None:
 async def test_run_id_defaults_to_the_identity_sentinel() -> None:
     ch = _CH()
     await sc.write_set_chunks(
-        _input(_NOTE_5KB), memory_type="semantic", limit=_LIMIT, ch=ch, embedder=_BatchEmbedder()
+        _input(_NOTE_5KB),
+        head=_ROW,
+        memory_type="semantic",
+        limit=_LIMIT,
+        ch=ch,
+        embedder=_BatchEmbedder(),
     )
     assert {r["run_id"] for r in ch.rows_for("loom.memory_chunks")} == {"-"}
 
@@ -219,6 +234,7 @@ async def test_chunks_carry_the_writers_user() -> None:
     ch = _CH()
     await sc.write_set_chunks(
         _input(_NOTE_5KB, user_id="u-42"),
+        head=_ROW,
         memory_type="semantic",
         limit=_LIMIT,
         ch=ch,
@@ -227,7 +243,12 @@ async def test_chunks_carry_the_writers_user() -> None:
     assert {r["user_id"] for r in ch.rows_for("loom.memory_chunks")} == {"u-42"}
     ch = _CH()
     await sc.write_set_chunks(
-        _input(_NOTE_5KB), memory_type="semantic", limit=_LIMIT, ch=ch, embedder=_BatchEmbedder()
+        _input(_NOTE_5KB),
+        head=_ROW,
+        memory_type="semantic",
+        limit=_LIMIT,
+        ch=ch,
+        embedder=_BatchEmbedder(),
     )
     assert {r["user_id"] for r in ch.rows_for("loom.memory_chunks")} == {"-"}
 
@@ -248,6 +269,7 @@ async def test_a_5kb_episodic_value_writes_no_chunks() -> None:
     ch, emb = _CH(), _BatchEmbedder()
     n = await sc.write_set_chunks(
         _input(_NOTE_5KB, memory_type="episodic"),
+        head=_ROW,
         memory_type="episodic",
         limit=_LIMIT,
         ch=ch,
@@ -263,14 +285,15 @@ async def test_a_900_char_value_writes_no_chunks() -> None:
     short = ("The replica lagged after the merge storm. " * 30)[:900]
     assert len(short) == 900 < _LIMIT
     n = await sc.write_set_chunks(
-        _input(short), memory_type="semantic", limit=_LIMIT, ch=ch, embedder=emb
+        _input(short), head=_ROW, memory_type="semantic", limit=_LIMIT, ch=ch, embedder=emb
     )
     assert n == 0 and ch.inserts == [] and emb.batches == [] and ch.query_all_sqls == []
 
 
-def test_a_short_value_the_excerpt_holds_only_in_part_is_chunked() -> None:
+def test_a_short_value_whose_stored_json_runs_past_the_excerpt_is_chunked() -> None:
     # Stored as JSON, a Cyrillic or CJK character is a six-character escape, so 300 of them
-    # run past the excerpt the row is embedded by; the human text is chunked.
+    # run past the excerpt's room, although the excerpt, which reads the escapes back, holds
+    # them: the rule measures the stored JSON, and the human text is chunked.
     cyrillic = "Решили хранить блоки в арене потока. " * 8
     assert len(cyrillic) < EXCERPT_LIMIT < len(json.dumps(cyrillic))
     chunks, _ = sc.plan_set_chunks(cyrillic, "semantic", "lesson")
@@ -308,7 +331,12 @@ async def test_a_dict_value_chunks_its_indented_json() -> None:
     }
     ch = _CH()
     n = await sc.write_set_chunks(
-        _input(value), memory_type="semantic", limit=_LIMIT, ch=ch, embedder=_BatchEmbedder()
+        _input(value),
+        head=_ROW,
+        memory_type="semantic",
+        limit=_LIMIT,
+        ch=ch,
+        embedder=_BatchEmbedder(),
     )
     rows = ch.rows_for("loom.memory_chunks")
     assert n == len(rows) >= 3
@@ -337,7 +365,12 @@ async def test_a_reset_with_shorter_text_tombstones_the_chunks_it_no_longer_asse
     # First write: 5 KB → N chunks (recorded through a first stub).
     first = _CH()
     await sc.write_set_chunks(
-        _input(_NOTE_5KB), memory_type="semantic", limit=_LIMIT, ch=first, embedder=_BatchEmbedder()
+        _input(_NOTE_5KB),
+        head=_ROW,
+        memory_type="semantic",
+        limit=_LIMIT,
+        ch=first,
+        embedder=_BatchEmbedder(),
     )
     prior = first.rows_for("loom.memory_chunks")
     n_prior = len(prior)
@@ -349,7 +382,12 @@ async def test_a_reset_with_shorter_text_tombstones_the_chunks_it_no_longer_asse
     live[0]["content_sha256"] = live[0]["content_sha256"].encode()
     ch = _CH(routes=[("FROM loom.memory_chunks FINAL", live)])
     n = await sc.write_set_chunks(
-        _input(shorter), memory_type="semantic", limit=_LIMIT, ch=ch, embedder=_BatchEmbedder()
+        _input(shorter),
+        head=_ROW,
+        memory_type="semantic",
+        limit=_LIMIT,
+        ch=ch,
+        embedder=_BatchEmbedder(),
     )
     assert 0 < n < n_prior
     chunk_inserts = [(rows, st) for t, rows, st in ch.inserts if t == "loom.memory_chunks"]
@@ -394,7 +432,12 @@ async def test_the_cap_truncates_and_records_a_drop(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr("server.memory.app.drops.record_drop", _record)
     ch = _CH()
     n = await sc.write_set_chunks(
-        _input(_NOTE_5KB), memory_type="semantic", limit=_LIMIT, ch=ch, embedder=_BatchEmbedder()
+        _input(_NOTE_5KB),
+        head=_ROW,
+        memory_type="semantic",
+        limit=_LIMIT,
+        ch=ch,
+        embedder=_BatchEmbedder(),
     )
     assert n == 2 and len(ch.rows_for("loom.memory_chunks")) == 2
     assert len(drops) == 1
@@ -414,7 +457,7 @@ async def test_the_cap_truncates_and_records_a_drop(monkeypatch: pytest.MonkeyPa
 async def test_a_failed_document_batch_recovers_with_single_document_requests() -> None:
     ch, emb = _CH(), _SerialEmbedder()
     n = await sc.write_set_chunks(
-        _input(_NOTE_5KB), memory_type="semantic", limit=_LIMIT, ch=ch, embedder=emb
+        _input(_NOTE_5KB), head=_ROW, memory_type="semantic", limit=_LIMIT, ch=ch, embedder=emb
     )
     assert n >= 5 and len(emb.calls) == n
     assert {r["embedding_model"] for r in ch.rows_for("loom.memory_chunks")} == {"fake-serial"}
@@ -429,6 +472,7 @@ async def test_a_failing_chunk_insert_is_logged_not_raised(
     with caplog.at_level("WARNING"):
         n = await sc.write_set_chunks_fail_open(
             _input(_NOTE_5KB),
+            head=_ROW,
             memory_type="semantic",
             limit=_LIMIT,
             ch=ch,
@@ -740,7 +784,7 @@ async def test_a_tombstone_lands_in_the_partition_of_the_row_it_retires() -> Non
     [row] = ch.rows_for("loom.memory_chunks")
     assert row["created_at"] == january and row["tombstoned_at"] == march
     # the live read selects the version column it carries forward
-    assert any("source_local_path, created_at" in s for s in ch.query_all_sqls)
+    assert any(f"{sc._CHUNK_COLUMNS[-1]}, created_at" in s for s in ch.query_all_sqls)
 
 
 @pytest.mark.asyncio
@@ -758,6 +802,7 @@ async def test_a_writer_retires_only_its_own_and_legacy_chunks() -> None:
     ch = _ParamCH()
     await sc.write_set_chunks(
         _input(_NOTE_5KB, user_id="u-7"),
+        head=_ROW,
         memory_type="semantic",
         limit=_LIMIT,
         ch=ch,
@@ -846,7 +891,7 @@ async def test_chunks_that_land_after_the_key_turned_high_are_tombstoned(
     inp = MemorySetInput(
         org="o", namespace="n", agent="a", memory_key="k", value="word " * (EXCERPT_LIMIT // 2)
     )
-    assert await sc.write_set_chunks(inp, ch=_CH(), embedder=_Embedder()) == 0
+    assert await sc.write_set_chunks(inp, head=_ROW, ch=_CH(), embedder=_Embedder()) == 0
     # once for the previous value's chunks, once for what this write just inserted
     assert retired == ["k", "k"]
 
@@ -886,7 +931,7 @@ async def test_a_failed_head_read_retires_the_chunks_it_just_wrote(
         org="o", namespace="n", agent="a", memory_key="k", value="word " * (EXCERPT_LIMIT // 2)
     )
     with pytest.raises(RuntimeError):
-        await sc.write_set_chunks(inp, ch=_CH(), embedder=_Embedder())
+        await sc.write_set_chunks(inp, head=_ROW, ch=_CH(), embedder=_Embedder())
     retire = calls[-1]
     assert retire["only"] and retire["strong"] is True
 
@@ -904,15 +949,22 @@ def stubbed_after_write(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(set_commit, "peer_id_in_read_scope", lambda *_: "")
 
 
-async def _after_write(duplicate_of: str) -> list[dict[str, Any]]:
-    # one memory.set's after-write step over a key that holds a long value's chunks
+def _served_chunks() -> _CH:
+    # a key that holds a long value's chunks
     served = [_live_row(0, "the served long value's first passage")]
-    ch = _CH(routes=[("FROM loom.memory_chunks FINAL", served)])
+    return _CH(routes=[("FROM loom.memory_chunks FINAL", served)])
+
+
+async def _after_write(
+    duplicate_of: str, *, ch: _CH | None = None, embedder: Any = None
+) -> list[dict[str, Any]]:
+    # one memory.set's after-write step over a key that holds a long value's chunks
+    ch = ch or _served_chunks()
     w = set_commit._SetWrite(
         input=_input(_NOTE_5KB), version=1, retyped_from="", existing=None, expires_at=None
     )
     w.memory_row = {"status": "duplicate" if duplicate_of else "active"}
-    w.embedder = _BatchEmbedder()
+    w.embedder = embedder or _BatchEmbedder()
     await set_commit._set_after_write(
         w, ch, None, SimpleNamespace(verdict="clear"), duplicate_of, []
     )
@@ -933,3 +985,59 @@ async def test_an_active_write_replaces_the_keys_chunks_with_its_own(
     written = await _after_write("")
     assert any(r["tombstoned_at"] is not None for r in written)
     assert any(r["tombstoned_at"] is None for r in written)
+
+
+class _SignallingEmbedder(_BatchEmbedder):
+    """Sets `started` once the chunks begin to embed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = asyncio.Event()
+
+    async def embed_many(self, texts: list[str]) -> list[list[float]]:
+        self.started.set()
+        return await super().embed_many(texts)
+
+
+@pytest.mark.asyncio
+async def test_the_chunks_embed_while_the_projections_run(
+    stubbed_after_write: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The post-insert projections wait for nothing the chunks write, so the chunks embed
+    while they run; the stated relations still follow them, and the follow comes last."""
+    embedder = _SignallingEmbedder()
+    steps: list[str] = []
+
+    async def post_insert(*_: Any, **__: Any) -> None:
+        await asyncio.wait_for(embedder.started.wait(), timeout=1)
+        steps.append("post_insert")
+
+    async def relations(*_: Any, **__: Any) -> None:
+        steps.append("relations")
+
+    monkeypatch.setattr(set_commit, "_set_post_insert", post_insert)
+    monkeypatch.setattr(set_commit, "project_stated_relations", relations)
+    monkeypatch.setattr(set_commit, "follow_beside_response", lambda **_: steps.append("follow"))
+    written = await _after_write("", embedder=embedder)
+    assert steps == ["post_insert", "relations", "follow"]
+    assert any(r["tombstoned_at"] is None for r in written)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_relations_step_is_raised_once_the_chunks_are_in(
+    stubbed_after_write: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The row is committed when its stated relations fail: its chunks still land, the
+    follow after them does not run, and the failure is raised."""
+    follows: list[str] = []
+
+    async def relations(*_: Any, **__: Any) -> None:
+        raise RuntimeError("relations unavailable")
+
+    monkeypatch.setattr(set_commit, "project_stated_relations", relations)
+    monkeypatch.setattr(set_commit, "follow_beside_response", lambda **_: follows.append("follow"))
+    ch = _served_chunks()
+    with pytest.raises(RuntimeError, match="relations unavailable"):
+        await _after_write("", ch=ch)
+    assert follows == []
+    assert any(r["tombstoned_at"] is None for r in ch.rows_for("loom.memory_chunks"))

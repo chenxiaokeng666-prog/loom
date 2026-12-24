@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator, Awaitable, Callable, Collection
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -41,7 +41,6 @@ class RateLimited(GitHubError):
 class MergedPR:
     number: int
     title: str
-    body_excerpt: str
     author: str
     labels: list[str]
     merge_commit_sha: str
@@ -56,13 +55,21 @@ class MergedPR:
     # who often leaves no inline comment, this is the primary "who reviewed"
     # signal.
     assignees: list[str] = field(default_factory=list)
-    # The FULL description: the stored excerpt is capped, and the issues a
-    # PR closes are read from all of it.
+    # The full description: the PR history worker stores an excerpt of it and
+    # reads the issues a PR closes from it, both without its Loom decisions
+    # block, and its `Loom-Run:` trailers from all of it.
     body: str = ""
     # The branch the PR merged into (GitHub's `base.ref`):
     # `master`, a release branch (`26.3`), the backport bot's staging branch
     # (`backport/26.3/118740`) or a feature branch. '' = not read.
     target_branch: str = ""
+    # The branch the PR was opened from (`pr_head_ref`), which marks a memory that
+    # calls work on that branch unfinished and ends that branch's scoped memories.
+    # '' = a fork's PR, or not read.
+    head_ref: str = ""
+    # GitHub's `author_association` of the PR's author (OWNER, MEMBER, COLLABORATOR,
+    # CONTRIBUTOR, ...), upper case; '' when the forge gives none (Forgejo).
+    author_association: str = ""
 
 
 def _headers(token: str) -> dict[str, str]:
@@ -76,18 +83,19 @@ def _headers(token: str) -> dict[str, str]:
     return h
 
 
-def _rate_limited(resp: Any) -> bool:
+def rate_limit_answer(status: int, headers: Mapping[str, str], body: bytes) -> bool:
     """GitHub answers both an exhausted primary budget and a secondary limit
     with 403 or 429: the primary with `X-RateLimit-Remaining: 0`, the
-    secondary with a `Retry-After` header or a message naming the limit. A
-    403 with none of these is a permission refusal."""
-    if resp.status_code == 429:
+    secondary with a `Retry-After` header or a message naming the limit in the
+    `body`'s first 500 bytes. A 403 with none of these is a permission
+    refusal."""
+    if status == 429:
         return True
-    if resp.status_code != 403:
+    if status != 403:
         return False
-    if resp.headers.get("X-RateLimit-Remaining") == "0" or resp.headers.get("Retry-After"):
+    if headers.get("X-RateLimit-Remaining") == "0" or headers.get("Retry-After"):
         return True
-    return "rate limit" in resp.text[:500].lower()
+    return b"rate limit" in body[:500].lower()
 
 
 async def _get(url: str, token: str, params: dict[str, Any] | None = None) -> Any:
@@ -99,12 +107,12 @@ async def _get(url: str, token: str, params: dict[str, Any] | None = None) -> An
         resp = await get_client().get(url, headers=_headers(token), params=params)
     except httpx.RequestError as e:
         raise GitHubError(f"GET {url} -> {type(e).__name__}: {e}") from e
-    if _rate_limited(resp):
+    if rate_limit_answer(resp.status_code, resp.headers, resp.content):
         retry_after = resp.headers.get("Retry-After")
         if retry_after:
             raise RateLimited(f"rate limited ({resp.status_code}); retry after {retry_after}s")
         raise RateLimited(f"rate limited until {resp.headers.get('X-RateLimit-Reset')}")
-    if resp.status_code >= 400:
+    if not resp.is_success:
         raise GitHubError(f"GET {url} -> {resp.status_code}: {resp.text[:200]}")
     try:
         return resp.json()
@@ -277,7 +285,6 @@ async def _hydrate_pr(
     return MergedPR(
         number=int(pr["number"]),
         title=str(pr.get("title") or "")[:500],
-        body_excerpt=str(pr.get("body") or "")[:2000],
         author=str((pr.get("user") or {}).get("login") or ""),
         labels=[str(lb.get("name") or "") for lb in pr.get("labels") or []][:20],
         merge_commit_sha=str(pr.get("merge_commit_sha") or ""),
@@ -290,13 +297,38 @@ async def _hydrate_pr(
         assignees=pr_assignees(pr),
         body=str(pr.get("body") or ""),
         target_branch=pr_base_ref(pr),
+        head_ref=pr_head_ref(pr),
+        author_association=str(pr.get("author_association") or "").upper()[:32],
     )
+
+
+async def merged_pr(repo: str, token: str, number: int) -> MergedPR | None:
+    """One PR of `repo` (owner/name) with its files, or None when it is not merged."""
+    pr = await _get_object(f"{_API}/repos/{repo}/pulls/{int(number)}", token)
+    merged = _parse_dt(pr.get("merged_at"))
+    if merged is None:
+        return None
+    return await _hydrate_pr(repo, token, pr, merged, _parse_dt(pr.get("updated_at")))
 
 
 def pr_base_ref(pr: dict[str, Any]) -> str:
     """`base.ref` of a REST pull-request object, '' when absent."""
     base = pr.get("base") or {}
     return str(base.get("ref") or "")[:200] if isinstance(base, dict) else ""
+
+
+def pr_head_ref(pr: dict[str, Any]) -> str:
+    """`head.ref` of a REST pull-request object (GitHub's or Forgejo's) whose head branch
+    is in the base repository; '' for a fork's PR, whose branch name says nothing of the
+    repository's own branches, and when absent."""
+    head, base = pr.get("head"), pr.get("base")
+    if not isinstance(head, dict) or not isinstance(base, dict):
+        return ""
+    head_repo, base_repo = head.get("repo"), base.get("repo")
+    if not isinstance(head_repo, dict) or not isinstance(base_repo, dict):
+        return ""  # a fork deleted since: GitHub answers `head.repo: null`
+    same = head_repo.get("id") is not None and head_repo.get("id") == base_repo.get("id")
+    return str(head.get("ref") or "")[:200] if same else ""
 
 
 async def pr_head_and_base(repo: str, token: str, number: int) -> tuple[str, str]:

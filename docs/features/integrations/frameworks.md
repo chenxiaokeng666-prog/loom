@@ -43,6 +43,129 @@ Any other framework that can call an HTTP endpoint or an MCP server uses Loom di
 see [agent integration](../../guides/agent-integration.md) and
 [MCP clients](./mcp-clients.md).
 
+## A server toolset as the model's tools
+
+`agent.tools(toolset=...)` in Python and `agent.tools(scope, { toolset })` in TypeScript
+build the model's tools from the server's MCP listing on that toolset, such as `context`
+or `core+context`. The names, descriptions and input schemas are the listing's, each call
+runs as an MCP `tools/call` on one connection, and the result is the text an MCP client of
+the same connection reads. A framework adapter takes the loaded helper in place of Loom's
+verbs: `tools=` for the Python `loom_tools` and `loom_toolset`, and `tools` in the options
+of the TypeScript `loomTools`. The helper carries its own scope and limits, so a scope,
+`only` or `max_result_chars` beside it raises, as do `maxResultChars` and `codeNamespace`
+in TypeScript.
+
+```python
+from loom import Agent
+from loom.integrations.openai_agents import loom_tools
+
+async with Agent(org="acme", namespace="support", agent="helpdesk") as bot:
+    async with bot.tools(toolset="context", user_id="alice", reply_chars=20_000) as tools:
+        function_tools = loom_tools(bot, tools=tools)
+        system_prompt = tools.instructions  # then the app's own instructions
+        ...
+```
+
+```ts
+import { loomTools } from "@clickhouse/loom/integrations/ai-sdk";
+
+const tools = await bot
+  .tools({ userId: "alice" }, { toolset: "context", replyChars: 20_000 })
+  .load();
+const toolSet = loomTools(bot, {}, { tools });
+const system = tools.instructions; // then the app's own instructions
+// ... run the model ...
+await tools.close();
+```
+
+- `load()` opens the MCP session and reads the listing once; `async with` in Python calls
+  it, and `close()` ends the session. A failure to end it is logged, not raised, since the
+  server ends an idle session itself. A `load()` that fails, or in Python is cancelled,
+  ends the session it opened.
+  `definitions()` before `load()` raises.
+- `instructions` is the text the server's `initialize` answered with: how to use the
+  toolset's tools and, for a caller with a token, the caller's authored profile. It holds
+  none of the memories served at session start, which the server adds for other MCP
+  clients: the helper reads memory through its own calls, which carry the Agent's
+  audience. An MCP client's host gives it to its model, and the server records the
+  handshake as a read of the profile, so put it in the model's system prompt. For an Agent
+  with an audience it raises `LoomError`: the profile is the caller's own, which no
+  audience narrows.
+- The connection runs as the Agent. The Agent's name is the MCP client name, which the
+  server takes as the connection's agent for its writes and ledger rows, lower-cased with
+  each run of other characters made one hyphen, and `codex-mcp-client` taken as `codex`.
+  An Agent named otherwise, such as an unnamed Agent's `sdk-python:<script>`, writes over
+  MCP under another agent id than over HTTP, so the helper logs a warning naming both:
+  name the Agent in lower-case letters, digits and hyphens, other than
+  `codex-mcp-client`, to keep one id. Whatever the name, a call's result text comes whole,
+  also under an agent id such as `codex` whose MCP client the server answers with a
+  pointer to `structuredContent` in place of the text. The Agent's namespace and the
+  scope's user and session go into each call's arguments that leave them out. The
+  namespace does not go into a code or tracker op, which names its own, nor into a
+  search, which reads the caller's home and own namespaces, nor into an op newer than the
+  SDK, which the server may fill none into. `execute()` also takes the
+  model turn's `prompt_id` and the tool call's `tool_call_id` (`promptId`, `toolCallId`)
+  for the call's ledger row.
+- The scope's run goes as `X-Loom-Run-Id`; in Python so does the enclosing `run_scope`'s
+  or the Agent's automatic run. When it is an active run of the caller in the token's
+  default namespace, the server files each call that names no run, or names that one,
+  under it, its ledger rows and receipts among them, and a write takes it in place of the
+  MCP session's run, as the same call over HTTP would, and the session's run does not
+  begin. Otherwise the call is filed under the session's own run, as for any MCP client.
+  An Agent whose namespace is not the token's default begins its runs there (in Python
+  its `run_scope`'s and automatic runs), so its MCP calls are filed under the session's
+  run, where its HTTP calls are filed under its run. A write that names no run carries the
+  scope's run in its arguments, as over HTTP; in Python, else the enclosing `run_scope`'s
+  or the automatic run.
+- A refusal returns its text, which tells the model what to change. With `raise_errors`
+  (`raiseErrors`) it raises the refusal's typed error instead. An answer that left out a
+  field the call sent raises `NotAppliedError` in both modes.
+- The Agent's [audience](../../guides/audience-scoped-retrieval.md) goes into the
+  `audience` argument of each call, since MCP refuses the `X-Loom-Audience` header; a call
+  of an op that answers no content gets none. A call that names another audience raises,
+  and a content answer that does not echo the audience raises `NotAppliedError` in both
+  modes. With an audience, a call that runs no op the SDK knows raises `LoomError`
+  before it is sent: `loom_activate`, whose primer holds the caller's own profile, as the
+  server refuses that tool to a token bound to an audience, and an op newer than the SDK,
+  by its own tool or through `loom_op`, since the SDK has no check that its answer kept
+  to the audience. A `loom_op` help call still goes.
+- `reply_chars` (`replyChars`) is the connection's reply budget in characters, from 1 to
+  1,000,000. Set it at or below the cap your framework applies to a tool result: the
+  server then cuts a long reply itself and names the call that reads the rest, where the
+  framework would cut the text blind. The helper returns the text whole.
+- An agent that writes memory takes `core+context`, never the memory verbs of
+  `agent.tools()` beside `context`: one listing gives the model one set of names,
+  descriptions and reply budget.
+- `listing_sha256()` (`listingSha256()`) is the SHA-256 of the listing as the model reads
+  it, equal to the server's hash of the same listing.
+- A server of an earlier release answers `initialize` without naming the toolset it
+  serves, so `load()` raises `NotAppliedError` for `toolset`. Use the helper once every
+  replica runs this release.
+
+## What `loom_recall` returns
+
+The SDKs' `loom_recall` tool runs `memory.search` and gives the model its hits in
+`memories`, in the search's order, each with its text, `similarity`, provenance and state.
+These fields say how far a memory holds, each present only when set:
+
+| Field                  | What it says                                                                                                                                                                                |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `code_changed_since`   | The commit since which the code the memory is linked to is changed or gone; `code_state` says which                                                                                         |
+| `upstream_changed`     | A memory it rests on changed after it was written or last confirmed                                                                                                                         |
+| `names_replaced`       | It names what a decision was about, and that decision was replaced or set aside: the newest one                                                                                             |
+| `contradicted_by_user` | The day a person said it is wrong                                                                                                                                                           |
+| `protected`            | Only a person may change it ([protected memories](../memory/conflicts-and-refusal.md#protected-memories))                                                                                   |
+| `fact_scope_label`     | It applies in one session or branch, or to one person ([scopes](../memory/search-and-ask.md#memories-kept-for-one-session-branch-or-person)); on a private note the label ends in `private` |
+| `fact_branch`          | The branch it is kept for                                                                                                                                                                   |
+| `fact_scope_ended`     | That session ended or that branch merged                                                                                                                                                    |
+| `private`              | It is the caller's own [private note](../namespaces-and-sharing.md#private-notes), which the model is told not to copy into a team note                                                     |
+
+Up to three of the caller's private notes come in addition to `top_k`, placed among the
+other memories by `similarity`, after a team memory of equal similarity and after a
+governed definition. They count toward `max_result_chars`, and `omitted` counts those left
+out. `abstain` judges the team's memories alone, so a private note can come with
+`abstain: true`. When nothing was found, `searched` says where the search looked.
+
 ## LangChain
 
 `LoomKnowledgeRetriever` searches the namespace's documents (`knowledge.search`) and
@@ -85,8 +208,17 @@ families.
 
 | Retriever                | `page_content`  | `id`                                                                                | `metadata`                                                                                        |
 | ------------------------ | --------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `LoomKnowledgeRetriever` | the chunk       | `<namespace>/<source_uri>#<chunk_idx>`                                              | `source_uri`, `chunk_idx`, `similarity`, `section`, `namespace`, `tags`                           |
+| `LoomKnowledgeRetriever` | the chunk       | `<namespace>/<source_uri>#<chunk_idx>`                                              | `source_uri`, `chunk_idx`, `similarity`, `section`, `namespace`, `tags` and the stale signal      |
 | `LoomMemoryRetriever`    | the memory text | none: a key is unique per agent, user and session, and a search reads every agent's | `namespace`, `memory_key`, `memory_type`, `similarity`, `source`, `valid_at` when the row has one |
+
+The stale signal is the hit's `code_state`, `stale_note` and `use_guidance`, each only
+when the hit carries it: whether the code a section describes changed since it was
+written, what changed and where to fix the text
+([living documents](../living-documents.md#what-a-search-hit-says)), and what to check
+before relying on the chunk
+([using retrieved guidance](../memory/history-and-provenance.md#using-retrieved-guidance)).
+The LangChain.js, LlamaIndex and DSPy retrievers and the Python Google ADK memory service
+carry it too.
 
 | Field                                         | Retriever | Default                                   | Effect                                                                               |
 | --------------------------------------------- | --------- | ----------------------------------------- | ------------------------------------------------------------------------------------ |
@@ -104,9 +236,9 @@ as its `store` for long-term memory.
 
 Install the TypeScript SDK and its framework peer with
 `npm install @clickhouse/loom@1.4.1 '@langchain/core@^1.0.0'`.
-The TypeScript retrievers extend `BaseRetriever` from `@langchain/core` and take the same
-options in camelCase, with the memory retriever's user, session, run and agent in one
-`scope`:
+The TypeScript retrievers extend `BaseRetriever` from `@langchain/core`, return the same
+documents and take the same options in camelCase, with the memory retriever's user,
+session, run and agent in one `scope`:
 
 ```ts
 import {
@@ -165,8 +297,9 @@ For retrieval, call `await LoomRetriever(loom_agent, similarity_top_k=3).aretrie
 `retrieve` (and a sync query engine) needs a `SyncAgent`; `aretrieve` also accepts a
 `SyncAgent`. A node's text is the chunk, its id `<namespace>/<source_uri>#<chunk_idx>`,
 its score the similarity, and its metadata `source_uri`, `chunk_idx`, `section` (when
-the chunk has one), `namespace` and `tags`, of which only `source_uri` and `section` reach
-the text a synthesizer sends the model. A query engine takes the retriever with
+the chunk has one), `namespace`, `tags` and the [stale signal](#langchain). Of these,
+`source_uri`, `section`, `code_state` and `stale_note` reach the text a synthesizer sends
+the model; the stale signal is not embedded. A query engine takes the retriever with
 `RetrieverQueryEngine.from_args(LoomRetriever(agent), llm=...)` and the LLM you use.
 
 | `LoomRetriever` argument | Default | Effect                                                                        |
@@ -224,9 +357,23 @@ acknowledging an unsent extraction. The native framework owns its overflow archi
 
 ## Haystack
 
-`LoomDocumentStore` implements Haystack 3.5's `DocumentStore` protocol, and
-`LoomRetriever` is a native retrieval component over Loom knowledge search. Install
-`pip install 'clickhouse-loom[haystack]==1.4.1'` (`haystack-ai>=3.5,<3.6`).
+Needs a running Loom server whose indexing and search providers are configured.
+Those providers may cost money.
+
+`LoomDocumentStore` implements the document-store protocol, and `LoomRetriever`
+is a retrieval component over Loom knowledge search. Install with
+`pip install "clickhouse-loom[haystack]"`. The `haystack` extra requires
+`haystack-ai>=3.5,<4`. Adapter tests install that extra's lower bound and the
+newest release the range allows, so the next run installs a Haystack 3.x release
+after one is published. Haystack 4 stays outside the range until the adapter has
+been run against it. See
+[framework adapters](../../development/testing.md#framework-adapters).
+
+`count_documents` and `filter_documents` list every document in the store and
+download each one. Retrieval asks `knowledge.search` for 100 chunks, the default
+maximum (the `search_top_k_max` setting), then
+returns distinct documents. Repeated chunks can leave fewer than `top_k`
+documents.
 
 ```python
 from haystack import Document, Pipeline
@@ -265,11 +412,11 @@ deletions can partially finish when a request fails. Concurrent writes can retur
 conflict from Loom; duplicate checks are not a transaction across writers.
 
 The retriever accepts `top_k` from 1 to 100 and `search_mode` of `hybrid` (default),
-`semantic` or `lexical`. It searches only this store in this namespace, then hydrates
-full documents and removes repeated chunk hits. Results are ranked by their first
-matching chunk among at most 100 candidates; repeated chunks or concurrent deletions
-can leave fewer than `top_k` documents. Use Haystack's native `FilterRetriever` over
-the same store when filtering all documents instead of ranking a query.
+`semantic` or `lexical`. It searches only this store in this namespace. The search
+always requests 100 chunks, then hydrates full documents and removes repeated chunk
+hits, keeping each document's first hit. Repeated chunks or concurrent deletions can
+leave fewer than `top_k` documents. Use Haystack's native `FilterRetriever` over the
+same store when filtering all documents instead of ranking a query.
 
 Haystack's trusted-module policy also applies to serialized pipelines. Loading a
 pipeline containing this adapter requires the application to trust the installed
@@ -320,10 +467,10 @@ The adapter does not use `dspy.configure(rm=...)` and `dspy.Retrieve`: DSPy 3.5'
 own retrievers (`dspy.retrievers.Embeddings`) are plain callables that a program calls or
 hands to `dspy.ReAct` as a tool.
 
-| Retriever                | passage         | source                                 | `metadata`                                                                                        |
-| ------------------------ | --------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `LoomKnowledgeRetriever` | the chunk       | `<namespace>/<source_uri>#<chunk_idx>` | `source_uri`, `chunk_idx`, `similarity`, `section`, `namespace`, `tags`                           |
-| `LoomMemoryRetriever`    | the memory text | `<namespace>/<memory_key>`             | `namespace`, `memory_key`, `memory_type`, `similarity`, `source`, `valid_at` when the row has one |
+| Retriever                | passage         | source                                 | `metadata`                                                                                                 |
+| ------------------------ | --------------- | -------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `LoomKnowledgeRetriever` | the chunk       | `<namespace>/<source_uri>#<chunk_idx>` | `source_uri`, `chunk_idx`, `similarity`, `section`, `namespace`, `tags` and the [stale signal](#langchain) |
+| `LoomMemoryRetriever`    | the memory text | `<namespace>/<memory_key>`             | `namespace`, `memory_key`, `memory_type`, `similarity`, `source`, `valid_at` when the row has one          |
 
 `scores` is each hit's similarity, rounded to four places. The retrievers take the same
 search fields as the LangChain retrievers above (`k`, default 3, `search_tags`,
@@ -393,7 +540,7 @@ async def answer_seat_question(loom_agent: Agent, model: Model, user_id: str) ->
 The stock `loom_tools` adapter exposes Loom's `AgentTools`
 ([sessions and tools](../../reference/python-sdk.md#sessions-and-tools)): `loom_remember`
 (`memory.set`), `loom_recall` (`memory.search`), `loom_ask` (`memory.ask`), `loom_offload`
-and `loom_fetch` (`context.offload`, `context.fetch`) and `loom_note`
+and `loom_read_parked` (`context.offload`, `context.fetch`) and `loom_note`
 (`working_memory.append`), with the same schemas and results in both SDKs. `user_id`,
 `session_id` and `run_id` bind every call to one scope; `only=[...]` keeps a subset and
 `max_result_chars` (8,000 by default) caps what a call returns (`loom_recall` leaves out
@@ -973,7 +1120,7 @@ responses through the retained families. Exact deletion remains a reference oper
 | `add_session_to_memory` | the text of the session's events, without the ones a rewind took back, sent to `memory.set_from_messages` (400 messages a call, the op's cap); Loom extracts the facts and resolves duplicates and conflicts. A session added again is extracted again, so a callback that runs every turn, as `after_agent_callback` does, saves that turn's events, as in the example                                                                                                                                                               |
 | `add_events_to_memory`  | the same for the events given, such as the latest turn; a call without a `session_id` raises `ValueError`, since Loom files a turn's verbatim chunks by session. A turn saved before a later rewind keeps its memories: the app deletes its facts by the ids a search returns, and its verbatim passages stay until [erasure](../memory/retention-and-erasure.md) removes them                                                                                                                                                        |
 | `add_memory`            | one `memory.set` per entry with text (an entry without text is skipped) under `<key_prefix>/<first 20 hex of sha256(user and text)>`, its `timestamp` as the memory's `valid_at` when it is ISO 8601 (one without a zone is read as local time, as ADK writes its own)                                                                                                                                                                                                                                                                |
-| `search_memory`         | `memory.search` of the user's memories, followed by `knowledge.search` for remaining slots; with `honour_abstain`, leaves out memories below Loom's floor and abstaining memory results; each entry's `custom_metadata` carries `similarity` and `source`, and its `timestamp` is `valid_at` when the row has one                                                                                                                                                                                                                     |
+| `search_memory`         | `memory.search` of the user's memories, followed by `knowledge.search` for remaining slots; with `honour_abstain`, leaves out memories below Loom's floor and abstaining memory results; each memory entry's `custom_metadata` carries `similarity` and `source`, and its `timestamp` is `valid_at` when the row has one. A knowledge entry's `custom_metadata` carries `source: "knowledge"`, `source_uri`, `chunk_idx` and the [stale signal](#langchain)                                                                           |
 | `delete_memory`         | the entry id carries its key, session, writer and searched version. `memory.delete_version` deletes that exact row only; a rewritten or missing version is a no-op. Passages, summaries, knowledge hits and facts without writer/version metadata have no deletion id. Use [erasure](../memory/retention-and-erasure.md) for their content. A call without an id does nothing. Adding the session again can extract the fact again; [`blacklist.add`](../memory/conflicts-and-refusal.md#refusal-the-blacklist) refuses future writes |
 
 Events keep their text parts only: the model's thoughts and tool calls and results are not
@@ -989,8 +1136,8 @@ sent, and neither is `custom_metadata` or an entry's `author` and `id`.
 | `key_prefix`                 | `adk`    | the prefix of `add_memory`'s keys; an empty one is refused                                     |
 
 The TypeScript service implements `@google/adk` 2.5's `BaseMemoryService` interface
-(`npm install @clickhouse/loom@1.4.1 @google/adk@~2.5`). It exposes
-`addSessionToMemory` and `searchMemory`;
+(`npm install @clickhouse/loom@1.4.1 @google/adk@~2.5`; its dependencies need Node 22.17
+or later). It exposes `addSessionToMemory` and `searchMemory`;
 that interface has no individual-memory deletion or event-append method. Both SDKs
 use the same derived Loom session for the same user and ADK session id. TypeScript
 options are `appName`, `topK`, `honourAbstain` and `defer`, with the Python defaults.
@@ -1126,7 +1273,7 @@ refuses a `SyncAgent`. Message history stays with the caller, who passes it to e
 `loomTools(agent, scope)` returns Loom's agent verbs as Mastra tools built with
 `createTool`, keyed by name as a Mastra `Agent` takes them: the same `AgentTools` as the
 [OpenAI Agents SDK](#openai-agents-sdk) adapter. `@mastra/core` 1.83.x is an
-optional peer dependency, and needs Node 22.13 or later. Install with
+optional peer dependency whose dependencies need Node 22.22 or later. Install with
 `npm install @clickhouse/loom@1.4.1 '@mastra/core@>=1.83.0 <1.84.0'`.
 
 ```ts
@@ -1235,7 +1382,7 @@ goes on.
 `loomTools(agent, scope)` returns Loom's agent verbs as an AI SDK `ToolSet`, the record
 `generateText`, `streamText` and the SDK's agents take as `tools`: the same `AgentTools` as
 the [OpenAI Agents SDK](#openai-agents-sdk) adapter. `ai` 7.x is an optional peer
-dependency, and needs Node 22.12 or later (the package is ESM-only). Install with
+dependency (the package is ESM-only). Install with
 `npm install @clickhouse/loom@1.4.1 'ai@>=7.0.0 <8.0.0'`.
 
 ```ts
@@ -1359,7 +1506,8 @@ closes with the agent. For parallel store calls, run the graph with `ainvoke`, u
 | `list_namespaces`                            | derived from the keys under `lg/`                                                                                              |
 
 `LoomStore(agent, tags=[...], search_top_k_cap=50)` also stamps extra tags on every
-write and caps the rows one ranked search asks for.
+write and caps the rows one ranked search asks for. A ranked search ranks the bound
+agent's memories in the agent's namespace, the rows `memory.bulk_get` then reads.
 
 **Limits.** A ranked search asks for at most `search_top_k_cap` (50) rows, so
 `offset + limit` past 50 returns fewer items. A search without a query and
@@ -1460,7 +1608,7 @@ async with Agent(org="acme", namespace="support", agent="assistant") as loom_age
     await agent.invoke_async("Which seat should I pick for my trip?")
 ```
 
-For TypeScript, use Node.js 22 or later and install both SDKs:
+For TypeScript, use Node.js 22.13.0 or later and install both SDKs:
 
 ```sh
 npm install @clickhouse/loom@1.4.1 @strands-agents/sdk@1.27.0
@@ -1486,7 +1634,7 @@ await agent.invoke("Which seat should I pick for my trip?");
   `source`, `topic` and `category` (strings up to 64 characters) become `key:value` tags.
 - **`search`** runs `memory.search` limited to the store's tags and memory type. When Loom
   **abstains** (no hit above its calibrated floor), the store returns nothing rather than
-  a weak match, so the Memory Manager injects no context at all; a hit below the floor
+  a weak match, so the Memory Manager adds no context at all; a hit below the floor
   in a response that does not abstain is left out too. Each entry's metadata carries
   `memory_key`, `memory_type`, `similarity`, `source` and `valid_at`.
 

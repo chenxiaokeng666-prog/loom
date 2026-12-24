@@ -1,19 +1,25 @@
-"""MCP transport: each web process's cache of the one implicit run per token and
-`Mcp-Session-Id`, which the ledger owns (docs/features/runs.md tells the whole story)."""
+"""MCP transport: each web process's cache of the one implicit run per token subject,
+end user the token is pinned to and `Mcp-Session-Id`, which the ledger owns
+(docs/features/runs.md tells the whole story)."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
-from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from server.core.background import TaskSet
 from server.core.ch import quota_key_var, set_query_tag, set_quota_key
+from server.core.naming import present
+from server.core.ttl_cache import TtlCache
 from server.tasks.domain.session_runs import ledger_subject, session_run_id
+
+if TYPE_CHECKING:
+    from server.auth.jwt import AuthInfo
 
 log = logging.getLogger(__name__)
 
@@ -26,44 +32,73 @@ CHECK_INTERVAL_S = 60.0
 
 # Ops that never take the session run: the ledger's own verbs (an explicit
 # `run.begin` must mint its own id; a `run.complete` without an id must not
-# close the session's run by accident) and the code plane (its identity is
-# the deployment's, resolved in the handler).
-_NEVER_STAMPED_PREFIXES = ("run.", "code.")
+# close the session's run by accident), the code plane (its identity is
+# the deployment's, resolved in the handler; its receipted reads are labelled by
+# name, `_LABELLED_READS`) and questions (a question is asked on the run the call
+# names or claims, never on the session's own).
+_NEVER_STAMPED_PREFIXES = ("run.", "code.", "question.")
+# Ops that take the run the X-Loom-Run-Id header claims when they name none
+# (`mcp_call._stamp_claimed_run`), so an agent whose plugin or application began the run
+# reports on it without knowing its id, and leaves it open. Neither the listed schema nor
+# the `loom_op` catalog requires it.
+CLAIM_RUN_OPS = frozenset({"run.complete"})
 # Ops whose `run_id` is part of the row's SCOPE, not its
 # provenance. A working-memory block written with the session's run lands at
 # run scope, where no other connection, the primer, or a later `replace`
 # addressed without it ever reads it. They stay labelled on the ledger.
 _RUN_SCOPED_PREFIXES = ("working_memory.",)
 # The same, by op name: a conversation thread's `run_id` is its binding, so an
-# update that names none keeps it.
-_RUN_SCOPED_OPS = frozenset({"conversation.update"})
-# Reads the session run labels although their input carries no `run_id`: every op of
-# that kind that writes a read receipt. A receipt is filed under the label of its request
-# and cannot take one later, so one written without it joins no run. `knowledge.search`
-# is listed for that rule alone: only the assistant toolset serves it over MCP, and an
-# assistant call is filed under its answer.
+# update that names none keeps it; a brief save's `run_id` names the run whose change
+# summary the save fills, which the session's run is not, so a save that names none
+# fills none.
+_RUN_SCOPED_OPS = frozenset({"conversation.update", "session.brief_save"})
+# Ops whose handler reads the `run_id` it is given in the call's own namespace and refuses
+# one that namespace does not hold. The session's run is filed in the session's default
+# namespace, so such an op takes it only in a call addressed there (`addressed_home`),
+# and only once the run's row is written (`row_written`). They stay labelled on the ledger.
+_RUN_READ_OPS = frozenset({"knowledge.reports.submit"})
+# Reads the session run labels although their input carries no `run_id` of the caller's:
+# every op of that kind that writes a read receipt. A receipt is filed under the label of
+# its request and cannot take one later, so one written without it joins no run. The
+# `run_id` of `run.get` names the run it reads, and its receipts take the label. An
+# assistant call of `knowledge.search` is filed under its answer instead.
 _LABELLED_READS = frozenset(
     {
+        "run.get",
         "search.query",
         "knowledge.search",
         "knowledge.get",
+        "knowledge.list",
+        "knowledge.grep",
         "memory.get_by_id",
         "procedure.match",
         "memory.for_file",
         "skill.get",
+        "live.query",
+        "code.search",
+        "code.symbol",
+        "code.edit_context",
+        "code.trace",
+        "code.ask",
+        "code.why",
+        "code.catch_up",
+        "code.review_brief",
+        "memory.inspect",
     }
 )
 
 
 @dataclass(frozen=True)
 class Caller:
-    """Whose session it is: the token's subject, which binds the run id, and the
-    user and session the call acts as, which the run row is filed under; "-"
-    for each with no auth."""
+    """Whose session it is: the token's subject and the end user it is pinned to, which
+    bind the run id, and the user and session the call acts as, which the run row is
+    filed under; "-" for the subject, the user and the session with no auth, and "" for
+    the pin of a token that has none."""
 
     subject: str = "-"
     user_id: str = "-"
     session_id: str = "-"
+    pinned_user: str = ""
 
     @classmethod
     def of_call(cls, auth: Any, op: Any, arguments: dict[str, Any]) -> Caller | None:
@@ -72,7 +107,7 @@ class Caller:
         reads the op's input, so a key the input does not declare is not read here
         either: it never changes who the caller is."""
         from server.core.errors import AuthInsufficientError, IdentityIncompleteError
-        from server.identity.domain.read_scope import resolve_read_filters
+        from server.identity.domain.read_scope import pinned_user, resolve_read_filters
 
         declared = op.input_model.model_fields
         named = {k: v for k, v in arguments.items() if k in declared}
@@ -89,12 +124,54 @@ class Caller:
             subject=subject_of(auth),
             user_id=(scope.user_id if scope.narrowed else None) or "-",
             session_id=(scope.session_id if scope.scope == "own_session" else None) or "-",
+            pinned_user=pinned_user(auth),
         )
 
 
 def subject_of(auth: Any) -> str:
     """The token's subject; "-" with no auth."""
     return str(getattr(auth, "subject", "") or "-")
+
+
+class CallerSession(NamedTuple):
+    """The key of a session's kept agent, its reading-rule mark and its claimed run's
+    check: the caller and the session id together. A session id is the client's choice,
+    so the same id under a token of another org claim or subject, or one pinned to another
+    end user, is another key."""
+
+    # The token's own org claim ("*" for a token of every org, "" for a token with none)
+    # and subject, as the token carries them. Both are "" with no verified token, so every
+    # such request is one caller, and no token is that caller: a token's subject is never
+    # empty (`verify_token` refuses one).
+    org: str
+    subject: str
+    # The `Mcp-Session-Id`; "" when the request names none.
+    session_id: str
+    # The end user the token is pinned to (`read_scope.pinned_user`); "" for a token with
+    # no pin and with no verified token.
+    pinned_user: str
+    # Whose share of what is kept the session counts under, the root of the token's chain:
+    # the first of its `parent_subjects` (the person a token was minted from, directly or
+    # through another minted token, or the workload trust of an agent), else its `creator`,
+    # else its subject; "" with no verified token. It follows from the token, so two tokens
+    # of one org claim, subject, pin and root are one caller.
+    holder: str
+
+
+def caller_session(auth: AuthInfo | None, session_id: str | None) -> CallerSession:
+    """The caller's session a request names: the one place a `CallerSession` is built.
+    `auth` is the request's verified token, None when it has none. Every mint that signs a
+    parent chain puts the root first (`delegation.delegate`, `oauth._machine_tokens`), so
+    the tokens under one root name one holder."""
+    from server.identity.domain.read_scope import pinned_user
+
+    if auth is None:
+        org = subject = root = ""
+    else:
+        org, subject = auth.org, auth.subject
+        chain = getattr(auth, "parent_subjects", ())
+        root = str(next(iter(chain), "") or getattr(auth, "creator", "") or subject)
+    return CallerSession(org, subject, session_id or "", pinned_user(auth), root)
 
 
 @dataclass
@@ -113,14 +190,23 @@ class SessionRun:
     checked_at: float
     # The caller's ClickHouse quota key, which the detached begins and checks carry.
     quota_key: str = ""
+    # The verified token of the call that last began or checked the run, which the
+    # detached begin binds: the run's begin row names its writer from it.
+    auth: AuthInfo | None = None
     begin_task: asyncio.Task[None] | None = None
 
 
-# Keyed by run id (two callers sending one session id hold two runs), least
-# recently used first.
-_RUNS: OrderedDict[str, SessionRun] = OrderedDict()
-# Run id -> when its first begin failed, oldest first; capped like _RUNS.
-_BEGIN_FAILED_AT: dict[str, float] = {}
+# Keyed by run id, a hash of the org the caller acts in, its subject, the end user its
+# token is pinned to and the session id (two callers sending one session id hold two
+# runs). A run the cap drops begins again on its session's next call here, which joins
+# the run.
+_RUNS: TtlCache[str, SessionRun] = TtlCache(
+    math.inf, name="transport.mcp_runs", maxsize=SESSION_RUN_CAP, fresh_s=CHECK_INTERVAL_S
+)
+# Run id -> when its first begin failed; capped like _RUNS.
+_BEGIN_FAILED_AT: TtlCache[str, float] = TtlCache(
+    math.inf, name="transport.mcp_begin_failed", maxsize=SESSION_RUN_CAP, fresh_s=CHECK_INTERVAL_S
+)
 _PENDING = TaskSet()  # in-flight begins and checks
 
 
@@ -144,35 +230,55 @@ def takes_run(op: Any) -> bool:
     return "run_id" in fields
 
 
-def stamps_run(op: Any) -> bool:
+def stamps_run(op: Any, *, at_home: bool = True) -> bool:
     """Whether a registry op's `run_id` argument takes the session run: an op
     that is not `read_only` (a read's `run_id` is a filter) among those
     `takes_run` admits — the rule the MCP `readOnlyHint` reads, so an
     audited or `writes` op a viewer may call is stamped like any write — except
-    ops whose `run_id` scopes or binds the row (`_RUN_SCOPED_PREFIXES`,
-    `_RUN_SCOPED_OPS`)."""
+    ops whose `run_id` scopes or binds the row, or names the run a brief fills
+    (`_RUN_SCOPED_PREFIXES`, `_RUN_SCOPED_OPS`), and except an op that reads its run
+    (`_RUN_READ_OPS`) in a call that is not `at_home`: addressed to the namespace that
+    holds the session's run (`addressed_home`)."""
     name = str(getattr(op, "name", ""))
     if not takes_run(op) or name.startswith(_RUN_SCOPED_PREFIXES) or name in _RUN_SCOPED_OPS:
         return False
+    if name in _RUN_READ_OPS and not at_home:
+        return False
     return not op.read_only
+
+
+def reads_run(op: Any) -> bool:
+    """Whether the op's handler reads the `run_id` it is given in the call's namespace
+    (`_RUN_READ_OPS`), so a run stamped into it must have its row there."""
+    return str(getattr(op, "name", "")) in _RUN_READ_OPS
+
+
+def addressed_home(arguments: dict[str, Any], defaults: dict[str, str]) -> bool:
+    """Whether a call acts in the org and namespace `defaults` name, where `ensure` files
+    the session's run. `arguments` is the call once the caller's defaults are filled in,
+    and each name is compared as the gates read it: a padded one is the name it pads."""
+    return all(present(arguments.get(k)) == present(defaults.get(k)) for k in ("org", "namespace"))
 
 
 def current(run_id: str) -> SessionRun | None:
     return _RUNS.get(run_id)
 
 
-def session_label(session_id: str | None, defaults: dict[str, str] | None, subject: str) -> str:
+def session_label(
+    session_id: str | None, defaults: dict[str, str] | None, subject: str, pinned_user: str
+) -> str:
     """The id of the session's run, which its reads are labelled with, without beginning
-    the run. '' when the session has none: with no session id, or with no default org,
-    namespace or agent. `run.begin` records it on the run it opens. It is the same on
-    every web process: the wait after a failed begin is this process's alone
+    the run. `subject` and `pinned_user` are the token's subject and the end user it is
+    pinned to ('' for none). '' when the session has none: with no session id, or with no
+    default org, namespace or agent. `run.begin` records it on the run it opens. It is the
+    same on every web process: the wait after a failed begin is this process's alone
     (`run_id_for`), and another process labels the session's reads meanwhile."""
     if not session_id or not defaults:
         return ""
     org, namespace, agent = (str(defaults.get(k) or "") for k in ("org", "namespace", "agent"))
     if any(v in ("", "-") for v in (org, namespace, agent)):
         return ""
-    return session_run_id(org, subject, session_id)
+    return session_run_id(org, subject, session_id, pinned_user)
 
 
 def run_id_for(
@@ -187,7 +293,7 @@ def run_id_for(
     while a failed begin waits out CHECK_INTERVAL_S on this process."""
     if caller is None:
         return None
-    run_id = session_label(session_id, defaults, caller.subject)
+    run_id = session_label(session_id, defaults, caller.subject, caller.pinned_user)
     if not run_id:
         return None
     now = time.monotonic() if now is None else now
@@ -213,19 +319,17 @@ async def ensure(
     run_id = run_id_for(session_id, defaults, caller, now=now)
     if run_id is None:
         return None
+    from server.auth.context import current_auth
+
     run = _RUNS.get(run_id)
     if run is not None:
-        _RUNS.move_to_end(run_id)
         if now - run.checked_at >= CHECK_INTERVAL_S:
             # A DELETE or the idle sweep may have closed it since: re-open it if so.
-            run.checked_at = now
+            run.checked_at, run.auth = now, current_auth()
             run.begin_task = _PENDING.spawn(
                 _begin(run, now=now, first=False), name=f"mcp-run-check:{run_id}", detached=True
             )
         return run
-    if len(_RUNS) >= SESSION_RUN_CAP:
-        # A cap, not a sign the session ended: its next call here joins the run.
-        _RUNS.popitem(last=False)
     from server.core.datetimes import naive_utc_now
 
     # Begun in the background: an awaited insert would hold the session's first
@@ -240,9 +344,10 @@ async def ensure(
         started_at=naive_utc_now(),
         checked_at=now,
         quota_key=quota_key_var.get(),
+        auth=current_auth(),
     )
-    _RUNS[run_id] = run
-    _BEGIN_FAILED_AT.pop(run_id, None)
+    _RUNS.put(run_id, run)
+    _BEGIN_FAILED_AT.pop(run_id)
     run.begin_task = _PENDING.spawn(
         _begin(run, now=now, first=True), name=f"mcp-run-begin:{run_id}", detached=True
     )
@@ -250,8 +355,13 @@ async def ensure(
 
 
 async def _begin(run: SessionRun, *, now: float, first: bool) -> None:
-    """`run.begin` for a registered run unless a web process began it already. A
-    failed `first` begin forgets the run for CHECK_INTERVAL_S; a failed check keeps it."""
+    """`run.begin` for a registered run unless a web process began it already, as the
+    caller whose call began or checked it, so its begin row names that caller's run
+    family. A failed `first` begin forgets the run for CHECK_INTERVAL_S; a failed check
+    keeps it."""
+    from server.auth.context import set_current_auth
+
+    set_current_auth(run.auth)
     _attribute(run.quota_key)
     try:
         from server.core.datetimes import naive_utc_now
@@ -290,10 +400,29 @@ async def _begin(run: SessionRun, *, now: float, first: bool) -> None:
         log.warning("mcp session run: run.begin failed for %s (non-fatal): %s", run.run_id, e)
         if first:
             if _RUNS.get(run.run_id) is run:
-                _RUNS.pop(run.run_id, None)
-            if len(_BEGIN_FAILED_AT) >= SESSION_RUN_CAP:
-                _BEGIN_FAILED_AT.pop(next(iter(_BEGIN_FAILED_AT)))
-            _BEGIN_FAILED_AT[run.run_id] = now
+                _RUNS.pop(run.run_id)
+            _BEGIN_FAILED_AT.put(run.run_id, now)
+
+
+async def row_written(run_id: str, timeout_s: float) -> bool:
+    """Whether the ledger holds the row of the session run `run_id` that this process
+    registered (`ensure`). It waits at most `timeout_s` for the begin or the check in
+    flight, which goes on past the wait, and reads nothing: a first begin that ended
+    wrote the row or found it. False for a first begin that failed or has not ended by
+    then, and for a run this process does not hold."""
+    run = _RUNS.get(run_id)
+    if run is None:
+        return False
+    begin = run.begin_task
+    if begin is not None and not begin.done():
+        if timeout_s <= 0:
+            return False
+        # `wait`, not `wait_for`: a wait that ends first leaves the begin running.
+        await asyncio.wait({begin}, timeout=None if timeout_s == float("inf") else timeout_s)
+        if not begin.done():
+            return False
+    # A failed first begin forgets the run (`_begin`).
+    return _RUNS.get(run_id) is run
 
 
 async def drain_ledger_writes() -> None:
@@ -302,15 +431,16 @@ async def drain_ledger_writes() -> None:
         await asyncio.gather(*_PENDING, return_exceptions=True)
 
 
-async def close_session(session_id: str | None, org: str, subject: str) -> bool:
+async def close_session(session_id: str | None, org: str, subject: str, pinned_user: str) -> bool:
     """`DELETE /mcp`: the client ended the session; close its run, the one its id
-    names for this token in its org (`session_run_id`), whichever web process
-    served it. A close the ledger did not answer is left to the idle sweep."""
+    names for this token's subject and pinned end user in its org (`session_run_id`),
+    whichever web process served it. A close the ledger did not answer is left to the
+    idle sweep."""
     if not session_id or not org:
         return False
     from server.core.background import detached_task
 
-    run_id = session_run_id(org, subject, session_id)
+    run_id = session_run_id(org, subject, session_id, pinned_user)
     run = _RUNS.pop(run_id, None)
     begin = run.begin_task if run is not None else None
     closing = _close(org, run_id, begin, quota_key_var.get())
@@ -341,12 +471,17 @@ __all__ = [
     "CHECK_INTERVAL_S",
     "SESSION_RUN_CAP",
     "Caller",
+    "CallerSession",
     "SessionRun",
+    "addressed_home",
+    "caller_session",
     "close_session",
     "current",
     "drain_ledger_writes",
     "ensure",
+    "reads_run",
     "reset",
+    "row_written",
     "run_id_for",
     "session_label",
     "stamps_run",

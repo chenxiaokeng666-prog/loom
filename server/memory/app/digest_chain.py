@@ -28,6 +28,7 @@ import logging
 from datetime import datetime
 from typing import Any
 
+from server.core.ch_writes import batched_insert_settings
 from server.core.datetimes import naive_utc_now
 
 log = logging.getLogger(__name__)
@@ -54,8 +55,8 @@ def chain_edge_row(
     """One `loom.operator_edges` row: `from_session` precedes `to_session`.
 
     Every column the table declares is set (the table is
-    ReplacingMergeTree(created_at) on (org, namespace, from, to, relation);
-    an omitted column would land the DEFAULT). `author`/`run_id` mark the
+    ReplacingMergeTree(created_at) on (org, namespace, from, to, relation,
+    author); an omitted column would land the DEFAULT). `author`/`run_id` mark the
     row as loom's own so an operator can tell it from an agent's
     `memory.link` and a backfill can find what it already wrote."""
     ts = now or naive_utc_now()
@@ -177,7 +178,7 @@ async def link_digest(
                 )
             )
         if rows:
-            await ch.insert("loom.operator_edges", rows)
+            await ch.insert("loom.operator_edges", rows, settings=batched_insert_settings())
         return len(rows)
     except Exception as e:  # noqa: BLE001 — additive; the digest is already written
         log.warning("digest_chain: edge write skipped for session=%r: %s", session_id, e)

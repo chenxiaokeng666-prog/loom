@@ -99,17 +99,24 @@ development container and bounded public-fork checks for a first reproduction.
 git clone https://github.com/ClickHouse/loom.git
 cd loom
 
-# Build deps first: `lemmagen3` (the `[lemma]` extra, pulled in by `[dev]`) has
-# no wheel and compiles against Python.h. A plain `pip install -e .` (the
-# `loom up` path in the quickstart) needs neither.
-#   Debian/Ubuntu:  sudo apt-get install -y build-essential python3-dev
-#   macOS:          xcode-select --install   (Python.h ships with python.org / Homebrew Python)
-
-# Python env (Python 3.12+)
-python3 -m venv .venv
+# Python 3.12, from uv.lock: the resolution CI installs.
+# `code` adds the tree-sitter grammars. Without them, code-index unit tests
+# such as tests/unit/test_code_chunker.py skip at collection.
+# `local-embedder` is the CPU embedder the stock .env names for `make server`
+# (LOOM_EMBEDDING_MODEL=local, bge-small, 384 dimensions).
+uv sync --locked --python 3.12 --extra dev --extra code --extra local-embedder
 . .venv/bin/activate
-pip install -e ".[dev]"
 ```
+
+`lemmagen3`, pulled in by the `dev` extra, ships wheels for Python 3.12 through 3.14 on
+macOS (arm64 and x86_64), Linux x86_64 (manylinux and musllinux) and Windows. Install a
+compiler and Python headers only on a platform with no wheel, such as Linux arm64
+(`sudo apt-get install -y build-essential python3-dev`). The locked `local-embedder`
+extra builds Pillow from source and also needs JPEG and zlib headers
+([prerequisites](./docs/development/local-development.md#prerequisites)). A plain
+`pip install -e .`, the `loom up` path in the quickstart, installs none of these extras.
+The same extras without the lockfile are the pip command in
+[Python environment](./docs/development/local-development.md#python-environment).
 
 Documentation checks and unit tests need only this environment. No database, running
 server or provider account is needed for the focused check above. Continue below when
@@ -135,7 +142,7 @@ cp .env.example .env    # once; `make dev` does this for you
 docker compose --env-file .env -f compose.yaml -f dev/docker-compose.dev.yml --profile bundled up --build    # Loom + CH only
 ```
 
-`--env-file .env` makes compose read `.env` (see the note in `Makefile`). Without it you get the compose file's own fallbacks (auth on, OpenAI provider with no key), not the stack the [quickstart](./docs/getting-started/quickstart.md) describes.
+`--env-file .env` names the `.env` compose reads, the root one beside the first `-f` file, which it reads without the flag too (see the note in `Makefile`).
 
 ## Branch, change, check
 
@@ -182,7 +189,7 @@ A new storage table, a new wire-op group, an auth-model change, a new external-s
 ## Conventions that aren't obvious
 
 - **Settings** are all declared in `server/settings/catalog.py`, one section per area; a field is `LOOM_<FIELD>` in the environment. Give a new field a comment saying what it controls and what its values mean, read it as `settings.<field>` (never `getattr` with a default), and run `python scripts/codegen/settings_reference.py` to regenerate [the configuration reference](./docs/reference/configuration.md).
-- **Migrations** are numbered SQL under `schemas/migrations/`, additive only. A merged migration is never edited or deleted: deployed ledgers verify every file's checksum. After adding one, run `make schema-dump` and commit `schemas/schema.sql`.
+- **Migrations** are numbered SQL under `schemas/migrations/`, additive only. A merged migration is never edited or deleted: deployed ledgers verify every file's checksum. After adding one, run `make schema-dump` on a ClickHouse migrated with `LOOM_EMBEDDING_DIM=3072` ([schema dump](docs/development/migrations.md#schema-dump-and-check)) and commit `schemas/schema.sql`.
 - **ReplacingMergeTree rows carry every column.** A new version row of `loom.memory` / `loom.shared` goes through the builders in `server/memory/store/rows.py`. A new column is added to the builders, and to `loom.memory_versions` and its view, in the same change.
 - **Every write stamps `actor` and `source_class`** from the token, never from the request body. Every write that creates or changes memory leaves a hash-only audit row.
 - **A table that can hold memory content** needs an erasure saga step and a residue-census row (`server/erasure/store/census.py`).
@@ -198,7 +205,7 @@ Adding a new operation ([full walkthrough](./docs/development/adding-an-operatio
 1. Define `<Op>Input` / `<Op>Output` Pydantic models in `server/<domain>/api/models_<group>.py`.
 2. Write the handler in `server/<domain>/app/<group>.py`; it imports the models at module top.
 3. Declare the `Operation` in `server/<domain>/api/ops_<group>.py` and append it to that module's `OPERATIONS`.
-4. Regenerate the SDK op tables and the Python per-op client: `python scripts/codegen/sdk_py_gen.py`, `python scripts/codegen/sdk_py_client_gen.py`, `python scripts/codegen/sdk_ts_gen.py` and `python scripts/codegen/sdk_rb_gen.py` (each has a `--check`). Add a method to the hand-written client in `sdk/python/loom/<group>.py` when the op belongs in the high-level API.
+4. Regenerate the SDK op tables and the Python per-op client: `python scripts/codegen/sdk_py_gen.py`, `python scripts/codegen/sdk_py_client_gen.py`, `python scripts/codegen/sdk_ts_gen.py` and `python scripts/codegen/sdk_rb_gen.py` (each has a `--check`). Add a method to the hand-written client in `sdk/python/loom/<group>.py` when the op belongs in the high-level API. Then regenerate the SDK surface snapshot: `LOOM_UPDATE_SNAPSHOT=1 python -m pytest tests/unit/test_sdk_surface_contract.py`.
 5. Add unit tests, and an integration test under `tests/integration/` for a new read or write path.
 
 The HTTP and MCP transports discover registered operations; you don't touch transport code.
@@ -213,7 +220,7 @@ English is canonical and the default. Simplified Chinese (`zh-CN`), Japanese (`j
 
 With an allowance and the restricted runner configured, translation follows an English merge to main. It is asynchronous: the English PR can merge while coverage is pending. The workflow queues a bounded batch after relevant main pushes and every six hours. Changed existing translations precede missing pages. Relative links use an available translated target and anchor, otherwise the English page. A verified replacement that would break surviving links waits in `i18n/.pending/<lang>/`; later batches reuse it. Obsolete pages are removed only after surviving inbound links are repaired, and only with a matching generator stamp, language and source path. Unknown files are refused. A source deletion that breaks a published English fallback must include the generated link repair: run `LOOM_I18N_MAX_USD=0 python -m scripts.i18n.translate update` to repair links without provider calls. Repair uses a published translation only when its requested anchor exists; otherwise validation blocks the deletion until the incoming page is repaired.
 
-`python -m scripts.i18n.translate check` reports every missing, stale and obsolete page across all five translation locales. `check --skip-stale` permits pending coverage but still checks present stamps, banners, links, anchors and translated labels, plus the content invariants of current output. Ordinary PR tests follow this asynchronous contract. A changed prompt requires an explicit `update --all`; a generated refresh receipt tracks that request across bounded scheduled batches and pending-branch reuse. Completed source/output proofs prevent repeated calls; the receipt stays until main contains those results. A concurrent main translation is preserved when it differs from the refresh's recorded base output. Model and banner changes invalidate stamps automatically.
+`python -m scripts.i18n.translate check` reports every missing, stale and obsolete page across all five translation locales. `check --skip-stale` permits pending coverage but still checks present stamps, banners, links and anchors, plus the translated labels of a page stamped with the current English page and the content invariants of current output. Ordinary PR tests follow this asynchronous contract. A changed prompt requires an explicit `update --all`; a generated refresh receipt tracks that request across bounded scheduled batches and pending-branch reuse. Completed source/output proofs prevent repeated calls; the receipt stays until main contains those results. A concurrent main translation is preserved when it differs from the refresh's recorded base output. Model and banner changes invalidate stamps automatically.
 
 The updater imports only validated generated blobs from `i18n/update`, preserving fresh main output. Owned output outside a selected batch can remain as hidden checkpoint data after its English source changes or disappears. Such archives never become publication routes; activation still requires current source, model and content validation. A conflicting existing checkpoint refuses replacement so both versions remain recoverable. It executes no code from that branch. It dispatches hosted CI for the exact bot commit because PR events created with `GITHUB_TOKEN` do not start CI. A hosted finalizer checks for successful CI on a 15-minute schedule. Finalization checks and translation batches wait in the same queue and run one at a time. It checks the exact commit, generated diff, current main parent, current language approval and repository review requirements before merging. Required human reviews remain required. After merge it explicitly dispatches the docs-site workflow; publication also requires the site's deployment configuration. A newer main commit defers merging until the producer composes another batch.
 
@@ -235,7 +242,7 @@ The workflow stores no AWS credential in GitHub. Only main push, schedule and ma
 2. Configure a runner group for this repository with public-repository access and selected-workflow access limited to `ClickHouse/loom/.github/workflows/i18n.yml@refs/heads/main`. Its image needs a supported OS, `git`, `bash` and `gh`.
 3. Give its instance role the policy below and accept the model's Bedrock access once. The role has no Marketplace subscription permissions.
 4. Initialize the ledger once with an authorized repository writer: `python -m scripts.i18n.automation init-budget`. Preserve this branch; never recreate it to reset usage.
-5. Leave `LOOM_I18N_LANGUAGES` unset for all five active locales, or set an explicit subset for a batch. Set `LOOM_I18N_TOTAL_USD` to an explicitly approved cumulative allowance and `LOOM_I18N_RUNNER` to the registered runner labels as a JSON list. Empty runner labels skip the updater; a zero allowance permits only free maintenance.
+5. Leave `LOOM_I18N_LANGUAGES` unset for all five active locales, or set an explicit subset for a batch. Set `LOOM_I18N_TOTAL_USD` to an explicitly approved cumulative allowance and `LOOM_I18N_RUNNER` to the registered runner labels as a JSON list. With `LOOM_I18N_RUNNER` unset, the updater and the finalizer are skipped, so a translation pull request still open stays unmerged until it is set again; a zero allowance permits only free maintenance.
 6. Allow Actions to create pull requests and retain branch protections and review requirements. Set the site's deployment configuration as described in the docs-site workflow. Hosted validation and merge need repository contents, pull-request and Actions write permissions; the instance role still grants only the model invocation.
 
 The job calls the model's global inference profile from the runner's `AWS_REGION`, else its `AWS_DEFAULT_REGION`, else `us-east-1`. Bedrock authorizes a call through a global profile on three resources: the profile, the model in the calling region, and the model with no region. The policy names each; `<region>` is the calling region:

@@ -14,13 +14,15 @@ from server.core.hashing import hash_text, sha256_value
 from tests.unit.memory_rows import projection_row
 
 
-def test_hash_text_decodes_bytes_and_passes_text_through() -> None:
+def test_hash_text_decodes_bytes_and_strips_padding_from_either_form() -> None:
     h = sha256_value("x")
     assert hash_text(h.encode()) == h
     assert hash_text(h) == h
     assert hash_text(bytearray(h.encode())) == h
     assert hash_text(None) == "" and hash_text(b"0") == "0"
     assert hash_text(b"ab\x00\x00") == "ab"  # FixedString padding
+    assert hash_text("ab\x00\x00") == "ab"  # the same padding read as text
+    assert hash_text("0".ljust(64, "\x00")) == "0"
 
 
 @pytest.mark.asyncio
@@ -45,9 +47,12 @@ async def test_bulk_gates_match_when_the_hash_comes_back_as_bytes(
             if "content_sha256 IN" in sql:  # identity lookup
                 return [
                     {
+                        "namespace": "n",
                         "head_sha": sha_bytes,
+                        "session_id": "s",
                         "memory_key": "user_task_branch",
                         "memory_id": "mid-1",
+                        "head_tags": [],
                     }
                 ]
             if "IN {keys:Array(Tuple(" in sql:  # same-session lookup
@@ -204,7 +209,7 @@ def test_row_model_list_verification_and_pipeline_dedup_read_bytes_as_hex() -> N
     st = pipeline_state.WorkflowState(
         org="o", namespace="n", agent="a", user_id="u", session_id="s"
     )
-    st.existing_memories = [{"content_sha256": h.encode()}]
+    st.existing_memories = [{"content_sha256": h.encode(), "scope": "everywhere"}]
     st.extracted_facts = [{"value": "v"}, {"value": "other"}]
     out = asyncio.run(mp._step_hash_dedup(st, {}))
     assert [f["value"] for f in out.extracted_facts] == ["other"] and out.skipped_dedup == 1

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -37,7 +38,7 @@ def _cell_state(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cell, "_deployment_id", "")
     monkeypatch.setattr(cell, "_memo", None)
     monkeypatch.setattr(cell, "_view", cell._View())
-    monkeypatch.setattr(cell, "_code_orgs", None)
+    monkeypatch.setattr(cell, "_operator_orgs", None)
 
 
 def _sources() -> list[Path]:
@@ -236,11 +237,19 @@ def test_an_org_free_write_or_revocation_checks_its_clickhouse_against_its_postg
 # A command whose kind depends on its flags: the picker, the flags of its read-only mode,
 # and the kind each mode gets.
 _MODE_PICKED = [
-    ("secrets", "_reseal_org_free", {"dry_run": True, "check": False}, "read"),
-    ("secrets", "_reseal_org_free", {"dry_run": False, "check": True}, "read"),
-    ("secrets", "_reseal_org_free", {"dry_run": False, "check": False}, "write"),
+    ("secrets", "_reseal_org_free", {"dry_run": True, "check": False, "check_open": False}, "read"),
+    ("secrets", "_reseal_org_free", {"dry_run": False, "check": True, "check_open": False}, "read"),
+    ("secrets", "_reseal_org_free", {"dry_run": False, "check": False, "check_open": True}, "read"),
+    (
+        "secrets",
+        "_reseal_org_free",
+        {"dry_run": False, "check": False, "check_open": False},
+        "write",
+    ),
     ("restore", "_reconcile_org_free", {"dry_run": True}, "read"),
     ("restore", "_reconcile_org_free", {"dry_run": False}, "write"),
+    ("restore", "_restore_cleanup_org_free", {"dry_run": True}, "read"),
+    ("restore", "_restore_cleanup_org_free", {"dry_run": False}, "write"),
     ("ops", "_sweep_org_free", {"dry_run": True}, "read"),
     ("ops", "_sweep_org_free", {"dry_run": False}, "write"),
     ("ops", "_repair_org_free", {"dry_run": True}, "read"),
@@ -828,7 +837,8 @@ def test_a_cli_with_loom_cell_set_judges_only_its_stores(monkeypatch: pytest.Mon
         cell,
         "_view",
         cell._decoded(
-            {"first": first, "mode": "enforced", "own": own, "tenancy": True, "marked": True}
+            {"first": first, "mode": "enforced", "own": own, "tenancy": True, "marked": True},
+            time.monotonic(),
         ),
     )
     assert cell.gate_reason() != ""
@@ -903,11 +913,11 @@ def test_a_cli_counts_the_code_orgs_as_its_server_does(monkeypatch: pytest.Monke
     monkeypatch.setattr(settings, "cell", "eu-1")
     monkeypatch.setattr(pg_profile, "deployment_id", AsyncMock(return_value="d1"))
     monkeypatch.setattr(repos, "operator_orgs", lambda: {"beta"})
-    monkeypatch.setattr(cell, "_code_orgs", repos.operator_orgs)
+    monkeypatch.setattr(cell, "_operator_orgs", repos.operator_orgs)
     mine = cell.fingerprint("d1")
     assert "beta" in mine["configured_orgs"]
     accepted = cell.as_value(mine)
-    monkeypatch.setattr(cell, "_code_orgs", None)
+    monkeypatch.setattr(cell, "_operator_orgs", None)
     first = {"is_first": True, "cell": "eu-1"}
     own = {"current_fp": accepted, "next_fp": None}
     monkeypatch.setattr(
@@ -977,7 +987,7 @@ def test_a_cli_process_reads_the_cells_mode_before_it_checks(
     `recording` cell records a new org and an `enforced` one refuses it."""
     monkeypatch.setattr(settings, "cell", "eu-1")
     monkeypatch.setattr(tenancy, "_held", set())
-    monkeypatch.setattr(tenancy, "_elsewhere", {})
+    tenancy._elsewhere.clear()
     statements: list[str] = []
 
     async def _fetchrow(_sql: str) -> dict[str, Any]:
@@ -989,6 +999,7 @@ def test_a_cli_process_reads_the_cells_mode_before_it_checks(
 
     monkeypatch.setattr(pg, "fetchrow_reset", _fetchrow)
     monkeypatch.setattr(pg, "fetchval", _fetchval)
+    monkeypatch.setattr(pg, "fetchval_in_transaction", _fetchval)
     monkeypatch.setattr(pg_profile, "deployment_id", AsyncMock(return_value="d1"))
     monkeypatch.setattr(cell, "cli_gate_reason", lambda: "")
     if recorded:
@@ -1007,7 +1018,7 @@ def test_a_cli_recording_insert_that_finds_enforced_refuses_and_places_nothing(
     it records nothing, and the command refuses with no placement call."""
     monkeypatch.setattr(settings, "cell", "eu-1")
     monkeypatch.setattr(tenancy, "_held", set())
-    monkeypatch.setattr(tenancy, "_elsewhere", {})
+    tenancy._elsewhere.clear()
     statements: list[str] = []
 
     async def _fetchrow(_sql: str) -> dict[str, Any]:
@@ -1018,6 +1029,7 @@ def test_a_cli_recording_insert_that_finds_enforced_refuses_and_places_nothing(
 
     monkeypatch.setattr(pg, "fetchrow_reset", _fetchrow)
     monkeypatch.setattr(pg, "fetchval", _fetchval)
+    monkeypatch.setattr(pg, "fetchval_in_transaction", _fetchval)
     monkeypatch.setattr(pg_profile, "deployment_id", AsyncMock(return_value="d1"))
     monkeypatch.setattr(cell, "cli_gate_reason", lambda: "")
     monkeypatch.setattr(tenancy, "_place", AsyncMock(side_effect=AssertionError("placed")))
@@ -1177,6 +1189,7 @@ def test_a_code_command_for_an_unconfigured_entry_records_nothing(
     monkeypatch.setattr("server.code.domain.index.repos.configured_repos", lambda: configured)
     monkeypatch.setattr("server.code.domain.index.repos.repo_for_namespace", lambda *_a: None)
     monkeypatch.setattr("server.code.domain.index.repos.page_namespaces", lambda: set())
+    monkeypatch.setattr("server.code.domain.index.repos.config_errors_for", lambda _ns: [])
     args = argparse.Namespace(org="acmee", namespace="code-x", phase="index")
     run = code_scip._scip_full if command == "scip_full" else code_backfill._backfill
     with pytest.raises(SystemExit, match=refusal):
@@ -1188,14 +1201,14 @@ def test_a_code_command_for_an_unconfigured_entry_records_nothing(
     "repos,remedy",
     [
         ([("beta", "main"), ("acme", "feature")], "pass --namespace feature,"),
-        ([("beta", "main")], "pass --org beta for beta/main,"),
+        ([("beta", "main")], "pass --org beta --namespace main,"),
     ],
 )
 def test_an_org_with_no_entry_at_its_default_namespace_is_told_its_own_entries(
     monkeypatch: pytest.MonkeyPatch, repos: list, remedy: str
 ) -> None:
     """With no --namespace, an org whose entries are at other namespaces is told those,
-    not another org's entry."""
+    and one with no entry is told the flags of another org's entry."""
     import argparse
     from types import SimpleNamespace
 
@@ -1206,6 +1219,7 @@ def test_an_org_with_no_entry_at_its_default_namespace_is_told_its_own_entries(
     monkeypatch.setattr("server.code.domain.index.repos.configured_repos", lambda: configured)
     monkeypatch.setattr("server.code.domain.index.repos.repo_for_namespace", lambda *_a: None)
     monkeypatch.setattr("server.code.domain.index.repos.page_namespaces", lambda: set())
+    monkeypatch.setattr("server.code.domain.index.repos.config_errors_for", lambda _ns: [])
     with pytest.raises(SystemExit, match=remedy):
         code_run._repo_cfg(argparse.Namespace(org="acme", namespace=None))
 
@@ -1266,6 +1280,40 @@ def test_scip_retry_declares_its_org_only_once_it_has_the_batch(
     assert steps == (["read", "check ('acmee',)", "write"] if found else ["read"])
 
 
+@pytest.mark.parametrize("found", [False, True])
+def test_scip_retry_under_postgres_checks_its_org_between_the_read_and_the_reset(
+    monkeypatch: pytest.MonkeyPatch, found: bool
+) -> None:
+    import argparse
+    import uuid
+
+    from server.cli import code_scip
+    from server.code.store.index import pg_scip_jobs
+
+    steps: list[str] = []
+
+    async def _check(orgs: Any) -> None:
+        steps.append(f"check {tuple(orgs)}")
+
+    async def _status(*_a: Any) -> object | None:
+        steps.append("read")
+        return object() if found else None
+
+    async def _retry(*_a: Any) -> bool:
+        steps.append("write")
+        return True
+
+    monkeypatch.setattr(settings, "storage_authority", "postgres")
+    monkeypatch.setattr("server.core.ch.get_client", lambda: _UnusedClient())
+    monkeypatch.setattr(pg_scip_jobs, "status", _status)
+    monkeypatch.setattr(pg_scip_jobs, "retry", _retry)
+    monkeypatch.setattr(_ch, "check_orgs", _check)
+    monkeypatch.setattr(pg_profile, "check_configured", AsyncMock(return_value=None))
+    args = argparse.Namespace(org="acmee", namespace="code-x", batch_id=str(uuid.uuid4()))
+    assert asyncio.run(code_scip._scip_retry(args)) == (0 if found else 2)
+    assert steps == (["read", "check ('acmee',)", "write"] if found else ["read"])
+
+
 def test_a_declared_connect_verifies_the_deployment_first(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1305,7 +1353,7 @@ def test_reconcile_records_its_org_on_a_recording_cell_only_when_it_heals(
 
     monkeypatch.setattr(settings, "cell", "eu-1")
     monkeypatch.setattr(tenancy, "_held", set())
-    monkeypatch.setattr(tenancy, "_elsewhere", {})
+    tenancy._elsewhere.clear()
     statements: list[tuple[str, str]] = []
 
     async def _fetchval(sql: str, org: str) -> bool:
@@ -1315,11 +1363,16 @@ def test_reconcile_records_its_org_on_a_recording_cell_only_when_it_heals(
     row = {"first": None, "mode": "recording", "own": None, "tenancy": False, "marked": True}
     monkeypatch.setattr(pg, "fetchrow_reset", AsyncMock(return_value=row))
     monkeypatch.setattr(pg, "fetchval", _fetchval)
+    monkeypatch.setattr(pg, "fetchval_in_transaction", _fetchval)
     monkeypatch.setattr(pg_profile, "deployment_id", AsyncMock(return_value="d1"))
     monkeypatch.setattr(pg_profile, "check_configured", AsyncMock())
     monkeypatch.setattr(cell, "cli_gate_reason", lambda: "")
     monkeypatch.setattr(ch_mod, "get_client", lambda: types.SimpleNamespace(connected=True))
     monkeypatch.setattr(code_maintenance, "_repo_cfg", lambda _a: types.SimpleNamespace(org="acme"))
+    monkeypatch.setattr(
+        "server.embedding.embedder.get_embedder",
+        lambda: types.SimpleNamespace(model_name="text-embedding-3-small"),
+    )
 
     class _Stop(Exception):
         pass
@@ -1384,7 +1437,7 @@ def _cli_cell(monkeypatch: pytest.MonkeyPatch, mode: str, statements: list[str])
     """A CLI process on cell eu-1 whose rows read `mode`; `statements` records its reads."""
     monkeypatch.setattr(settings, "cell", "eu-1")
     monkeypatch.setattr(tenancy, "_held", set())
-    monkeypatch.setattr(tenancy, "_elsewhere", {})
+    tenancy._elsewhere.clear()
 
     async def _fetchval(sql: str, org: str) -> bool:
         statements.append(sql)
@@ -1393,6 +1446,7 @@ def _cli_cell(monkeypatch: pytest.MonkeyPatch, mode: str, statements: list[str])
     row = {"first": None, "mode": mode, "own": None, "tenancy": False, "marked": True}
     monkeypatch.setattr(pg, "fetchrow_reset", AsyncMock(return_value=row))
     monkeypatch.setattr(pg, "fetchval", _fetchval)
+    monkeypatch.setattr(pg, "fetchval_in_transaction", _fetchval)
     monkeypatch.setattr(pg_profile, "deployment_id", AsyncMock(return_value="d1"))
     monkeypatch.setattr(cell, "cli_gate_reason", lambda: "")
 
@@ -1431,7 +1485,7 @@ def test_a_cli_declaring_an_org_name_past_the_limit_refuses_without_a_traceback(
 ) -> None:
     _serving_cell(monkeypatch)
     monkeypatch.setattr(tenancy, "_held", set())
-    monkeypatch.setattr(tenancy, "_elsewhere", {})
+    tenancy._elsewhere.clear()
     monkeypatch.setattr(pg, "fetchval", AsyncMock(return_value=None))
     monkeypatch.setattr(cell, "mode", lambda: "recording")
     long = "a" * (cell.ORG_MAX_BYTES + 1)
@@ -1452,7 +1506,7 @@ def test_a_cli_past_recording_is_refused_an_unheld_org_without_naming_the_token(
     monkeypatch.setattr(cell, "mode", lambda: "enforced")
     monkeypatch.setattr(cell, "is_first", lambda: True)
     monkeypatch.setattr(tenancy, "_held", set())
-    monkeypatch.setattr(tenancy, "_elsewhere", {})
+    tenancy._elsewhere.clear()
     monkeypatch.setattr(tenancy, "_place", AsyncMock(side_effect=AssertionError("placed")))
     monkeypatch.setattr(
         cell_router, "directory_answer", AsyncMock(return_value=cell_router.UNKNOWN)

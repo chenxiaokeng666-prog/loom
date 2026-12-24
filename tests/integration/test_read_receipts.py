@@ -5,7 +5,8 @@ written, and a replaced document's earlier read names the revision it served. Th
 is the stored one from every op and from either table a row is read through, a governed
 definition names the shared copy it served, two writers' rows under one key each keep
 their own revision, a revision the read could not name safely reads as not recorded, no
-row holds content or query text, namespace and user erasure remove the rows, and with
+row holds content or query text, an unmapped person only a trusted caller may name is
+ignored from another token, namespace and user erasure remove the rows, and with
 receipts off a read still answers.
 """
 
@@ -37,10 +38,13 @@ ORG = unique_org("read-receipts")
 FIRST = "the nightly backup of the orders cluster runs at 02:00 UTC"
 SECOND = "the nightly backup of the orders cluster runs at 04:30 UTC"
 QUERY = "when does the nightly backup of the orders cluster run"
+# A write that copies the row and writes no search document. A change of expiry and a
+# verification write the search document again at the row's version.
+LOCK = {"mode": "no_delete", "reason": "kept for the audit"}
 
 _COLUMNS = (
     "kind, namespace, item_key, version, content_sha256, doc_version, chunk_idx, operation,"
-    " request_id, run_id, actor, token_id, agent, user_id, session_id"
+    " request_id, run_id, actor, token_id, agent, user_id, session_id, consumer"
 )
 
 
@@ -303,16 +307,16 @@ async def test_a_file_lookup_records_the_callers_row_of_another_namespace(
 async def test_a_row_read_through_both_tables_records_its_stored_hash(
     control_plane_url: str, ch_client: Any
 ) -> None:
-    """A change of expiry moves the row and its search document to different versions of
-    one content. A context pack names its rows without a version and reads them through
-    either table, so the version its receipt holds is either table's or none: the hash
-    is the content's all the same."""
+    """A lock writes the row again and leaves its search document, so the two hold
+    different versions of one content. A context pack names its rows without a version
+    and reads them through either table, so the version its receipt holds is either
+    table's or none: the hash is the content's all the same."""
     from loom import Agent
 
-    ns = _ns("touch")
+    ns = _ns("lock")
     async with Agent(org=ORG, namespace=ns, agent="w", base_url=control_plane_url) as a:
         await a.memory.set("backup_window", FIRST, memory_type="semantic")
-        await _read(a, "memory.touch", memory_key="backup_window", ttl_seconds=86_400)
+        await _read(a, "memory.lock", memory_key="backup_window", **LOCK)
 
         async def packed() -> str:
             rid = _request_id("pack")
@@ -429,7 +433,7 @@ async def test_a_whole_body_names_the_row_it_was_read_from(
     control_plane_url: str, ch_client: Any
 ) -> None:
     """`bodies="unit"` reads a hit's row after the legs, and the answer carries that
-    read's text: the receipt names the row as that read held it. A row touched since it
+    read's text: the receipt names the row as that read held it. A row locked since it
     was indexed is past the version its search document holds."""
     from loom import Agent
 
@@ -437,13 +441,13 @@ async def test_a_whole_body_names_the_row_it_was_read_from(
     async with Agent(org=ORG, namespace=ns, agent="w", base_url=control_plane_url) as a:
         await a.memory.set("backup_window", FIRST, memory_type="semantic")
         written = await _stored(ch_client, ns, "backup_window")
-        await _read(a, "memory.touch", memory_key="backup_window", ttl_seconds=86_400)
+        await _read(a, "memory.lock", memory_key="backup_window", **LOCK)
 
-        async def touched() -> tuple[int, str] | None:
+        async def locked() -> tuple[int, str] | None:
             now = await _stored(ch_client, ns, "backup_window")
             return now if now[0] > written[0] else None
 
-        stored = await eventually(touched, description="the touch writes a newer row")
+        stored = await eventually(locked, description="the lock writes a newer row")
         rid, hit = await _served_whole(a, "backup_window", query=QUERY)
 
     assert FIRST in hit["content_excerpt"]
@@ -589,6 +593,40 @@ async def test_a_document_read_over_mcp_names_the_agent_user_and_session_that_re
     assert set(rows) == {("mcp", "planner", user, session)}
 
 
+async def test_an_unmapped_person_from_a_caller_that_may_not_name_one_is_ignored(
+    control_plane_url: str, ch_client: Any, mint_test_token: Any
+) -> None:
+    """Only a trusted caller acting as itself may name an upstream user with no Loom
+    account. From any other token the read is served as without the header, which the
+    answer names in `ignored_args` and `X-Loom-Ignored-Args`, and its receipt names no
+    person."""
+    ns, rid = _ns("unmapped"), _request_id("unmapped")
+    token = mint_test_token(org=ORG, namespaces=[ns], roles=["writer"], subject="reader-svc")
+    scope = {"org": ORG, "namespace": ns, "agent": "w"}
+    async with httpx.AsyncClient(
+        base_url=control_plane_url, headers={"Authorization": f"Bearer {token}"}, timeout=30.0
+    ) as c:
+        body = {**scope, "memory_key": "backup_window", "value": FIRST}
+        assert (await c.post("/v1/memory.set", json=body)).status_code == 200
+        r = await c.post(
+            "/v1/memory.get",
+            json={**scope, "memory_key": "backup_window"},
+            headers={"X-Loom-Unmapped-Person": "U0UPSTREAM1", "X-Request-Id": rid},
+        )
+    assert r.status_code == 200, r.text
+    assert r.json()["found"] is True
+    assert r.json()["ignored_args"][0] == "X-Loom-Unmapped-Person"
+    assert r.headers["X-Loom-Ignored-Args"].split(",")[0] == "X-Loom-Unmapped-Person"
+    [receipt] = await _landed(ch_client, ns, request_id=rid)
+    assert receipt["actor"] == "reader-svc"
+    [(person,)] = ch_client.query(
+        "SELECT person FROM loom.read_receipts WHERE org = {org:String}"
+        " AND namespace = {ns:String} AND request_id = {rid:String}",
+        parameters={"org": ORG, "ns": ns, "rid": rid},
+    ).result_rows
+    assert person == ""
+
+
 async def test_a_hash_that_would_name_a_secret_reads_as_not_recorded(
     control_plane_url: str, ch_client: Any
 ) -> None:
@@ -690,10 +728,297 @@ async def test_no_receipt_holds_content_or_query_text(
         assert private not in text, private
 
 
+async def test_a_list_read_leaves_one_receipt_for_each_entry_it_lists(
+    control_plane_url: str, ch_client: Any
+) -> None:
+    """A `memory.list` page and a `knowledge.list` page each leave a `list_entry` receipt
+    for every entry they return, at the version or revision it carries, under the run. A
+    count lists no entry and leaves none."""
+    from loom import Agent
+
+    ns, run, counted = _ns("list"), _run_id("list"), _request_id("count")
+    uri = f"doc://runbooks/backup-{uuid.uuid4().hex[:6]}"
+    async with Agent(org=ORG, namespace=ns, agent="w", base_url=control_plane_url) as a:
+        await a.memory.set("backup_window", FIRST, memory_type="semantic")
+        await a.memory.set("retention", SECOND, memory_type="semantic")
+        await a.knowledge.add(FIRST, source_uri=uri, tags=["runbook"])
+
+        async def all_listed() -> bool:
+            keys = await _read(a, "memory.list")
+            docs = await _read(a, "knowledge.list")
+            return len(keys["entries"]) == 2 and len(docs["rows"]) == 1
+
+        await eventually(all_listed, description="both lists return every item")
+        revision = (await _read(a, "knowledge.get", source_uri=uri))["revision"]
+        await _read(a, "memory.list", request_id=counted, count_only=True)
+        keys = await _read(a, "memory.list", run)
+        docs = await _read(a, "knowledge.list", run)
+
+    async def both_lists() -> list[dict[str, Any]]:
+        rows = _receipts(ch_client, ns, run_id=run)
+        return rows if len(rows) == 3 else []
+
+    rows = await eventually(both_lists, description="both lists' receipts land")
+    assert sorted((r["operation"], r["kind"], r["item_key"], r["version"]) for r in rows) == sorted(
+        [
+            *(
+                ("memory.list", "list_entry", e["memory_key"], e["version"])
+                for e in keys["entries"]
+            ),
+            ("knowledge.list", "list_entry", docs["rows"][0]["source_uri"], revision),
+        ]
+    )
+    assert {r["chunk_idx"] for r in rows} == {-1}
+    # The count was answered before the lists, whose rows have landed.
+    assert _receipts(ch_client, ns, request_id=counted) == []
+
+
+async def test_a_sources_copy_fetched_or_listed_is_receipted_in_the_private_store(
+    control_plane_url: str, ch_client: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A namespace with an active mirrored source: a `knowledge.get` of the copy and a
+    `knowledge.list` that lists it each leave one receipt of the copy, at the address and
+    under the mirror that store it, with the source's id, in `loom.read_receipts_private`,
+    and none in `loom.read_receipts`. The handlers run here as the transport runs them for
+    a person's session, on a server that requires auth, which is where a copy is served."""
+    from server.auth.context import set_current_auth
+    from server.auth.jwt import AuthInfo
+    from server.core import instances, pg, request_work
+    from server.core.ch import get_client
+    from server.core.logging_config import request_id_var
+    from server.knowledge.api.models_knowledge import KnowledgeGetInput, KnowledgeListInput
+    from server.knowledge.domain.access_list import AccessList
+    from server.memory.store import read_receipts as store
+    from server.operations.base import Role
+    from server.operations.registry import OPERATIONS_BY_NAME
+    from server.settings import settings
+    from tests.integration import _mirrored_copy
+
+    ns = _ns("copy")
+    secret = f"the vault code {uuid.uuid4().hex} opens the east archive"
+    monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: True)
+    # This process sends no heartbeat: the replica check reads the table's migration.
+    monkeypatch.setattr(instances, "live_rows", lambda: [{"schema_version": store.MIGRATION_V2}])
+    monkeypatch.setattr(settings, "read_receipts_enabled", True)
+
+    async def served(op: str, input: Any, request_id: str) -> Any:
+        """One request in a task of its own, as the transport runs it."""
+
+        async def call() -> Any:
+            set_current_auth(
+                AuthInfo(
+                    subject="source-owner",
+                    org=ORG,
+                    namespaces=(ns,),
+                    roles=(Role.VIEWER,),
+                    is_service_account=False,
+                    session_id=str(uuid.uuid4()),
+                )
+            )
+            request_id_var.set(request_id)
+            with request_work.bind(request_work.RequestWork()):
+                return await OPERATIONS_BY_NAME[op].handler(input)
+
+        return await asyncio.create_task(call())
+
+    ids = {"get": _request_id("get"), "list": _request_id("list")}
+    marked = {"org": ORG, "ids": list(ids.values())}
+
+    def stored(table: str) -> list[tuple[Any, ...]]:
+        return sorted(
+            ch_client.query(
+                f"SELECT request_id, kind, namespace, item_key, source_id, content_sha256"
+                f" FROM {table} WHERE org = {{org:String}} AND request_id IN {{ids:Array(String)}}",
+                parameters=marked,
+            ).result_rows
+        )
+
+    async def both_private() -> list[tuple[Any, ...]]:
+        rows = stored("loom.read_receipts_private")
+        return rows if len(rows) == 2 else []
+
+    client = get_client()
+    await client.connect()
+    try:
+        copy = await _mirrored_copy.install(ORG, ns, secret, AccessList(owner="source-owner"))
+        got = await served(
+            "knowledge.get",
+            KnowledgeGetInput(org=ORG, namespace=ns, source_uri=copy.public_uri),
+            ids["get"],
+        )
+        listed = await served(
+            "knowledge.list", KnowledgeListInput(org=ORG, namespace=ns), ids["list"]
+        )
+        private = await eventually(both_private, description="both private receipts land")
+    finally:
+        try:
+            await client.disconnect()
+        finally:
+            await pg.close_pool()
+
+    # the copy was served, by the fetch and in the listing
+    assert got.found is True and secret in got.content
+    assert [r.source_uri for r in listed.rows] == [copy.public_uri]
+    assert private == sorted(
+        [
+            (ids["get"], "source_copy", copy.mirror, copy.uri, copy.source, ""),
+            (ids["list"], "list_entry", copy.mirror, copy.uri, copy.source, ""),
+        ]
+    )
+    assert stored("loom.read_receipts") == []
+
+
+def _consumers(ch: Any, namespace: str, org: str = ORG) -> dict[str, list[str]]:
+    """The consumer of each of the namespace's receipts, by the item it names."""
+    rows = ch.query(
+        "SELECT item_key, consumer FROM loom.read_receipts"
+        " WHERE org = {org:String} AND namespace = {ns:String} ORDER BY ts, consumer",
+        parameters={"org": org, "ns": namespace},
+    ).result_rows
+    by_item: dict[str, list[str]] = {}
+    for item_key, consumer in rows:
+        by_item.setdefault(str(item_key), []).append(str(consumer))
+    return by_item
+
+
+async def test_a_dashboard_read_keeps_its_receipt_and_names_its_consumer(
+    control_plane_url: str, ch_client: Any, mint_test_token: Any
+) -> None:
+    from loom import Agent
+
+    ns, looked, served = _ns("look"), _request_id("look"), _request_id("served")
+    subject = f"frank-{uuid.uuid4().hex[:6]}"
+    token = mint_test_token(org=ORG, namespaces=[ns], roles=["writer"], subject=subject)
+    async with Agent(
+        org=ORG, namespace=ns, agent="w", base_url=control_plane_url, api_key=token
+    ) as a:
+        await a.memory.set("backup_window", FIRST, memory_type="semantic")
+        # the dashboard names itself on every op it sends
+        await _read(
+            a, "memory.get", request_id=looked, memory_key="backup_window", consumer="loom-ui"
+        )
+        got = await _read(a, "memory.get", request_id=served, memory_key="backup_window")
+    assert got["version"] > 0
+
+    async def both() -> list[dict[str, Any]]:
+        rows = _receipts(ch_client, ns)
+        return rows if {looked, served} <= {r["request_id"] for r in rows} else []
+
+    rows = await eventually(both, description="the look and the served read are receipted")
+    by_request = {r["request_id"]: r for r in rows}
+    assert set(by_request) == {looked, served}
+    assert by_request[served] == {
+        "kind": "memory",
+        "namespace": ns,
+        "item_key": "backup_window",
+        "version": got["version"],
+        "content_sha256": got["content_sha256"],
+        "doc_version": 0,
+        "chunk_idx": -1,
+        "operation": "memory.get",
+        "request_id": served,
+        "run_id": "-",
+        "actor": subject,
+        "token_id": _token_id(token),
+        "agent": "w",
+        "user_id": "-",
+        "session_id": "-",
+        "consumer": "",
+    }
+    # the look is receipted as the served read is, under its own request and consumer
+    assert by_request[looked] == {**by_request[served], "request_id": looked, "consumer": "loom-ui"}
+
+    from server.memory.store import receipt_reads
+
+    # a count of served reads takes the one and leaves the look out
+    [(counted,)] = ch_client.query(
+        "SELECT groupArray(request_id) FROM loom.read_receipts"
+        f" WHERE org = {{org:String}} AND namespace = {{ns:String}} AND {receipt_reads.SERVED}",
+        parameters={"org": ORG, "ns": ns, **receipt_reads.served_params()},
+    ).result_rows
+    assert list(counted) == [served]
+
+
+async def test_two_hundred_concurrent_reads_store_each_requests_own_consumer(
+    control_plane_url: str, ch_client: Any
+) -> None:
+    """The sender carries the rows of many requests in one insert: each row keeps the
+    consumer of the request that read it."""
+    from loom import Agent
+
+    ns, reads = _ns("many"), 200
+    entries = [
+        # unrelated text for each key, so no write is folded into another
+        {"memory_key": f"k{i}", "value": f"{uuid.uuid4().hex} {i}", "memory_type": "semantic"}
+        for i in range(reads)
+    ]
+    async with Agent(org=ORG, namespace=ns, agent="w", base_url=control_plane_url) as a:
+        await _read(a, "memory.bulk_set", entries=entries)
+
+        async def stored() -> bool:
+            listed = await _read(
+                a, "memory.bulk_get", memory_keys=[e["memory_key"] for e in entries]
+            )
+            return len(listed["results"]) == reads
+
+        await eventually(stored, description="every key is readable")
+        answers = await asyncio.gather(
+            *(
+                _read(a, "memory.get", memory_key=f"k{i}", consumer=f"client-{i}")
+                for i in range(reads)
+            )
+        )
+    assert all(answer["found"] for answer in answers)
+
+    def named() -> dict[str, list[str]]:
+        # the setup's bulk read named no consumer; each key's own read named one
+        return {
+            key: [c for c in consumers if c] for key, consumers in _consumers(ch_client, ns).items()
+        }
+
+    async def every_read() -> dict[str, list[str]]:
+        by_item = named()
+        return by_item if sum(len(c) for c in by_item.values()) >= reads else {}
+
+    by_item = await eventually(every_read, max_wait=30.0, description="every read is receipted")
+    assert by_item == {f"k{i}": [f"client-{i}"] for i in range(reads)}
+
+
+async def test_a_row_written_without_the_column_reads_as_no_consumer(ch_client: Any) -> None:
+    """A build one release behind inserts a receipt without `consumer`: the row reads as
+    naming none, and a count of served reads takes it."""
+    from server.memory.domain.read_receipts import MEMORY, Item, Noted
+    from server.memory.store import read_receipts as store
+    from server.memory.store import receipt_reads
+
+    org, ns = unique_org("read-receipts-older"), _ns("older")
+    reader = store.Reader(org=org, operation="memory.get", request_id="older", actor="svc")
+    [row] = store.build_rows(reader, [(Item(MEMORY, ns, "k", 3), Noted(3))])
+    older = {column: value for column, value in row.items() if column != "consumer"}
+    looked = {**row, "request_id": "looked", "consumer": "loom-ui"}
+    ch_client.insert(store.TABLE, [list(older.values())], column_names=list(older))
+    # the filter is shown to leave a look out of the same count
+    ch_client.insert(store.TABLE, [list(looked.values())], column_names=list(looked))
+
+    where = "org = {org:String} AND namespace = {ns:String}"
+    stored = ch_client.query(
+        f"SELECT request_id, consumer FROM {store.TABLE} WHERE {where} ORDER BY request_id",
+        parameters={"org": org, "ns": ns},
+    ).result_rows
+    assert [tuple(r) for r in stored] == [("looked", "loom-ui"), ("older", "")]
+    [(served,)] = ch_client.query(
+        f"SELECT groupArray(request_id) FROM {store.TABLE}"
+        f" WHERE {where} AND {receipt_reads.SERVED}",
+        parameters={"org": org, "ns": ns, **receipt_reads.served_params()},
+    ).result_rows
+    assert list(served) == ["older"]
+
+
 @pytest.fixture
 async def admin(control_plane_url: str, mint_test_token: Any) -> Any:
-    """The org's admin, who runs erasures (a saga's synchronous mutations outlast the
-    SDK's default timeout)."""
+    """The org's admin, who runs erasures. It sets no timeout, so the erasure ops read for
+    the time the server declares for them, which under the Postgres storage authority
+    outlasts the SDK's default."""
     from loom import Agent
 
     token = mint_test_token(org=ORG, namespaces=["*"], roles=["org_admin", "admin", "writer"])
@@ -702,7 +1027,6 @@ async def admin(control_plane_url: str, mint_test_token: Any) -> Any:
         namespace=_ns("adm"),
         agent="platform-admin",
         base_url=control_plane_url,
-        timeout_s=60.0,
         api_key=token,
     ) as a:
         yield a

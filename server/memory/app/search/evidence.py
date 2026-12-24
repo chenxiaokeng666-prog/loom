@@ -1,4 +1,4 @@
-"""Evidence-row synthesis, namespace-scope merge, chunk dedup, and the
+"""Evidence-row synthesis, namespace-scope merge, chunk dedup, the hint cap, and the
 similarity floor for memory.search."""
 
 from __future__ import annotations
@@ -8,6 +8,8 @@ from typing import Any
 
 from server.memory.api.models_search import MemorySearchInput, _MemorySearchHit
 from server.memory.app.search.scoring import _score_explanation
+from server.memory.domain.memory_stage import may_be_undecided
+from server.memory.domain.transcript_rows import is_hint_key
 
 log = logging.getLogger(__name__)
 
@@ -205,7 +207,7 @@ def _decorate_hits(
         )
 
 
-def _dedup_redundant_chunks(hits: list[Any]) -> list[Any]:
+def _dedup_redundant_chunks(hits: list[Any], *, settled_only: bool = False) -> list[Any]:
     """Drop a chunk whose passage is near-duplicate of a higher-ranked item.
 
     Greedy, rank-ordered, LLM- and embedding-free (token-set containment /
@@ -217,6 +219,9 @@ def _dedup_redundant_chunks(hits: list[Any]) -> list[Any]:
     alpha-only (digits stripped), so "score 124" and "score 132" tokenize
     identically — fact-vs-fact dedup would collapse two distinct numeric
     values into one (the de-atomization trap).
+
+    With `settled_only` the caller drops the undecided facts later, so one that may be
+    undecided drops no chunk.
     """
     from server.memory.domain.passage_trim import (
         _content_token_set,
@@ -237,7 +242,12 @@ def _dedup_redundant_chunks(hits: list[Any]) -> list[Any]:
             if any(token_set_is_near_duplicate(cand_set, k) for k in kept_sets):
                 continue
         out.append(h)
-        if excerpt:
+        # a hint note holds several claims: its words drop no chunk
+        if (
+            excerpt
+            and not is_hint_key(getattr(h, "memory_key", ""))
+            and not (settled_only and may_be_undecided(h))
+        ):
             kept_sets.append(cand_set)
     return out
 
@@ -254,6 +264,31 @@ def _floor_exempt(h: Any) -> bool:
     # identifier lift) is not semantic noise however low its cosine — the floor is a
     # statement about cosine.
     return bool(comps.get("compound_match")) or float(comps.get("identifier_match") or 0.0) >= 1.0
+
+
+def keep_one_hint(hits: list[Any], actual_work: dict[str, Any]) -> list[Any]:
+    """The hits with one of the vector legs' session hint notes (`hint:<session>`), the
+    closest (rank breaks a tie), counting the others in `quality_dropped.hint`. A hint
+    with `source="anchor"` is never capped."""
+    hints = [
+        h
+        for h in hits
+        if str(getattr(h, "source", "fact") or "fact") == "fact"
+        and is_hint_key(getattr(h, "memory_key", ""))
+    ]
+    if len(hints) < 2:
+        return hits
+    best = max(
+        hints,
+        key=lambda h: (
+            float(getattr(h, "similarity", 0.0) or 0.0),
+            float(getattr(h, "rank_score", 0.0) or 0.0),
+        ),
+    )
+    dropped = actual_work.setdefault("quality_dropped", {})
+    dropped["hint"] = dropped.get("hint", 0) + len(hints) - 1
+    gone = {id(h) for h in hints if h is not best}
+    return [h for h in hits if id(h) not in gone]
 
 
 def _apply_min_similarity_floor(

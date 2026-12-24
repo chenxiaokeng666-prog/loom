@@ -193,7 +193,10 @@ def test_the_grant_read_folds_every_spelling_of_the_subject(
     monkeypatch.setattr(ch, "query_one", _recording)
     asyncio.run(grant_cache.grant_map(ORG, "Alice@X.io"))
     ((sql, params),) = seen
-    assert "loom.namespaces" in sql and "LIMIT" not in sql, "every spelling, none cut off"
+    assert "loom.namespaces" in sql, "every spelling of the registry"
+    assert sql.count("LIMIT") == 1 and "LIMIT {aliases:UInt32}" in sql, (
+        "every account spelling, none cut off; only the verified aliases read is bounded"
+    )
     assert "released_aliases" in sql, (
         "released accounts tie too (tests/integration/test_grant_cache_spellings.py)"
     )
@@ -231,6 +234,17 @@ def test_a_failed_grant_read_serves_the_last_answer_then_refuses(
     monkeypatch.setattr(settings, "jwt_revocation_max_stale_seconds", 0.0)
     with pytest.raises(BackendUnavailableError):
         asyncio.run(grant_cache.grant_map(ORG, "alice"))
+
+
+def test_past_its_cap_the_least_recently_read_subject_reads_again(
+    ch: _CH, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(grant_cache._entries, "_maxsize", 2)
+    for subject in ("alice", "bob", "alice", "carol", "alice", "carol"):
+        asyncio.run(grant_cache.grant_map(ORG, subject))
+    assert ch.grant_reads == 3
+    asyncio.run(grant_cache.grant_map(ORG, "bob"))
+    assert ch.grant_reads == 4
 
 
 def test_concurrent_misses_read_the_grants_once(ch: _CH) -> None:
@@ -311,11 +325,13 @@ def test_a_scoped_token_lists_a_capped_claim_while_its_grant_is_live(ch: _CH) ->
 def test_a_subject_revocation_is_read_from_clickhouse(ch: _CH) -> None:
     now = int(datetime.now(UTC).timestamp())
     ch.revoked["alice"] = {"jti": "alice", "issued_before": now}
-    assert asyncio.run(rev.subjects_revoked(["alice"], issued_at=now - 10))
-    assert not asyncio.run(rev.subjects_revoked(["alice"], issued_at=now + 10))
+    assert asyncio.run(rev.subjects_revoked(["alice"], issued_at=now - 10, org=""))
+    assert not asyncio.run(rev.subjects_revoked(["alice"], issued_at=now + 10, org=""))
     ch.revoked["alice"] = {"jti": "alice", "issued_before": None}
-    assert asyncio.run(rev.subjects_revoked(["alice"], issued_at=now + 10)), "revoked outright"
-    assert not asyncio.run(rev.subjects_revoked(["bob"], issued_at=now))
+    assert asyncio.run(rev.subjects_revoked(["alice"], issued_at=now + 10, org="")), (
+        "revoked outright"
+    )
+    assert not asyncio.run(rev.subjects_revoked(["bob"], issued_at=now, org=""))
 
 
 def test_the_mint_time_revocation_read_is_sequentially_consistent(
@@ -332,7 +348,7 @@ def test_the_mint_time_revocation_read_is_sequentially_consistent(
         return await read(sql, params)
 
     monkeypatch.setattr(ch, "query_all", _recording)
-    asyncio.run(rev.subjects_revoked(["alice"], issued_at=0))
+    asyncio.run(rev.subjects_revoked(["alice"], issued_at=0, org=""))
     assert consistent == [True]
 
 
@@ -347,9 +363,9 @@ def test_several_subjects_are_checked_for_a_revocation_in_one_read(ch: _CH) -> N
     ch.query_all = _counting  # type: ignore[method-assign]
     now = int(datetime.now(UTC).timestamp())
     ch.revoked["bob"] = {"jti": "bob", "issued_before": None}
-    assert asyncio.run(rev.subjects_revoked(["u-bob", "bob", "u-bob"], issued_at=now))
-    assert not asyncio.run(rev.subjects_revoked(["u-bob"], issued_at=now))
-    assert not asyncio.run(rev.subjects_revoked([], issued_at=now))
+    assert asyncio.run(rev.subjects_revoked(["u-bob", "bob", "u-bob"], issued_at=now, org=""))
+    assert not asyncio.run(rev.subjects_revoked(["u-bob"], issued_at=now, org=""))
+    assert not asyncio.run(rev.subjects_revoked([], issued_at=now, org=""))
     # Each subject's own row and the operator cutoff and SCIM revocation beside it.
     cut, scim = rev.CUTOFF_PREFIX, rev.SCIM_PREFIX
     assert reads == [

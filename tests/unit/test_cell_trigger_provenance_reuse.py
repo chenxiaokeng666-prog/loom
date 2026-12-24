@@ -12,28 +12,29 @@ from types import SimpleNamespace
 import pytest
 
 from server.observability.audit import row_matches_hash
+from tests.unit.memory_rows import CONTENT_KEY, sealed
 from tests.unit.test_cell_trigger_ci_creator import keeper_config_case as keeper_config_case
 from tests.unit.test_cell_trigger_ci_creator import protocol_reader as protocol_reader
 
 # Frozen independently from the specified typed rows and length-prefixed chain format.
 FROZEN_CHAINS = {
     "delivery1": [
-        "51bd6e8908f2494690b42922fa9febb90c54795fbfbb0a6fc54985f2b932c31d",
-        "51bd6e8908f2494690b42922fa9febb90c54795fbfbb0a6fc54985f2b932c31d",
-        "54be88fc192eff14e61baa778cf1df9bc1139e8263262e70d42983e5469d6239",
-        "fcf23a1ee95f236c09e2e3fd10ef8ffa8ead9d86dc9203fe8db39cb399fbbbf2",
+        "6d063a2cb08346eaf3dc210ecb39ed430ca3dc7a62c3b6f03f5380d4acdf7464",
+        "6d063a2cb08346eaf3dc210ecb39ed430ca3dc7a62c3b6f03f5380d4acdf7464",
+        "2cdc27e4ab5924110655be746919ec22d72501127a9ddc2708c4bed7d2186329",
+        "c2218e99e4f6987e09d38f298ced4b0134a7f58ee267951ed02a0ee8fca04339",
     ],
     "delivery2": [
-        "f73f3b3be6c5fd24463ed9502e31df23c58c3064b51dc0aa4299cd27bebc1027",
-        "f73f3b3be6c5fd24463ed9502e31df23c58c3064b51dc0aa4299cd27bebc1027",
-        "da18067ae8443825622dda7ed41c789c9414441cbdd58d8a6f1a38884caf3927",
-        "e0907c09e6ad430fd278bb28a77d3431ca2ffccd043c76f73f63e0993d237313",
+        "08b93950135680d65f7e666fec854663d9e65bfa8f45d2e588dfd3f43aa97616",
+        "08b93950135680d65f7e666fec854663d9e65bfa8f45d2e588dfd3f43aa97616",
+        "054c150e49c49283ec8d7f93f337c9914a354699966ba6d6e5d0bd159ad365ef",
+        "9a9e9f54a50db6f1c8f933a8ab30478167e8f622a8b8e8de644b30c0816aa190",
     ],
     "api": [
         "78a3c6e80c1664b376cdf33619b47146c51d2b1740b2b69349446d937e45f45c",
         "78a3c6e80c1664b376cdf33619b47146c51d2b1740b2b69349446d937e45f45c",
-        "e8d048f64d6f860160e0f1c92b578dc6ebffcd4d96b8720265650339d8b17d9b",
-        "fcf23a1ee95f236c09e2e3fd10ef8ffa8ead9d86dc9203fe8db39cb399fbbbf2",
+        "6f5cc7bc67307794b7d83497001ab00d1fbb33da4e92113bb287bb27608ca658",
+        "c2218e99e4f6987e09d38f298ced4b0134a7f58ee267951ed02a0ee8fca04339",
     ],
 }
 
@@ -67,6 +68,8 @@ def _row_and_audit(specification, index, api):
         content_sha256=content,
         actor="process:benchmark",
         source_class="asserted",
+        capture_origin="",
+        capture_sha256="",
     )
     subject = json.dumps(
         dict(
@@ -104,7 +107,7 @@ def _row_and_audit(specification, index, api):
 
 
 def _case(native, count, api):
-    specification = native.protocol()
+    specification = native.codec_contract().p
     context = dict(
         org="proof-org",
         namespace="proof-ns",
@@ -116,7 +119,7 @@ def _case(native, count, api):
     items, stored, memories, audits, expected = [], [], [], [], []
     for index in range(count):
         row, audit = _row_and_audit(specification, index, api)
-        assert set(row) == set(specification["memory_fields"]) and len(row) == 62
+        assert set(row) == set(specification["memory_fields"]) and len(row) == 73
         item = dict(
             kind="api" if api else "delivery",
             key=row["memory_key"],
@@ -144,8 +147,9 @@ def _case(native, count, api):
             c_seq=index + 1,
             r_seq=index + 1,
             r_request_id=audit["request_id"],
-            head=json.dumps(sparse),
-            revision=json.dumps(sparse),
+            content_key=CONTENT_KEY,
+            head=json.dumps(sealed(sparse)),
+            revision=json.dumps(sealed(sparse)),
             audit=json.dumps(audit),
             targets=None if api else 0,
             attempts=None if api else 0,
@@ -165,7 +169,10 @@ def _case(native, count, api):
                 intended,
                 deepcopy(intended),
                 dict(row=comparable, audit=deepcopy(audit), seq=index + 1),
-                dict(head=sorted(sparse), revision=sorted(sparse)),
+                dict(
+                    head=sorted(json.loads(record["head"])),
+                    revision=sorted(json.loads(record["revision"])),
+                ),
             )
         )
         items.append(item)
@@ -183,14 +190,18 @@ async def _exercise(native, monkeypatch, count, api, fault=""):
         items[0]["row"][key] = value
     elif fault in {"pg_value", "pg_revision", "pg_origin"}:
         key = "revision" if fault == "pg_revision" else "head"
-        changed = json.loads(stored[0][key])
+        from server.memory.domain.sealed_memory import open_row
+
+        changed = open_row(json.loads(stored[0][key]), CONTENT_KEY)
         field, value = {
             "pg_value": ("value", '"changed"'),
             "pg_revision": ("version", 999),
             "pg_origin": ("org", "foreign"),
         }[fault]
         changed[field] = value
-        stored[0][key] = json.dumps(changed)
+        stored[0][key] = json.dumps(sealed(changed))
+    elif fault == "pg_missing_key":
+        stored[0]["content_key"] = None
     elif fault == "pg_typed_version":
         stored[0]["c_version"] = 999
     elif fault == "audit_stamp":
@@ -237,6 +248,7 @@ async def _exercise(native, monkeypatch, count, api, fault=""):
     calls = []
 
     async def fetch(sql, org, namespace, identifiers, limit):
+        assert "AS content_key" in sql
         assert sql == native.pg_page_sql() and (org, namespace) == ("proof-org", "proof-ns")
         assert list(map(str, identifiers)) == [item["memory_id"] for item in items]
         assert limit == count + 1
@@ -330,6 +342,7 @@ async def test_provenance_reuses_only_the_checked_delivery_normalization(
         "pg_revision",
         "pg_origin",
         "pg_typed_version",
+        "pg_missing_key",
         "audit_stamp",
         "native_hash",
         "ch_value",

@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { Badge } from "@clickhouse/click-ui/Badge";
 import { Button } from "@clickhouse/click-ui/Button";
 import { TextField } from "@clickhouse/click-ui/TextField";
@@ -8,6 +8,7 @@ import { toast } from "../components/Toast";
 import { Alert } from "../components/ui/Alert";
 import { ChoiceGroup } from "../components/ui/ChoiceGroup";
 import { ModalFooter } from "../components/ui/Modal";
+import { PathSteps } from "../components/ui/PathSteps";
 import { Unavailable } from "../components/ui/Unavailable";
 import {
   BATCH_OPEN,
@@ -15,7 +16,6 @@ import {
   capBatch,
   existingSources,
   foldersNotRead,
-  inTurn,
   type KeptFields,
   MAX_BATCH_BYTES,
   MAX_BATCH_FILES,
@@ -27,6 +27,8 @@ import {
   runBatch,
 } from "../lib/batchIngest";
 import { invalidateSharedCollections } from "../lib/collectionPlaces";
+import { newCollectionReaders } from "../lib/collections";
+import { inTurn } from "../lib/inTurn";
 import { errorLine } from "../lib/errorWords";
 import { tagsFrom } from "../lib/fileIngest";
 import { formatBytesShort } from "../lib/format";
@@ -41,6 +43,7 @@ import {
   MAX_FOLDERS,
   placeFolders,
 } from "../lib/folderUpload";
+import { FailedJob } from "./FailedJob";
 import { AllowPartial } from "./FileIngest";
 import { useFolderPlan } from "./useFolderPlan";
 
@@ -59,6 +62,7 @@ const BADGE: Record<BatchRow["state"], { text: string; state: "success" | "dange
     done: { text: "Done", state: "success" },
     partial: { text: "Partly added", state: "warning" },
     failed: { text: "Failed", state: "danger" },
+    suite_held: { text: "Held by a suite", state: "warning" },
     skipped: { text: "Skipped", state: "neutral" },
     not_sent: { text: "Not sent", state: "neutral" },
     next: { text: "Next upload", state: "neutral" },
@@ -72,6 +76,7 @@ export function batchSummary(rows: BatchRow[]): string {
     [n(["done", "partial"]), "added"],
     [n(["goes_on", "working"]), "still processing"],
     [n(["failed"]), "failed"],
+    [n(["suite_held"]), "held by a suite"],
     [n(["skipped"]), "skipped"],
     [n(["not_sent", "next", "waiting", "sending"]), "not sent"],
   ] as const;
@@ -87,8 +92,9 @@ export function progressLine(rows: BatchRow[]): string {
   const n = (s: BatchRow["state"][]) => counted.filter((r) => s.includes(r.state)).length;
   const sent = n(["done", "partial", "working", "goes_on"]);
   const failed = n(["failed"]);
+  const suiteHeld = n(["suite_held"]);
   const notSent = n(["not_sent"]);
-  return `${sent} of ${counted.length} sent${failed ? ` · ${failed} failed` : ""}${notSent ? ` · ${notSent} not sent` : ""}`;
+  return `${sent} of ${counted.length} sent${failed ? ` · ${failed} failed` : ""}${suiteHeld ? ` · ${suiteHeld} held by a suite` : ""}${notSent ? ` · ${notSent} not sent` : ""}`;
 }
 
 type Choice = "replace" | "skip";
@@ -132,6 +138,12 @@ const FileRow = memo(function FileRow({ row, place, choice }: { row: BatchRow; p
           ? `Already in ${place}: ${choice === "skip" ? "skipped" : "replaced"}`
           : row.line}
       </span>
+      {/* Retry failed sends the file again; the id retries its job later, from its stored upload. */}
+      {row.state === "failed" && row.failedJob && (
+        <div className="w-full">
+          <FailedJob ingestionId={row.failedJob} namespace={row.target.namespace} />
+        </div>
+      )}
     </li>
   );
 });
@@ -141,12 +153,16 @@ const PREVIEW_LINES = 10;
 
 /** One folder's line in the preview: its path by collection names, its files, and whether
  *  its collection is there already. */
-function previewLine(p: FolderPlan, label: (path: string) => string): string {
+function previewLine(p: FolderPlan, label: (path: string) => string): ReactNode {
   const parts = p.path.split("/");
-  const path = parts.map((_, i) => label(parts.slice(0, i + 1).join("/"))).join(" › ");
   const files = p.files ? ` · ${p.files} file${p.files === 1 ? "" : "s"}` : "";
   const there = p.existing ? (p.files ? " · exists — files added to it" : " · exists") : "";
-  return `${path}${files}${there}`;
+  return (
+    <>
+      <PathSteps steps={parts.map((_, i) => label(parts.slice(0, i + 1).join("/")))} />
+      {`${files}${there}`}
+    </>
+  );
 }
 
 /** What a folder upload will make: each folder, nested, with its files, and whether its
@@ -569,7 +585,9 @@ export function BatchUpload({
     const sent = new Set(begin.filter((r) => r.state === "waiting").map((r) => r.id));
     const sentSkipped = end.some((r) => r.state === "skipped" && sent.has(r.id));
     if (sentSkipped || end.some((r) => r.state === "done" || r.state === "partial")) onAdded();
-    toast(batchSummary(end), end.some((r) => r.state === "failed") || c.signal.aborted ? "info" : "ok");
+    // A file that failed or that a suite holds was not added: the summary is no plain success.
+    const notAdded = end.some((r) => r.state === "failed" || r.state === "suite_held");
+    toast(batchSummary(end), notAdded || c.signal.aborted ? "info" : "ok");
     // The next thing to do: send the failed ones again, or finish.
     requestAnimationFrame(() => (end.some((r) => r.state === "failed") ? retryRef : doneRef).current?.focus());
   };
@@ -675,8 +693,7 @@ export function BatchUpload({
           options={[
             {
               value: "collections",
-              // As New collection says it: people take one to sit in the namespace shown.
-              hint: `A top-level collection belongs to the org${tree?.shown ? "" : `, not to ${place}`}: only the members you add read it.`,
+              hint: newCollectionReaders(false, tree?.shown ? "" : place),
               label:
                 topPlans.length !== 1
                   ? "Make each dropped folder a top-level collection, its folders inside it"

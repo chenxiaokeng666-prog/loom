@@ -19,6 +19,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from server.core import cell, cell_triggers, pg
+from server.core.background import retrieve_task
 from server.core.cell import ATTACH_LOCK_KEY
 from server.core.cell_ch import Refusal, Refused
 
@@ -130,7 +131,7 @@ async def supervise[T](conn: Any, work: Coroutine[Any, Any, T], *, end: float) -
             pass
         if not task.done():
             task.cancel()
-        task.add_done_callback(pg.retrieve_task)
+        task.add_done_callback(retrieve_task)
         try:
             await asyncio.wait({task}, timeout=max(0.0, end - time.monotonic()))
         except BaseException:  # noqa: BLE001 — repeated cancellation preserves the first failure.
@@ -635,7 +636,7 @@ _TIMED_OUT = frozenset({"55P03", "57014"})
 async def commit_enforced(
     owner: Owner,
     confirm_lock: Callable[[], Any],
-    ready: Callable[[], Awaitable[list[str]]],
+    ready: Callable[[], Awaitable[list[Refusal]]],
     wait: Wait,
     log: Callable[[str], None],
     mark: Callable[[str], None],
@@ -647,8 +648,8 @@ async def commit_enforced(
     with wait.counting():
         while True:
             await confirm_lock()
-            booting = await ready()
-            if not booting:
+            waited = await ready()
+            if not waited:
                 done = await _mode_try(
                     owner, wait.bound_ms(_MODE_LOCK_MS), mark, expected_cell, expected_fp
                 )
@@ -656,13 +657,8 @@ async def commit_enforced(
                     return
                 log("the mode's lock is busy; retrying")
             if not await wait.pause():
-                if booting:
-                    raise Refused(
-                        [
-                            Refusal(f"process {p}", "still booting at the end of --wait")
-                            for p in booting
-                        ]
-                    )
+                if waited:
+                    raise Refused(waited)
                 raise Refused(
                     [
                         Refusal(

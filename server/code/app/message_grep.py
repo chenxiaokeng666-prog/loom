@@ -38,9 +38,10 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from server.code.app.ttl_cache import TtlCache
+from server.code.domain.search_scope import check_regex
 from server.core.caller_regex import compile_caller_regex
 from server.core.errors import ValidationError
+from server.core.ttl_cache import TtlCache
 from server.settings import settings
 
 # Chunk-level pre-filter: a raising or logging statement carries one of these.
@@ -445,7 +446,7 @@ def verdict_for(best: Statement | None) -> str:
 # ---------------------------------------------------------------- error codes
 
 _ERROR_CODES_CACHE: TtlCache[tuple[str, str], dict[int, str]] = TtlCache(
-    lambda: settings.code_message_grep_error_codes_ttl_s
+    lambda: settings.code_message_grep_error_codes_ttl_s, name="code.error_codes"
 )
 
 
@@ -505,6 +506,19 @@ def compile_fallback(pattern: str, *, case_sensitive: bool = True) -> Any:
         return compile_caller_regex(pattern, case_sensitive=case_sensitive)
     except ValidationError:
         return None
+
+
+def reads_as_regex(pattern: str, *, case_sensitive: bool = True) -> bool:
+    """Whether `compile_fallback` would compile the pattern, from the kept verdict
+    (`check_regex`): for a read that searches no line with the program, as the files mode
+    a presence call runs once for each namespace."""
+    if not regex_shaped(pattern):
+        return False
+    try:
+        check_regex(pattern, case_sensitive)
+    except ValidationError:
+        return False
+    return True
 
 
 REGEX_FALLBACK_NOTE = "pattern read as a regex; pass regex=true to make this explicit"

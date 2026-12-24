@@ -7,10 +7,15 @@ cycle.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
+
+from server.core.label_scope import LabelScope
+
+if TYPE_CHECKING:
+    from clickhouse_connect.driver.external import ExternalData
 
 # The agent of a promoted row's embedding: shared rows are not agent-scoped.
 SHARED_AGENT = "_shared"
@@ -24,7 +29,34 @@ class _CHClient(Protocol):
         self,
         sql: str,
         params: dict[str, Any] | None = ...,
+        *,
+        external_data: ExternalData | None = ...,
     ) -> list[dict[str, Any]]: ...
+
+
+class OverlayTables(NamedTuple):
+    """An overlay's documents as the gap leg sends them, external tables in the request's
+    body (`server.memory.app.retrieval.gap_leg.overlay`): each document's columns but its
+    vectors as one JSONEachRow line numbered `i`, and its value and key vectors as
+    RowBinary rows of that number."""
+
+    rows: bytes
+    vectors: bytes
+    keys: bytes
+
+
+@dataclass(frozen=True)
+class Overlay:
+    """A namespace's revisions ClickHouse may not hold yet, as a search under the Postgres
+    authority scores them (`server.memory.app.search.overlay`): the search documents the
+    publication lanes will send, scored beside the fact leg and encoded once for every leg
+    of the pass (`tables`), and for each key, (agent, user_id, session_id, memory_key) as
+    `rows.key_in_namespace` reads it, the version through which the fact leg's rows of the
+    key are replaced. Built by `gap_leg.overlay`, which encodes `tables` from `documents`."""
+
+    documents: tuple[dict[str, Any], ...]
+    replaced: Mapping[tuple[str, str, str, str], int]
+    tables: OverlayTables
 
 
 @dataclass(frozen=True)
@@ -41,6 +73,8 @@ class SearchQuery:
     query_vec: list[float]
     top_k: int
     memory_type: str | None = None
+    # Internal, never on the wire: rows of any of these types, when `memory_type` is unset.
+    memory_types: tuple[str, ...] = ()
     user_id: str | None = None
     run_id: str | None = None
     # Read scope (server/identity/domain/read_scope.py): when set, only rows written
@@ -50,6 +84,9 @@ class SearchQuery:
     # Empty = no restriction. Combines with session_id (AND).
     session_ids: list[str] = field(default_factory=list)
     entity_filter: list[str] = field(default_factory=list)
+    # `entity_filter` by entity: the names of one cluster in the namespace's identity are
+    # one group. Empty = each name is its own group.
+    entity_groups: list[list[str]] = field(default_factory=list)
     # Category hard-filter. When set, the SQL adds a
     # WHERE clause restricting hits to memory_keys present in
     # loom.memory_categories for this category. Empty = no filter.
@@ -59,6 +96,17 @@ class SearchQuery:
     # cross-namespace fan-out, so multi-workspace search honors the
     # filter uniformly across every namespace the search reads.
     tags: list[str] = field(default_factory=list)
+    # Under a hard `tags` filter, a row must carry every one of them, not any one.
+    tags_every: bool = False
+    # Rows carrying any of these tags are not eligible, whatever `tags_soft` says.
+    exclude_tags: list[str] = field(default_factory=list)
+    # Internal, never on the wire: the `repo:` tags of the request's checkout, or of the
+    # capture that looks for what is stored. Rows tagged only with other repositories are
+    # not eligible. Empty = every repository's rows.
+    repo_tags: tuple[str, ...] = ()
+    # Internal, never on the wire: which private notes are eligible
+    # (`record_kinds.private_where`). None = every row.
+    private_tag: str | None = None
     # Soft-metadata ranking. When *_soft is set, the corresponding filter
     # (tags / category) is dropped from WHERE and instead contributes an
     # additive rank boost (scaled by *_boost), so relevant rows keep surfacing
@@ -77,6 +125,15 @@ class SearchQuery:
     # A `status='proposed'` row (a fact on trial) is served
     # only to a read that asks.
     include_proposed: bool = False
+    # Narrow the legs to rows whose search copy carries a live attestation, a process's
+    # included: a superset of the rows `reviewed_only` serves, which its check decides.
+    reviewed_only: bool = False
+    # Narrow the fact leg to a superset of the rows dated inside [since, until] (naive UTC,
+    # each bound inclusive, None = open), by the search copy's `valid_at`, else its
+    # `created_at` for `since` alone. Other legs take no window: the search's date check
+    # decides on each row's head (`date_window`).
+    since: datetime | None = None
+    until: datetime | None = None
     category_soft: bool = False
     category_boost: float = 0.3
     confidence_weight: float = 0.1
@@ -102,7 +159,7 @@ class SearchQuery:
     lexical_compounds: tuple[str, ...] = ()
     # Decayed-reinforcement boost: weight * log1p(reinforcement_count-1) *
     # exp(-days_since_last_reinforced / half_life), capped. 0 disables. Makes
-    # recall + positive-outcome signals feed ranking, and fade over time.
+    # reported use and evidence feed ranking, and fade over time.
     reinforcement_weight: float = 0.0
     # Rank-relative recency over the fused pool on a
     # recency-intent query; 0.0 = off.
@@ -182,23 +239,19 @@ class SearchQuery:
     # names {"asserted","observed","imported","external"} stops an LLM-derived
     # or extracted row from being boosted like something the user said.
     source_class_boost_eligible: list[str] | None = None
-    # Bi-temporal as-of filter. When set, the SQL drops rows whose
-    # coalesce(valid_at, temporal_anchor, created_at) > as_of (valid_time) or
-    # that were written after / retired before as_of (knowledge_time). One
-    # definition for every leg: server/memory/domain/temporal_sql.py.
-    # `valid_at` is denormalized onto memory_embeddings
-    # so this filter applies in the same WHERE pass as
-    # the identity / scope filters — no hot-path join.
-    as_of: datetime | None = None
-    # Which time axis `as_of` replays. "valid_time" (default):
-    # what was TRUE as of then — coalesce(valid_at, created_at) <= as_of.
-    # "knowledge_time": what loom KNEW as of then — created_at <= as_of AND not
-    # yet retired (invalid_at) or deleted (tombstoned_at) by as_of; a row
-    # superseded AFTER the anchor was still believed then and comes back.
-    # Ignores valid_at: a fact backdated to an earlier valid_at is still
-    # excluded until the write that recorded it. Use it for "what did we know
-    # at T" correctness replay.
-    as_of_basis: str = "valid_time"
+    # A search at another time: the statement that selects `(agent, user_id, session_id,
+    # memory_key, content hash)` of each key's head at the record bound, and its
+    # parameters. When set, the fact leg ranks only the stored vectors that statement
+    # names, in place of its live-state tests and its filters. None = today's rows.
+    as_of_set: tuple[str, dict[str, Any]] | None = None
+    # Under the Postgres authority, the namespace's revisions ClickHouse may not hold yet,
+    # scored beside the fact leg (`Overlay`). None = the fact leg reads ClickHouse alone.
+    overlay: Overlay | None = None
+    # What the request may read of the namespace (`label_scope.scope`), loaded once where the
+    # search starts (`retrieval.label.labelled`); every leg renders its namespace condition
+    # from it. None = not loaded yet: `labelled` fills it, and a leg refuses it while a
+    # loader is installed (unit tests and the CLI read the plain filter).
+    label: LabelScope | None = None
     # Recency-intent boost. When the query is asking about
     # CURRENT state ("what is my latest X", "where do I work now",
     # "what is my most recent Y"), bias the rank_score toward rows
@@ -212,6 +265,19 @@ class SearchQuery:
     # questions ("which event happened first, X or Y"). Stronger than
     # recency_intent — the date is the answer, not a tiebreak.
     chronological_intent: str = ""
+
+    def entity_groups_lower(self) -> list[list[str]]:
+        """`entity_groups`, else each name of `entity_filter` alone, lower-cased and each
+        name once: what a rank term counts the entities a row shares with the filter
+        over, so a row naming any name of a group shares that entity once."""
+        seen: set[str] = set()
+        groups: list[list[str]] = []
+        for group in self.entity_groups or [[name] for name in self.entity_filter]:
+            names = [n for n in dict.fromkeys(name.lower() for name in group) if n not in seen]
+            seen.update(names)
+            if names:
+                groups.append(names)
+        return groups
 
 
 RowIdentity = tuple[str, str, str]
@@ -298,6 +364,7 @@ class SearchHit:
     # rows and uses their text to mask the sentences that restate them.
     status: str = ""
     version: int = 0
+    content_sha256: str = ""
     # The stored row's (agent, user_id, session_id) for a fact or chunk row; None for a
     # record and every other plane. Not on the wire.
     identity: RowIdentity | None = None
@@ -315,6 +382,59 @@ def row_identity(row: Mapping[str, Any]) -> RowIdentity | None:
     if any(c not in row for c in ("agent", "user_id", "session_id")):
         return None
     return str(row["agent"]), str(row["user_id"]), str(row["session_id"])
+
+
+class RecentNote(NamedTuple):
+    """Where a `search.query` ordered by date continues: the `knowledge.search` cursor of
+    its next documents (None at the end), the digest of the scope its first page read
+    (`parked_reads.scope_digest`, "" when it searched no documents), when that page was
+    read, the first call's arguments as sent, a named set's readable names alone
+    (`continued`), which every page reads with, and the repository namespace its
+    documents were searched beside."""
+
+    cursor: str | None
+    scope: str
+    listed_at: datetime
+    args: dict[str, Any]
+    repo: str = ""
+
+
+class PageFilters(NamedTuple):
+    """The filters a parked `memory.search` page's rows were kept by, which every later page
+    of the list checks again: `reviewed_only`, the date window and the hard tag filter, as
+    the page stores them."""
+
+    reviewed_only: bool
+    date_window: list[str | None] | None
+    tag_filter: list[Any] | None
+
+
+# What became of the read of the caller's private notes: '' when the read looks for none,
+# `cut` when the section that reads them gave no answer.
+NotesRead = Literal["", "read", "failed", "cut"]
+
+
+@dataclass(slots=True)
+class Looked:
+    """What of its scope a search did not read, and how its read of the caller's private
+    notes ended: what an answer that found nothing says (`server.memory.app.searched`)."""
+
+    # The namespaces it ended before, on a close hit of those it reads first.
+    unreached: tuple[str, ...] = ()
+    # The namespaces whose read failed or ran out of time.
+    failed: list[str] = field(default_factory=list)
+    notes: NotesRead = ""
+    # Whether the read of a code scope's repository, which joins the search, was dropped.
+    # Apart from `failed`: the search may read the repository's namespace itself.
+    repo_dropped: bool = False
+
+    def read(self, scope: Iterable[str]) -> list[str]:
+        """The namespaces of `scope` it read to the end."""
+        return [ns for ns in self.whole(scope) if ns not in self.unreached]
+
+    def whole(self, scope: Iterable[str]) -> list[str]:
+        """The namespaces of `scope` it read to the end or ended before."""
+        return [ns for ns in scope if ns not in self.failed]
 
 
 class RowKey(NamedTuple):

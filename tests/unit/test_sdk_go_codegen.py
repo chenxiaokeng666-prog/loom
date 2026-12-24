@@ -151,14 +151,73 @@ def test_added_field_changes_only_the_declaration_of_its_model(
         "// TrackerSimilarInput is the request to tracker.similar."
     ]
     [(before, after)] = changed
-    lines = before.splitlines()
-    assert after.splitlines() == [*lines[:-1], 'Probe *string `json:"probe,omitempty"`', "}"]
+    *lines, shared, end = before.splitlines()
+    # The field every content read inherits stays after the op's own.
+    assert shared == 'IncludePerItem json.RawMessage `json:"include_per_item,omitempty"`'
+    probe_line = 'Probe *string `json:"probe,omitempty"`'
+    assert after.splitlines() == [*lines, probe_line, shared, end]
 
 
 def test_generated_client_binds_each_registered_operation_once() -> None:
     _, client = build_sources()
     routes = re.findall(r'callOperation\[\w+\]\(s\.client, ctx, "([^"]+)", in\)', client)
     assert sorted(routes) == sorted(OPERATIONS_BY_NAME)
+
+
+@pytest.mark.parametrize("op", ["memory.update", "memory.amend"])
+def test_a_write_addressed_by_key_does_not_take_the_clients_agent(op: str) -> None:
+    """An omitted agent resolves the key namespace-wide, so a key two agents hold is
+    refused as ambiguous; the client's own agent would narrow it to one row."""
+    _, client = build_sources()
+    end = client.index(f'ctx, "{op}", in)')
+    method = client[client.rindex("\nfunc (s ", 0, end) : end]
+    assert "s.client.identity.Namespace" in method
+    assert "s.client.identity.Agent" not in method
+
+
+def test_retry_metadata_matches_every_registered_operation() -> None:
+    _, client = build_sources()
+    policies = {
+        name: (idempotent == "true", read_only == "true", replays == "true")
+        for name, idempotent, read_only, replays in re.findall(
+            r'"([^"]+)":\s*\{idempotent: (true|false), readOnly: (true|false), '
+            r"replays: (true|false)\}",
+            client,
+        )
+    }
+    assert policies == {
+        name: (op.idempotent, op.read_only, op.replays) for name, op in OPERATIONS_BY_NAME.items()
+    }
+
+
+def test_session_content_table_matches_every_registered_operation() -> None:
+    # Fails when the generated table and the registry's session_content marks differ:
+    # the Go client would then send an op on its own that the session rule stops, or
+    # refuse one the rule lets through.
+    _, client = build_sources()
+    block = client.split("var sessionContentOperations = map[string]bool{", 1)[1].split("\n}", 1)[0]
+    names = re.findall(r'"([^"]+)": true,', block)
+    marked = {name for name, op in OPERATIONS_BY_NAME.items() if op.session_content}
+    assert marked
+    assert len(names) == len(set(names))
+    assert set(names) == marked
+
+
+def test_applied_fields_table_is_the_servers_in_order() -> None:
+    # Fails when the table the client checks answers by drifts from the server's: the
+    # client would then miss a field an older server dropped, or name its fields in
+    # another order than every other SDK, which a Go map would not keep.
+    from scripts.codegen.common import applied_fields
+
+    _, client = build_sources()
+    block = client.split("var appliedFieldOperations = map[string][]appliedField{", 1)[1]
+    emitted = {
+        name: re.findall(r'\{"([^"]+)", "([^"]*)"\}', pairs)
+        for name, pairs in re.findall(
+            r'^\s*"([^"]+)":\s*\{(.*)\},$', block.split("\n}", 1)[0], re.M
+        )
+    }
+    assert emitted == {name: list(fields.items()) for name, fields in applied_fields().items()}
 
 
 def test_check_reports_stale_client_without_rewriting(
@@ -189,5 +248,27 @@ def test_a_uint64_that_also_takes_a_decimal_string_stays_uint64_in_go() -> None:
 
     # JavaScript sends a report's target version as a string; Go's uint64 holds it exactly.
     assert field("KnowledgeReportsSubmitInput", "TargetVersion") == "*uint64"
+    # A hit of a report's search takes and serves a version over the same range.
+    assert field("KnowledgeReportSearchHit", "Version") == "*uint64"
+    assert field("KnowledgeReportSearchHitServed", "Version") == "*uint64"
     # A number-or-string field without the UInt64 mark keeps the raw JSON.
     assert field("MemoryDeleteVersionInput", "Version") == "json.RawMessage"
+
+
+def test_a_union_of_models_is_raw_json_and_any_other_one_of_is_refused() -> None:
+    em = sdk_go_gen.Emitter({"Named": {}, "Counted": {}}, {})
+    union = {"oneOf": [{"$ref": "#/$defs/Named"}, {"$ref": "#/$defs/Counted"}]}
+    assert em.render(union) == sdk_go_gen._RAW
+    with pytest.raises(ValueError, match="unsupported Go wire schema"):
+        em.render({"oneOf": [{"type": "string"}, {"type": "integer"}]})
+
+
+def test_a_map_whose_keys_match_one_pattern_is_a_go_map() -> None:
+    """A search's facet conditions: keys the server checks against one pattern, values of
+    one schema. Fails when such an object is refused, or one with typed fields beside the
+    pattern is taken."""
+    em = sdk_go_gen.Emitter({}, {})
+    keyed = {"type": "object", "patternProperties": {"^[a-z]+$": {"type": "integer"}}}
+    assert em.render(keyed) == "map[string]int64"
+    with pytest.raises(ValueError, match="unsupported Go object schema"):
+        em.render({**keyed, "properties": {"a": {"type": "string"}}})

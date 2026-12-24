@@ -1,9 +1,18 @@
 import { describe, expect, it } from "vitest";
 import type { MyNamespaceEntry, WhoAmI } from "../api";
-import { hasAdminClaim, hasOrgAdminClaim, hasPlatformAdminClaim, holdsAdminGrant, isNamespaceAdmin } from "./role";
-import { canUpdateNamespace, restrictedMisses } from "./namespaceUpdate";
+import {
+  adminEverywhere,
+  hasAdminClaim,
+  hasOrgAdminClaim,
+  hasPlatformAdminClaim,
+  hasOwnReach,
+  isNamespaceAdmin,
+  readsOrg,
+  wieldedRoles,
+} from "./role";
+import { canSeeReads, canUpdateNamespace, hasWriterClaim, holdsAdminGrant, restrictedMisses } from "./namespaceUpdate";
 
-// Who sees the Admin drawer and who may call /v1/admin/*.
+// Who sees the Admin drawer, and which claim each admin surface and /v1/admin/* route takes.
 
 const viewerJwt: WhoAmI = {
   authenticated: true,
@@ -15,6 +24,9 @@ const viewerJwt: WhoAmI = {
 const writerJwt: WhoAmI = { ...viewerJwt, roles: ["WRITER"] };
 const adminJwt: WhoAmI = { ...viewerJwt, roles: ["ADMIN"] };
 const platform: WhoAmI = { ...viewerJwt, roles: ["PLATFORM_ADMIN"] };
+// A scoped or delegated token, or a third-party client's session: it holds the role, and the
+// server counts it as writer (`wielded_roles`).
+const heldOnly: WhoAmI = { ...viewerJwt, roles: ["PLATFORM_ADMIN"], wielded_roles: ["WRITER"] };
 const authOff: WhoAmI = { authenticated: false };
 
 const row = (namespace: string, role: MyNamespaceEntry["role"], status?: "active" | "pending"): MyNamespaceEntry => ({
@@ -27,7 +39,7 @@ const row = (namespace: string, role: MyNamespaceEntry["role"], status?: "active
   is_new: false,
 });
 
-describe("hasAdminClaim (the /v1/admin/* gate)", () => {
+describe("hasAdminClaim (a flat ADMIN reaching registry ops on every namespace)", () => {
   it("is the JWT roles claim reaching ADMIN, case-insensitively", () => {
     expect(hasAdminClaim(adminJwt)).toBe(true);
     expect(hasAdminClaim(platform)).toBe(true);
@@ -62,7 +74,7 @@ describe("hasOrgAdminClaim (admin.users, ops.health, claim_release, org-wide aud
   });
 });
 
-describe("hasPlatformAdminClaim (Settings → Models & keys)", () => {
+describe("hasPlatformAdminClaim (/v1/admin/workers.status, /v1/admin/settings.*, Settings → Models & keys)", () => {
   it("is the JWT roles claim naming PLATFORM_ADMIN, case-insensitively", () => {
     expect(hasPlatformAdminClaim(platform)).toBe(true);
     expect(hasPlatformAdminClaim({ ...viewerJwt, roles: ["platform_admin"] })).toBe(true);
@@ -76,6 +88,76 @@ describe("hasPlatformAdminClaim (Settings → Models & keys)", () => {
 
   it("treats LOOM_AUTH_REQUIRED=false as the operator", () => {
     expect(hasPlatformAdminClaim(authOff)).toBe(true);
+  });
+});
+
+describe("a platform_admin the token does not wield (whoami's wielded_roles)", () => {
+  it("counts as writer in every claim check, as the server counts it", () => {
+    expect(wieldedRoles(heldOnly)).toEqual(["WRITER"]);
+    expect(hasPlatformAdminClaim(heldOnly)).toBe(false);
+    expect(hasOrgAdminClaim(heldOnly)).toBe(false);
+    expect(hasAdminClaim(heldOnly)).toBe(false);
+    expect(hasWriterClaim(heldOnly)).toBe(true);
+    expect(isNamespaceAdmin(heldOnly, [row("team-a", "writer")], "team-a")).toBe(false);
+    expect(isNamespaceAdmin(heldOnly, [row("team-a", "admin")], "team-a")).toBe(true);
+  });
+
+  it("goes by the field over the minted roles", () => {
+    expect(wieldedRoles({ ...platform, wielded_roles: ["PLATFORM_ADMIN"] })).toEqual(["PLATFORM_ADMIN"]);
+    expect(hasPlatformAdminClaim({ ...viewerJwt, roles: ["WRITER"], wielded_roles: ["PLATFORM_ADMIN"] })).toBe(true);
+  });
+
+  it("reads the roles as minted from an older replica's whoami, which has no field", () => {
+    expect(wieldedRoles(platform)).toEqual(["PLATFORM_ADMIN"]);
+    expect(wieldedRoles({ ...viewerJwt, roles: ["ORG_ADMIN", "VIEWER"] })).toEqual(["ORG_ADMIN", "VIEWER"]);
+    expect(wieldedRoles({})).toEqual([]);
+    expect(hasPlatformAdminClaim(platform)).toBe(true);
+    expect(hasOrgAdminClaim(platform)).toBe(true);
+  });
+});
+
+describe("readsOrg and hasOwnReach (whoami's reads_org: the reach past the claim and grants)", () => {
+  const orgAdmin: WhoAmI = { ...viewerJwt, roles: ["ORG_ADMIN"], reads_org: true };
+  const star: WhoAmI = { ...viewerJwt, roles: ["ADMIN"], namespaces: ["*"], reads_org: true };
+  it("takes the server's answer, whatever the roles say", () => {
+    expect(readsOrg(orgAdmin)).toBe(true);
+    expect(readsOrg(star)).toBe(true);
+    // An org admin token of org `*` holds the role and administers no org.
+    expect(readsOrg({ ...orgAdmin, org: "*", reads_org: false })).toBe(false);
+    expect(readsOrg({ ...platform, reads_org: false })).toBe(false);
+  });
+  it("falls back to the platform admin role when an older replica sends no field", () => {
+    expect(readsOrg(platform)).toBe(true);
+    expect(readsOrg({ ...viewerJwt, roles: ["ORG_ADMIN"] })).toBe(false);
+    expect(readsOrg(heldOnly)).toBe(false);
+  });
+  it("is never true with auth off", () => {
+    expect(readsOrg(authOff)).toBe(false);
+    expect(hasOwnReach(authOff)).toBe(false);
+  });
+  it("hasOwnReach: an org or platform admin's reach, not a `*` claim's", () => {
+    expect(hasOwnReach(orgAdmin)).toBe(true);
+    expect(hasOwnReach(platform)).toBe(true);
+    expect(hasOwnReach(star)).toBe(false);
+    expect(hasOwnReach({ ...orgAdmin, reads_org: false })).toBe(false);
+  });
+});
+
+describe("canSeeReads (the Audit log's Reads tab)", () => {
+  it("is an admin of any namespace of the org, not only the current one", () => {
+    expect(canSeeReads(writerJwt, [row("team-a", "viewer"), row("team-b", "admin")])).toBe(true);
+    expect(canSeeReads(writerJwt, [row("team-a", "writer")])).toBe(false);
+    expect(canSeeReads(viewerJwt, [row("team-a", "admin", "pending")])).toBe(false);
+  });
+
+  it("is an org admin claim or auth off, and unknown grants leave it to the server", () => {
+    const orgAdmin: WhoAmI = { ...viewerJwt, roles: ["ORG_ADMIN"] };
+    expect(canSeeReads(orgAdmin, [])).toBe(true);
+    expect(canSeeReads(platform, [])).toBe(true);
+    expect(canSeeReads(authOff, [])).toBe(true);
+    expect(canSeeReads(viewerJwt, null)).toBe(true);
+    expect(canSeeReads(null, null)).toBe(false);
+    expect(canSeeReads(heldOnly, [row("team-a", "writer")])).toBe(false);
   });
 });
 
@@ -97,6 +179,39 @@ describe("isNamespaceAdmin (the Admin drawer)", () => {
     expect(isNamespaceAdmin(viewerJwt, [row("team-a", "jwt")], "team-a")).toBe(false);
   });
 
+  it("takes the role a scoped token holds there, as list_mine's token_role names it", () => {
+    // A token scoped per namespace (`ns_roles`) carries no flat role.
+    const scoped: WhoAmI = { ...viewerJwt, roles: [], ns_roles: { gated: "admin", "team-a": "viewer" } };
+    const mine = [
+      { ...row("gated", "jwt"), token_role: "admin" as const },
+      { ...row("team-a", "admin"), token_role: "viewer" as const },
+    ];
+    expect(isNamespaceAdmin(scoped, mine, "gated")).toBe(true);
+    // The person admins team-a; this token holds viewer there.
+    expect(isNamespaceAdmin(scoped, mine, "team-a")).toBe(false);
+    // An admin grant row without token_role is not the token's role there.
+    expect(isNamespaceAdmin(scoped, [row("team-a", "admin")], "team-a")).toBe(false);
+  });
+
+  it("reads a delegated token's admin claim per namespace, as its creator's grants cap it", () => {
+    const delegated: WhoAmI = { ...adminJwt, delegated: true };
+    expect(adminEverywhere(delegated)).toBe(false);
+    expect(adminEverywhere(adminJwt)).toBe(true);
+    expect(isNamespaceAdmin(delegated, [{ ...row("team-a", "admin"), token_role: "admin" as const }], "team-a")).toBe(
+      true,
+    );
+    expect(isNamespaceAdmin(delegated, [{ ...row("team-a", "admin"), token_role: "writer" as const }], "team-a")).toBe(
+      false,
+    );
+    expect(isNamespaceAdmin(delegated, [row("team-a", "admin")], "team-a")).toBe(false);
+    // The members dialog's rule: the claim alone does not open it, and nor does the
+    // person's admin grant where the token acts as less.
+    expect(holdsAdminGrant(delegated, undefined, null)).toBe(false);
+    expect(holdsAdminGrant(delegated, { role: "admin", status: "active" }, "admin")).toBe(true);
+    expect(holdsAdminGrant(delegated, { role: "admin", status: "active" }, "writer")).toBe(false);
+    expect(holdsAdminGrant(delegated, { role: "admin", status: "active" }, null)).toBe(false);
+  });
+
   it("is true on an admin claim regardless of grants", () => {
     expect(isNamespaceAdmin(adminJwt, [row("team-a", "viewer")], "team-a")).toBe(true);
     expect(isNamespaceAdmin(platform, [], "anything")).toBe(true);
@@ -107,48 +222,62 @@ describe("isNamespaceAdmin (the Admin drawer)", () => {
     expect(isNamespaceAdmin(writerJwt, null, "team-a")).toBe(true);
     expect(isNamespaceAdmin(null, null, "team-a")).toBe(false);
   });
+
+  it("treats a scoped token's roles list_mine could not read as unknown, as an unread list", () => {
+    const scoped: WhoAmI = { ...viewerJwt, roles: [], ns_roles: { "col-q3": "writer" } };
+    const rows = () => [{ ...row("col-q3", "admin"), token_role: null }];
+    const unread = Object.assign(rows(), { token_roles_read: false });
+    expect(isNamespaceAdmin(scoped, unread, "col-q3")).toBe(true);
+    expect(canSeeReads(scoped, unread)).toBe(true);
+    // Read, the null is the gate's answer: the token holds no role there.
+    const read = Object.assign(rows(), { token_roles_read: true });
+    expect(isNamespaceAdmin(scoped, read, "col-q3")).toBe(false);
+    expect(canSeeReads(scoped, read)).toBe(false);
+    // A flat token's grant rows name its role, whatever the flag says.
+    const flat = Object.assign([row("team-a", "writer")], { token_roles_read: false });
+    expect(isNamespaceAdmin(writerJwt, flat, "team-a")).toBe(false);
+    expect(canSeeReads(writerJwt, flat)).toBe(false);
+  });
 });
 
 describe("holdsAdminGrant (grants.* from the namespace's own grant list)", () => {
   it("is an active admin grant or an admin claim, case-insensitively", () => {
-    expect(holdsAdminGrant(writerJwt, { role: "admin", status: "active" })).toBe(true);
-    expect(holdsAdminGrant(writerJwt, { role: "admin", status: "pending" })).toBe(false);
-    expect(holdsAdminGrant(writerJwt, { role: "writer", status: "active" })).toBe(false);
-    expect(holdsAdminGrant(writerJwt, undefined)).toBe(false);
-    expect(holdsAdminGrant({ ...viewerJwt, roles: ["org_admin"] }, undefined)).toBe(true);
-    expect(holdsAdminGrant(authOff, undefined)).toBe(true);
+    expect(holdsAdminGrant(writerJwt, { role: "admin", status: "active" }, null)).toBe(true);
+    expect(holdsAdminGrant(writerJwt, { role: "admin", status: "pending" }, null)).toBe(false);
+    expect(holdsAdminGrant(writerJwt, { role: "writer", status: "active" }, null)).toBe(false);
+    expect(holdsAdminGrant(writerJwt, undefined, null)).toBe(false);
+    expect(holdsAdminGrant({ ...viewerJwt, roles: ["org_admin"] }, undefined, null)).toBe(true);
+    expect(holdsAdminGrant(authOff, undefined, null)).toBe(true);
+  });
+
+  it("takes a scoped token's own role there, which the grant list does not carry", () => {
+    const scoped: WhoAmI = { ...viewerJwt, roles: [], ns_roles: { gated: "admin", "team-a": "viewer" } };
+    // The person admins team-a; this token acts as viewer there.
+    expect(holdsAdminGrant(scoped, { role: "admin", status: "active" }, "viewer")).toBe(false);
+    expect(holdsAdminGrant(scoped, { role: "admin", status: "active" }, null)).toBe(false);
+    // A namespace the token names at admin, with no grant row of the person's.
+    expect(holdsAdminGrant(scoped, undefined, "admin")).toBe(true);
   });
 });
 
 describe("canUpdateNamespace (namespace.register's update path)", () => {
-  const autoRow = { owner_email: "v@example.com", tags: ["auto-registered"] };
+  const ownerRow = { classification: "standard" as const, completes_registration: true };
 
-  it("admits the owner of an auto-registered row, who holds no grant", () => {
-    expect(canUpdateNamespace(writerJwt, [], { org: "dev", namespace: "team-a" }, autoRow)).toBe(true);
+  it("admits the owner the server says completes the row, who holds no grant", () => {
+    expect(canUpdateNamespace(writerJwt, [], { org: "dev", namespace: "team-a" }, ownerRow)).toBe(true);
     expect(isNamespaceAdmin(writerJwt, [], "team-a")).toBe(false);
   });
 
-  it("needs both the tag and the owner match", () => {
-    expect(canUpdateNamespace(writerJwt, [], { org: "dev", namespace: "team-a" }, { ...autoRow, tags: [] })).toBe(
-      false,
-    );
+  it("refuses a caller the server does not say completes the row", () => {
     expect(
       canUpdateNamespace(
         writerJwt,
         [],
         { org: "dev", namespace: "team-a" },
-        { ...autoRow, owner_email: "other@example.com" },
+        { ...ownerRow, completes_registration: false },
       ),
     ).toBe(false);
     expect(canUpdateNamespace(writerJwt, [], { org: "dev", namespace: "team-a" }, null)).toBe(false);
-    expect(
-      canUpdateNamespace(
-        { ...writerJwt, subject: undefined },
-        [],
-        { org: "dev", namespace: "team-a" },
-        { ...autoRow, owner_email: "" },
-      ),
-    ).toBe(false);
   });
 
   it("is true for a namespace admin whatever the row says", () => {
@@ -160,16 +289,14 @@ describe("canUpdateNamespace (namespace.register's update path)", () => {
 });
 
 describe("canUpdateNamespace on a restricted row (the two-factor gate)", () => {
-  const restricted = { owner_email: "v@example.com", tags: ["auto-registered"], classification: "restricted" as const };
+  const restricted = { classification: "restricted" as const, completes_registration: true };
   const namedAdmin: WhoAmI = { ...adminJwt, namespaces: ["team-a"] };
 
   it("admits a token that names the namespace, carries ADMIN and holds a direct admin grant", () => {
     expect(
       canUpdateNamespace(namedAdmin, [row("team-a", "admin")], { org: "dev", namespace: "team-a" }, restricted),
     ).toBe(true);
-    expect(
-      canUpdateNamespace(authOff, null, { org: "dev", namespace: "local" }, { ...restricted, owner_email: "" }),
-    ).toBe(true);
+    expect(canUpdateNamespace(authOff, null, { org: "dev", namespace: "local" }, restricted)).toBe(true);
   });
 
   it("refuses the flat admin claim on a wildcard token, whatever the grants", () => {

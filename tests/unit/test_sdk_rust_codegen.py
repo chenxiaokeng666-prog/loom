@@ -255,6 +255,18 @@ def test_required_nullable_default_and_keyword_fields() -> None:
     assert 'from_str("5")' in em.defaults["default_contract_count"]
 
 
+def test_a_setter_named_after_an_operator_method_allows_clippys_trait_lint() -> None:
+    em = gen.Emitter()
+    em.model(
+        "Request",
+        {"properties": {"add": {"type": "string"}, "remove": {"type": "string"}}},
+        request=True,
+    )
+    text = em.declarations["Request"]
+    assert "#[allow(clippy::should_implement_trait)] pub fn add(" in text
+    assert "] pub fn remove(" not in text
+
+
 def test_type_field_and_method_collisions_are_refused() -> None:
     em = gen.Emitter()
     em.wire_type({"type": "string", "enum": ["yes"]}, "Label")
@@ -292,6 +304,42 @@ def test_a_referenced_string_enum_is_an_enum_not_a_model() -> None:
     assert '#[serde(rename = "live")]\nLive,' in text
     assert '#[serde(rename = "selected_refresh")]\nSelectedRefresh,' in text
     assert "pub modes: Vec<Mode>" in em.declarations["Request"]
+
+
+def test_an_open_enum_reads_a_value_it_does_not_know_as_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """serde takes `other` on the last variant alone: an open enum's own `unknown` moves
+    there and takes it, and one without gets a variant for it."""
+    monkeypatch.setattr(gen, "OPEN_ENUMS", frozenset({"State", "Status"}))
+    em = gen.Emitter()
+    em.enum({"type": "string", "enum": ["ok", "unknown", "paused"]}, "State")
+    em.enum({"type": "string", "enum": ["ok", "failed"]}, "Status")
+    state = em.declarations["State"]
+    assert state.endswith('Paused,\n#[serde(other)]\n#[serde(rename = "unknown")]\nUnknown,\n}')
+    assert state.count("Unknown,") == 1
+    assert em.declarations["Status"].endswith("Failed,\n#[serde(other)]\nUnknown,\n}")
+
+
+@pytest.mark.parametrize("name", ["DryRunWarningCode", "ScopeWarningCode"])
+def test_a_vector_search_warning_code_a_later_server_adds_reads_as_unknown(name: str) -> None:
+    """A newer server adds vector search warning codes (`WarningCode`): the Rust SDK reads
+    one it does not know as `Unknown` instead of failing the status or set answer, as
+    `sdk/rust/tests/compatibility.rs` reads one. Fails when the enum leaves `OPEN_ENUMS`."""
+    assert name in gen.OPEN_ENUMS
+    declared = re.search(rf"pub enum {name} \{{\n(.*?)\n\}}", gen.TARGET.read_text(), re.S)
+    assert declared and declared.group(1).endswith("#[serde(other)]\n    Unknown,")
+
+
+def test_a_string_enum_value_of_symbols_is_named_by_its_characters() -> None:
+    em = gen.Emitter()
+    em.wire_type({"anyOf": [{"const": "/", "type": "string"}, {"type": "null"}]}, "Delimiter")
+    assert '#[serde(rename = "/")]\nSolidus,' in em.declarations["Delimiter"]
+    assert [gen.variant(v) for v in ("", "selected_refresh", "/")] == [
+        "Empty",
+        "SelectedRefresh",
+        "Solidus",
+    ]
 
 
 def test_string_literals_use_rust_escapes() -> None:
@@ -441,6 +489,38 @@ def test_operation_policies_cover_registry_and_distinguish_filters() -> None:
         assert all(f'"{field}"' in line for field in expected)
 
 
+def test_session_content_table_matches_every_registered_operation(monkeypatch) -> None:
+    # Fails when the generated table and the registry's session_content marks differ:
+    # the Rust client would then send an op on its own that the session rule stops, or
+    # refuse one the rule lets through. It reads the emitted table, so a build that
+    # drops the constant fails here too.
+    from server.operations.registry import ALL_OPERATIONS
+
+    monkeypatch.setattr(gen, "rustfmt", lambda text: text)
+    table = gen.build().split("pub(crate) const SESSION_CONTENT_OPS: &[&str] = &[", 1)[1]
+    names = re.findall(r'"([^"]+)",', table.split("];", 1)[0])
+    marked = {op.name for op in ALL_OPERATIONS if op.session_content}
+    assert marked
+    assert len(names) == len(set(names))
+    assert set(names) == marked
+
+
+def test_applied_fields_table_is_the_servers_in_order(monkeypatch) -> None:
+    # Fails when the table the client checks answers by drifts from the server's: the
+    # client would then miss a field an older server dropped, or name its fields in
+    # another order than every other SDK.
+    from scripts.codegen.common import applied_fields
+
+    monkeypatch.setattr(gen, "rustfmt", lambda text: text)
+    start = "pub(crate) const APPLIED_FIELDS: &[(&str, &[(&str, &str)])] = &[\n"
+    rows = gen.build().split(start, 1)[1].split("\n];", 1)[0]
+    emitted = {
+        name: re.findall(r'\("([^"]+)", "([^"]*)"\)', pairs)
+        for name, pairs in re.findall(r'^\("([^"]+)", &\[(.*)\]\),$', rows, re.M)
+    }
+    assert emitted == {name: list(fields.items()) for name, fields in applied_fields().items()}
+
+
 def test_digest_session_is_a_filter_and_decision_run_is_authorship() -> None:
     facts = gen.operation_facts()
     digest = next(line for line in facts.splitlines() if line.startswith('("memory.digests",'))
@@ -468,8 +548,13 @@ def test_registered_factory_defaults_match_server_values() -> None:
                         value = value.model_dump(mode="json")
                     assert prop["default"] == value
                     checked.add((model.__name__, field))
+    # A nested model's field, which no op's own fields reach: checked here.
+    from server.knowledge.domain.reference_rules import AppliesTo
+
+    assert gen.factory_defaults()["AppliesTo", "fields"] == AppliesTo().fields
     assert set(gen.factory_defaults()) <= checked | {
-        ("InspectSettings", "extraction_instructions_refs")
+        ("InspectSettings", "extraction_instructions_refs"),
+        ("AppliesTo", "fields"),
     }
 
 
@@ -590,3 +675,19 @@ def test_one_inserted_field_changes_only_its_own_lines_in_each_model_sdk(monkeyp
     assert helpers(after["rust"]) - helpers(before["rust"]) == {
         "default_knowledge_add_output_probe_stable"
     }
+
+
+def test_a_union_of_models_keeps_each_model_as_a_variant() -> None:
+    em = gen.Emitter()
+    em.defs = {
+        "Named": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        },
+        "Counted": {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]},
+    }
+    union = {"oneOf": [{"$ref": "#/$defs/Named"}, {"$ref": "#/$defs/Counted"}]}
+    assert em.wire_type(union, "Either") == "Either"
+    assert "Variant0(Named)" in em.declarations["Either"]
+    assert "Variant1(Counted)" in em.declarations["Either"]

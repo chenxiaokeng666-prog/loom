@@ -37,7 +37,9 @@ are neither described nor embedded (`embed_excluded`).
 `ingest_file` is the single choke point: the worker, the backfill CLI, the
 reconcile heal and the extractor re-chunk all pass through it, so an
 excluded path's existing rows are tombstoned by whichever of them next
-touches the file — no separate purge.
+touches the file. A file nothing touches again is tombstoned by the ingest
+pass's retirement scan (`ingest_pass._retire_refused`), which reads the
+live rows against these rules.
 """
 
 from __future__ import annotations
@@ -46,6 +48,7 @@ import fnmatch
 import logging
 import posixpath
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -313,6 +316,17 @@ async def load_denylist(cfg: Any, sha: str, show_file: Any) -> Denylist:
     ignore_text = await _show_text(cfg, sha, show_file, name) if name else ""
     attributes_text = await _show_text(cfg, sha, show_file, GITATTRIBUTES)
     return denylist_for(cfg, ignore_text, attributes_text)
+
+
+async def scope_at(cfg: Any, sha: str) -> Callable[[str], bool]:
+    """The entry's scope at `sha` as a path predicate, as the ingest pass reads it: under
+    a configured prefix and not refused by the path layers of its denylist (content rules
+    need the bytes). A path refused only as generated is in scope, as ingest keeps its
+    declarations."""
+    from server.code.app.index import gitrepo
+
+    denylist = await load_denylist(cfg, sha, gitrepo.show_file)
+    return lambda path: takes_path(cfg.path_prefixes, denylist, path, declared=True)
 
 
 GITATTRIBUTES = ".gitattributes"

@@ -21,7 +21,7 @@ from typing import Any
 import pytest
 from clickhouse_connect.driver.binding import format_bind_value
 
-from tests.unit.clickhouse_local import CLICKHOUSE, ddl, run
+from tests.unit.clickhouse_local import CLICKHOUSE, SHARED, ddl, run
 
 _SECRET = "00000000-0000-0000-0000-00000000000a"
 _OTHER = "00000000-0000-0000-0000-00000000000b"
@@ -46,7 +46,11 @@ class _StatefulLocalCH:
         self.executed: list[str] = []
         self.bound: list[str] = []
 
-    async def execute(self, sql: str, params: dict[str, Any] | None = None) -> None:
+    async def execute(
+        self, sql: str, params: dict[str, Any] | None = None, *, settings: Any = None
+    ) -> None:
+        # `settings` are a replicated table's (`select_sequential_consistency`): one local
+        # process has no replica to wait for.
         self.setup += [*_set_params(params), sql]
         self.executed.append(sql)
         self.bound += [format_bind_value(v) for v in (params or {}).values()]
@@ -76,7 +80,9 @@ _PROFILE_TABLES = (
     ddl("memory_embeddings"),
     ddl("memory_chunks"),
     ddl("memory_code_links"),
-    ddl("shared"),
+    *SHARED,
+    # the memory index state a purge request writes
+    ddl("memory_vector_state"),
 )
 
 
@@ -192,7 +198,7 @@ async def test_redact_scrubs_more_profile_versions_than_one_parameter_holds(monk
     async def head(*_a: Any, **_k: Any) -> _NewestHead:
         return _NewestHead()
 
-    monkeypatch.setattr("server.memory.store.get_by_key", head)
+    monkeypatch.setattr("server.memory.store.get_by_key_for_write", head)
 
     out = await curation.handle_memory_redact(
         MemoryRedactInput(org="o", memory_id=_SECRET, version=1, reason="pii")
@@ -230,7 +236,7 @@ async def test_a_locked_profile_refuses_the_redact_before_any_scrub(monkeypatch,
         raise AssertionError("nothing is scrubbed under a lock")
 
     monkeypatch.setattr(memory_repo, "profile_keys_built_from", versions)
-    monkeypatch.setattr(memory_repo, "get_by_key", head)
+    monkeypatch.setattr(memory_repo, "get_by_key_for_write", head)
     monkeypatch.setattr(memory_repo, "redact_versions", no_scrub)
     with pytest.raises(HTTPException) as e:
         await curation._profiles_built_from("o", HistoryTarget(**_TARGET_KW), _SECRET)
@@ -253,10 +259,11 @@ def _redact_setup(monkeypatch: pytest.MonkeyPatch) -> _StatefulLocalCH:
     import server.auth.authz as authz
     import server.memory.store as memory_repo
     from server.memory.app import curation
-    from server.memory.store import history, redaction
+    from server.memory.store import history, link_suggestions, redaction
 
     ch = _StatefulLocalCH(
         *_PROFILE_TABLES,
+        ddl("memory_suggestions"),
         ddl("llm_response_cache"),
         ddl("memory_ask_precedents"),
         ddl("code_answers"),
@@ -277,8 +284,9 @@ def _redact_setup(monkeypatch: pytest.MonkeyPatch) -> _StatefulLocalCH:
     )
     monkeypatch.setattr(redaction, "_default_client", lambda: ch)
     monkeypatch.setattr(history, "_default_client", lambda: ch)
+    monkeypatch.setattr(link_suggestions, "_default_client", lambda: ch)
 
-    async def in_scope(*_a: Any) -> bool:
+    async def in_scope(*_a: Any, **_k: Any) -> bool:
         return True
 
     async def head(*_a: Any, **_k: Any) -> _Head:
@@ -288,7 +296,7 @@ def _redact_setup(monkeypatch: pytest.MonkeyPatch) -> _StatefulLocalCH:
         return ""
 
     monkeypatch.setattr(authz, "row_in_scope", in_scope)
-    monkeypatch.setattr(memory_repo, "get_by_key", head)
+    monkeypatch.setattr(memory_repo, "get_by_key_for_write", head)
     monkeypatch.setattr(curation, "_live_link_inputs", no_links)
     return ch
 
@@ -424,6 +432,41 @@ async def test_redact_announces_the_memory_and_each_profile_key_it_scrubbed(monk
 
 @pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
 @pytest.mark.asyncio
+@pytest.mark.authority_copy
+async def test_a_redaction_reaches_a_pre_copy_after_its_announcement(monkeypatch) -> None:
+    """While a `loom authority migrate` pre-copy exists, the redaction removes the
+    namespace from it after receivers heard of the scrub: a removal that fails (no copy
+    Postgres here) answers the error, and the caller's retry reaches the copy."""
+    from server.core import authority_copy
+    from server.memory.api.models_crud import MemoryRedactInput
+    from server.memory.app import curation, webhooks
+
+    _redact_setup(monkeypatch)
+    calls: list[Any] = []
+    copy = authority_copy.Marker("d", "c")
+
+    async def announce(events: list[tuple[str, Any]]) -> None:
+        calls.append("announce")
+
+    async def marker(ch: Any = None) -> authority_copy.Marker:
+        return copy
+
+    async def forget(marked: Any, org: str, namespaces: Any) -> int:
+        calls.append(("forget", marked, org, list(namespaces)))
+        raise RuntimeError("set LOOM_PG_DSN")
+
+    monkeypatch.setattr(webhooks, "announce", announce)
+    monkeypatch.setattr(authority_copy, "marker", marker)
+    monkeypatch.setattr(authority_copy, "forget", forget)
+    with pytest.raises(RuntimeError, match="LOOM_PG_DSN"):
+        await curation.handle_memory_redact(
+            MemoryRedactInput(org="o", memory_id=_SECRET, version=1, reason="pii")
+        )
+    assert calls == ["announce", ("forget", copy, "o", ["n"])]
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+@pytest.mark.asyncio
 async def test_redacting_a_version_that_does_not_exist_scrubs_nothing(monkeypatch) -> None:
     from server.memory.api.models_crud import MemoryRedactInput
     from server.memory.app import curation
@@ -456,7 +499,7 @@ async def test_a_redacted_profile_head_leaves_render_and_profile_search(
     from server.memory.api.models_profile import ProfileRenderInput
     from server.memory.app import curation
     from server.memory.app.profile import handle_profile_render
-    from server.memory.app.profile_search import PROFILE_FETCH_SQL
+    from server.memory.app.profile_search import profile_fetch_sql
     from server.memory.store import redaction
     from server.memory.store.history import HistoryTarget
 
@@ -482,15 +525,17 @@ async def test_a_redacted_profile_head_leaves_render_and_profile_search(
         return ""
 
     monkeypatch.setattr(memory_repo, "get_by_key", head)
+    monkeypatch.setattr(memory_repo, "get_by_key_for_write", head)
     monkeypatch.setattr(curation, "_live_link_inputs", no_links)
 
     render_input = ProfileRenderInput(
         org="o", namespace="n", agent="a", user_id="u1", read_scope="own_user"
     )
     search_params = {"org": "o", "keys": [("n", "-", "u1", "-", "structured_profile")]}
+    fetch_sql = profile_fetch_sql()
     # Before the redact, both reads serve the section.
     assert (await handle_profile_render(render_input)).labels == ["structured_profile"]
-    assert len(await ch.query_all(PROFILE_FETCH_SQL, search_params)) == 1
+    assert len(await ch.query_all(fetch_sql, search_params)) == 1
 
     target = HistoryTarget(**_TARGET_KW)
     profiles = await curation._profiles_built_from("o", target, _SECRET)
@@ -501,13 +546,14 @@ async def test_a_redacted_profile_head_leaves_render_and_profile_search(
         when=datetime(2026, 1, 1),
         reason_blob="r|admin",
         head=None,
+        profiles=[(p.session_id, p.memory_key) for p in profiles],
     )
     await curation._scrub_profile_derivatives("o", target, profiles, through=2**63)
 
     rendered = await handle_profile_render(render_input)
     assert rendered.labels == [] and rendered.section_count == 0
     assert "REDACTED" not in rendered.rendered
-    assert await ch.query_all(PROFILE_FETCH_SQL, search_params) == []
+    assert await ch.query_all(fetch_sql, search_params) == []
 
 
 def _version(
@@ -561,6 +607,7 @@ async def test_the_later_copies_of_a_redacted_version_are_scrubbed(
         when=datetime(2026, 1, 2),
         reason_blob="pii|t",
         head=None,
+        profiles=[],
         ch=ch,
     )
     assert scrubbed == copies
@@ -625,6 +672,7 @@ async def test_a_redaction_leaves_the_live_head_and_what_was_copied_from_it(
         when=datetime(2026, 1, 2),
         reason_blob="pii|t",
         head=head,
+        profiles=[],
         ch=ch,
     )
     rows = await ch.query_all(

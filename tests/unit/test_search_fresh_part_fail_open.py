@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from server.memory.app.search import vector_legs as hs
+from server.memory.domain.search_types import Looked
 from server.observability import degradations
 
 
@@ -39,6 +40,8 @@ def _ctx() -> SimpleNamespace:
         query_vec=[0.1],
         pool_top_k=5,
         effective_entity_filter=None,
+        entity_filter_by_ns={},
+        looked=Looked(),
     )
 
 
@@ -51,8 +54,10 @@ def test_fresh_part_error_fails_open_with_a_degraded_note(monkeypatch) -> None:
     monkeypatch.setattr("server.memory.app.retrieval.vector_search", _boom)
     monkeypatch.setattr(hs, "_search_query_for", lambda ctx, ns: object())
     degradations.begin()
-    ns, hits = asyncio.run(hs._search_one(_ctx(), "n"))
+    ctx = _ctx()
+    ns, hits = asyncio.run(hs._search_one(ctx, "n"))
     assert (ns, hits) == ("n", [])
+    assert ctx.looked.failed == ["n"]
     assert any("vector_leg_empty" in d for d in degradations.current())
 
 

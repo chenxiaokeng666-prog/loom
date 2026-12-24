@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
@@ -20,7 +19,7 @@ from server.auth.context import current_auth_var
 from server.auth.jwt import AuthInfo
 from server.clients import _vendor, connected_oauth
 from server.clients._checked_access import CheckedAccess
-from server.core import ch, grant_cache
+from server.core import ch, grant_cache, secrets_at_rest
 from server.core.errors import AuthInsufficientError, ValidationError
 from server.core.secrets_at_rest import seal, unseal
 from server.erasure.app import ledger_reads
@@ -30,6 +29,8 @@ from server.knowledge.domain.connected_accounts import CREDENTIAL_PURPOSE, Conne
 from server.knowledge.domain.sources import KnowledgeSource
 from server.operations.base import Role, grant_rank
 from tests.unit.principals import acting_as
+
+pytestmark = pytest.mark.usefixtures("draw_scope")
 
 _ACCESS = "source-private-access"
 _REFRESH = "source-private-refresh"
@@ -85,7 +86,6 @@ class _World:
             "identity_provider": "gateway",
             "cell": "",
             "jwt_secret": "connected-source-authority-test-root",
-            "jwt_secret_previous": "",
             "public_base_url": "https://app.example/prefix",
             "connect_gdrive_client_id": "document-client",
             "connect_gdrive_client_secret": "document-client-secret",
@@ -99,9 +99,9 @@ class _World:
         monkeypatch.setattr(accounts.source_store, "_default_client", lambda: self)
         monkeypatch.setattr(census, "_default_client", lambda: self)
         monkeypatch.setattr(accounts.authz, "directory", lambda: self)
-        monkeypatch.setattr(accounts.aliases, "_CACHE", {})
+        accounts.aliases._CACHE.clear()
         monkeypatch.setattr(accounts.aliases, "_GENERATION", {})
-        monkeypatch.setattr(grant_cache, "_entries", OrderedDict())
+        grant_cache._entries.clear()
         monkeypatch.setattr(grant_cache, "_loading", {})
         monkeypatch.setattr(grant_cache, "_watching", False)
         monkeypatch.setattr(accounts.leases, "cluster_lease", self.lease)
@@ -146,7 +146,10 @@ class _World:
         )
 
     async def query_all(self, query: str, params: dict[str, Any], **_kw: Any):
-        assert "FROM loom.namespaces" in query and params["org"] == "team"
+        if "FROM loom.namespaces" not in query:  # the person holds no email alias
+            assert "FROM loom.person_aliases" in query and params["org"] == "team"
+            return []
+        assert params["org"] == "team"
         self.directory_reads += 1
         return [
             {
@@ -199,6 +202,10 @@ class _World:
         assert (org, namespace) == ("team", "shared-space")
         return False
 
+    async def is_repository(self, org: str, namespace: str, **_: bool) -> bool:
+        assert (org, namespace) == ("team", "shared-space")
+        return False
+
     def code_entry(self, _org: str, _namespace: str) -> None:
         return None
 
@@ -206,14 +213,14 @@ class _World:
         assert org == "team" and "person" in spellings
         return self.account_active
 
-    async def deactivated(self, email: str) -> bool:
+    async def deactivated(self, email: str, *, org: str = "") -> bool:
         assert email == "person@example.com"
         return self.scim_ended
 
-    async def any_deactivated(self, emails: list[str]) -> bool:
+    async def any_deactivated(self, emails: list[str], *, org: str = "") -> bool:
         return any([await self.deactivated(email) for email in emails])
 
-    async def revoked(self, subjects: list[str]) -> dict[str, int | None]:
+    async def revoked(self, subjects: list[str], *, org: str = "") -> dict[str, int | None]:
         return {key: self.cutoffs[key] for key in subjects if key in self.cutoffs}
 
     async def erasures(self, org: str, **_kw: Any) -> list[dict[str, Any]]:
@@ -398,6 +405,30 @@ async def test_source_metadata_and_keeper_fence_are_required_before_refresh(worl
         with pytest.raises(ValidationError):
             await accounts.token_for(source, deadline=time.monotonic() + 60)
     assert state.refresh_requests == [] and state.writes == []
+
+
+async def test_a_refresh_whose_successor_cannot_be_sealed_spends_nothing(
+    world, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when the provider rotates the refresh token while the key manager has not
+    unwrapped the sealing root: the successor could not be kept, and the account would
+    stop, its owner having to connect again."""
+    state, _http = world
+    source = state.source
+    assert source is not None
+    # The stored token opens under the root it was sealed with, now the previous one.
+    monkeypatch.setattr(
+        accounts.settings, "sealing_secret_previous", accounts.settings.sealing_secret
+    )
+    monkeypatch.setattr(accounts.settings, "sealing_secret", "")
+    monkeypatch.setattr(accounts.settings, "sealing_kms_key", "wrapped-root")
+    monkeypatch.setattr(secrets_at_rest, "_unwrapped", "")
+    with acting_as(_auth()), pytest.raises(secrets_at_rest.SealingUnavailable):
+        await accounts.token_for(source, deadline=time.monotonic() + 60)
+    assert state.refresh_requests == [] and state.writes == []
+    current = state.rows[_KEY]
+    assert current.active and not current.refresh_id
+    assert unseal(CREDENTIAL_PURPOSE, current.credential_enc) == _REFRESH
 
 
 async def test_owner_account_scim_and_outright_revocation_are_live_before_refresh(world) -> None:

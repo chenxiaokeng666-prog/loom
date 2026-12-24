@@ -13,7 +13,12 @@ import pytest
 
 from tests.integration._resources import ch_target, unique_org
 
-pytestmark = pytest.mark.usefixtures("ch_target_required")
+pytestmark = [
+    pytest.mark.usefixtures("ch_target_required"),
+    pytest.mark.lite_differs(
+        "creates ClickHouse users or settings profiles; chDB runs every statement as its one user"
+    ),
+]
 
 
 @pytest.fixture
@@ -98,7 +103,6 @@ async def tracker_record(ch_client: Any, monkeypatch: pytest.MonkeyPatch) -> Any
                 ],
             )
         target = ch_target()
-        monkeypatch.setattr(settings, "tracker_org", org)
         monkeypatch.setattr(settings, "tracker_live_serve", True)
         monkeypatch.setattr(settings, "tracker_self_service_allow_private_hosts", True)
         monkeypatch.setattr(
@@ -116,9 +120,16 @@ async def tracker_record(ch_client: Any, monkeypatch: pytest.MonkeyPatch) -> Any
                     },
                     "namespaces": {
                         ns: {
+                            "org": org,
                             "source": suffix,
                             "repos": ["Acme/widgets"],
                             "restricted": ns == restricted,
+                            # the private rows of its repository
+                            **(
+                                {"audience": {"containers": ["Acme/widgets"]}}
+                                if ns == restricted
+                                else {}
+                            ),
                         }
                         for ns in (standard, second, restricted)
                     },

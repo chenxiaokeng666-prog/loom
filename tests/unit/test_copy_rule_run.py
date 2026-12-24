@@ -23,15 +23,17 @@ from server.core.errors import (
     PreconditionFailedError,
     ValidationError,
 )
+from server.identity.domain.read_scope import WHOLE_NAMESPACE, ReadFilters
 from server.memory.api.models_crud import MemorySetInput
 from server.memory.app import copy_rules
 from server.memory.app.copy_ops import copied_memory_row
 from server.memory.domain.copy_outcome import Outcome
 from server.memory.domain.copy_rules import MAX_CANDIDATES, MAX_PENDING
-from server.memory.domain.delete_marks import caller_trace, copy_rule_trace
+from server.memory.domain.delete_marks import caller_trace, copy_rule_trace, set_aside_trace
 from server.memory.store.pg_memory import AdmissionContendedError
 from tests.unit.clickhouse_local import LocalCH, ddl
 from tests.unit.principals import ORG, acting_as, principal
+from tests.unit.single_user import NOT_LOCAL, NOT_THE_USER, from_peer, serve
 from tests.unit.test_copy_rule_preview import (
     H1,
     H2,
@@ -58,13 +60,15 @@ ROBOT = principal("admin", subject="alice", namespaces=BOTH, service_account=Tru
 def writes(stubbed: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
     """An enabled rule at revision 3 and a `copy_one` that records the key it is asked
     to copy and answers `applied`, or raises what `stubbed.raises` holds for the key.
-    The rule's claim is recorded in `stubbed.claims` and held while `stubbed.claimed`."""
+    The rule's claim is recorded in `stubbed.claims` and held while `stubbed.claimed`,
+    and the run rows stored in `stubbed.run_rows`, on a fleet that runs their table."""
     stubbed.rules["runbooks"] = _rule(enabled=True)
-    stubbed.written, stubbed.raises = [], {}
-    stubbed.claims, stubbed.claimed = [], True
+    stubbed.written, stubbed.named, stubbed.raises = [], [], {}
+    stubbed.claims, stubbed.claimed, stubbed.run_rows = [], True, []
 
     async def copy_one(row: Any, **named: Any) -> Outcome:
         stubbed.written.append((row.memory_key, named["namespace"], named["origin"]))
+        stubbed.named.append({k: named[k] for k in ("scope", "actor", "audit_actor", "trigger")})
         if row.memory_key in stubbed.raises:
             raise stubbed.raises[row.memory_key]
         return Outcome("applied", "", f"copy-of-{row.memory_key}")
@@ -74,8 +78,20 @@ def writes(stubbed: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
         stubbed.claims.append((name, named))
         yield stubbed.claimed
 
+    async def insert(row: dict[str, Any], **_: Any) -> None:
+        stubbed.run_rows.append(row)
+
+    async def next_run_version(*_: Any) -> int:
+        return len(stubbed.run_rows) + 1
+
+    async def every_replica(_ch: Any, _migration: int) -> bool:
+        return True
+
     monkeypatch.setattr(copy_rules, "copy_one", copy_one)
     monkeypatch.setattr(copy_rules.leases, "holding", holding)
+    monkeypatch.setattr(copy_rules.run_repo, "insert", insert)
+    monkeypatch.setattr(copy_rules.run_repo, "next_run_version", next_run_version)
+    monkeypatch.setattr(copy_rules, "fleet_at", every_replica)
     return stubbed
 
 
@@ -86,16 +102,54 @@ async def real(auth: Any = ALICE, revision: int | None = 3, **over: Any) -> Any:
 # ---------------------------------------------------------------- the gates
 
 
-async def test_a_service_account_cannot_run_a_rule(writes: Any) -> None:
-    """A service account under the owner's subject is refused before the source is
-    asked for; so is a call with no principal."""
+async def test_a_caller_with_no_subject_cannot_run_a_rule(writes: Any) -> None:
+    """A call with no principal, and a service account's token that names no subject,
+    are refused before the source is asked for."""
     writes.read = [_memory("a")]
-    for caller in (ROBOT, None):
+    nameless = principal("admin", subject="", namespaces=BOTH, service_account=True)
+    for caller in (None, nameless):
         with pytest.raises(AuthInsufficientError, match="a person runs a copy rule"):
             await real(caller)
     assert (writes.asked, writes.calls, writes.written) == ([], [], [])
+
+
+async def test_a_service_account_under_the_owners_subject_runs_no_rule_without_a_schedule(
+    writes: Any,
+) -> None:
+    """A service account is no owner, whatever subject it carries: its run is the
+    requested one, which a rule with no live schedule refuses before a memory is
+    read."""
+    writes.read = [_memory("a")]
+    with pytest.raises(AuthInsufficientError, match="has no live schedule"):
+        await real(ROBOT)
+    assert (writes.asked, writes.calls, writes.written) == ([], [], [])
     # The same service account previews.
     assert (await run(ROBOT)).would_apply == 1
+
+
+async def test_a_manual_run_passes_the_requests_scope_and_actor(writes: Any) -> None:
+    """The owner's run reads in the scope of the owner's token and proposes under the
+    token's actor. A run that passed the whole namespace for a token bounded to its own
+    user would copy rows the token cannot read."""
+    writes.read = [_memory("a")]
+    bounded = principal(
+        "writer",
+        subject="alice",
+        namespaces=BOTH,
+        service_account=False,
+        read_scope="own_user",
+        read_user_id="u-alice",
+    )
+    await real(bounded)
+    assert writes.named == [
+        {
+            "scope": ReadFilters(scope="own_user", user_id="u-alice", session_id=None),
+            "actor": "human:alice",
+            "audit_actor": "alice",
+            "trigger": "manual",
+        }
+    ]
+    assert writes.calls[0][-1] == "own_user"
 
 
 async def test_only_the_owner_runs_a_rule(writes: Any) -> None:
@@ -160,6 +214,60 @@ async def test_a_run_writes_each_new_match_and_names_it(writes: Any) -> None:
         ("a", "applied", "copy-of-a"),
         ("c", "applied", "copy-of-c"),
     ]
+
+
+async def test_a_persons_run_is_stored_as_the_rules_last_run(
+    writes: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Fails when a person's run that wrote stores no run row, so `memory.copy_rule.list`
+    answers the rule as never run; when a preview stores one; when the row is not
+    recorded as an unattended run's would be; or when a row that cannot be stored fails
+    the run that wrote."""
+    writes.read = [_memory("a"), _memory("b")]
+    writes.copies["pending"] = 1
+    await run(ALICE)
+    assert writes.run_rows == []
+    await real()
+    (row,) = writes.run_rows
+    assert {k: row[k] for k in ("rule_id", "revision", "trigger", "started_at")} == {
+        "rule_id": "runbooks",
+        "revision": 3,
+        "trigger": "manual",
+        "started_at": NOW,
+    }
+    # After the run: the proposals it found undecided and the ones it wrote.
+    assert (row["outcome"], row["reason"], row["applied"], row["failed"], row["pending"]) == (
+        "ran",
+        "",
+        2,
+        0,
+        3,
+    )
+    # A run the rule's bound deferred whole is recorded `waiting`.
+    writes.copies["pending"] = MAX_PENDING
+    await real()
+    assert [(r["outcome"], r["reason"], r["applied"]) for r in writes.run_rows[1:]] == [
+        ("waiting", "deferred", 0)
+    ]
+    writes.copies["pending"] = 0
+
+    # A row that cannot be stored is logged, and the run that wrote answers as made.
+    async def unstored(*_: Any, **__: Any) -> None:
+        raise BackendUnavailableError("the run row was not stored")
+
+    monkeypatch.setattr(copy_rules.run_repo, "insert", unstored)
+    with caplog.at_level("WARNING", logger=copy_rules.__name__):
+        assert (await real()).applied == 2
+    assert "the owner's run was not recorded: BackendUnavailableError" in caplog.text
+
+    # Where a replica does not run the table yet, the run is made and stores no row.
+
+    async def not_yet(_ch: Any, _migration: int) -> bool:
+        return False
+
+    monkeypatch.setattr(copy_rules, "fleet_at", not_yet)
+    assert (await real()).applied == 2
+    assert len(writes.run_rows) == 2
 
 
 async def test_a_rule_holds_at_most_its_bound_of_undecided_proposals(writes: Any) -> None:
@@ -274,6 +382,12 @@ async def test_the_run_row_records_each_proposal_written(writes: Any) -> None:
     )
     subject = op.audit_subject(sent, out.model_dump(mode="json"))
     assert (subject["dry_run"], subject["revision"], subject["applied"]) == (False, 3, 1)
+    # What started the run, the trace its proposals carry and whose authority it ran on.
+    assert (subject["trigger"], subject["executed_as"], subject["authorized_by"]) == (
+        "manual",
+        "copy_rule:runbooks@3",
+        "alice",
+    )
     assert (subject["refused"], subject["reasons"]) == (1, {"pending_review": 1})
     assert subject["applied_rows"] == [
         {"memory_key": "a", "target_memory_id": "copy-of-a", "content_sha256": "a" * 64}
@@ -340,7 +454,7 @@ def one(monkeypatch: pytest.MonkeyPatch) -> Any:
 
     async def get_by_key(identity: Any, key: str, **named: Any) -> Any:
         assert (identity.namespace, identity.agent, key) == (SOURCE, "writer", "a")
-        assert named["fresh"] is True
+        assert (named["fresh"], named["scope"]) == (True, WHOLE_NAMESPACE)
         return state.source
 
     async def heads(keys: list[Any], **named: Any) -> dict[Any, Any]:
@@ -372,6 +486,10 @@ def one(monkeypatch: pytest.MonkeyPatch) -> Any:
                 namespace=TEAM,
                 origin="copy_rule:runbooks@3",
                 selects=lambda src: "runbook" in src.tags,
+                scope=WHOLE_NAMESPACE,
+                actor="human:alice",
+                audit_actor="sa:scheduler",
+                trigger="request",
                 now=NOW,
                 ch=None,
             )
@@ -418,10 +536,11 @@ async def test_a_new_match_is_written_as_the_owners_proposal(one: Any) -> None:
     assert (str(row["cross_promoted_from_memory_id"]), row["content_sha256"]) == (mid("a"), H1)
     assert one.checked == [(TEAM, '"text"')]
     [audit] = one.audits
+    # The audit row is the requester's; the proposal above is the owner's.
     assert (audit["event_type"], audit["namespace"], audit["actor"]) == (
         "memory.copy_to",
         TEAM,
-        "alice",
+        "sa:scheduler",
     )
     assert audit["subject"] == {
         "from_namespace": SOURCE,
@@ -433,6 +552,9 @@ async def test_a_new_match_is_written_as_the_owners_proposal(one: Any) -> None:
         "rationale": "",
         "proposed": True,
         "copy_rule": "runbooks@3",
+        "trigger": "request",
+        "executed_as": "copy_rule:runbooks@3",
+        "authorized_by": "alice",
     }
 
 
@@ -492,7 +614,8 @@ async def test_a_locked_head_is_not_replaced(one: Any) -> None:
 @needs_clickhouse
 async def test_the_copies_read_counts_this_rules_copies_alone() -> None:
     """One row for each thing the statement tells apart: only a live row at the copy
-    identity whose trace names this rule and whose lineage names the source counts."""
+    identity whose trace names this rule, a set-aside's prefix aside, and whose lineage
+    names the source counts."""
     columns = (
         "org, namespace, agent, user_id, session_id, memory_key, value, version, status, "
         "memory_id, source_trace, cross_promoted_from_memory_id, "
@@ -513,6 +636,7 @@ async def test_the_copies_read_counts_this_rules_copies_alone() -> None:
         row("b/pending-older-revision", "proposed", trace="copy_rule:runbooks@1"),
         row("c/accepted-and-selected"),
         row("d/accepted-and-stopped"),
+        row("d/set-aside-since", trace=set_aside_trace("copy_rule:runbooks@3")),
         row("e/also-stopped", "superseded"),
         row("f/rejected", "rejected"),
         row("g/deleted", gone="'2029-01-01 00:00:00'"),
@@ -532,12 +656,54 @@ async def test_the_copies_read_counts_this_rules_copies_alone() -> None:
 
     assert await read(100) == {
         "pending": 2,
-        "stopped": 2,
+        "stopped": 3,
         "stopped_rows": [
             (key, mid("copy/" + key), mid(key))
-            for key in ("d/accepted-and-stopped", "e/also-stopped")
+            for key in ("d/accepted-and-stopped", "d/set-aside-since", "e/also-stopped")
         ],
     }
     # The list is cut, the count is not.
     cut = await read(1)
-    assert (cut["stopped"], [r[0] for r in cut["stopped_rows"]]) == (2, ["d/accepted-and-stopped"])
+    assert (cut["stopped"], [r[0] for r in cut["stopped_rows"]]) == (3, ["d/accepted-and-stopped"])
+
+
+async def test_the_local_single_user_runs_its_rules(
+    writes: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when the one user of a single-user server only this machine reaches cannot
+    run the rule it owns, or runs another owner's; or when any other server runs one for
+    a call without a token."""
+    writes.read = [_memory("a")]
+    for posture in NOT_LOCAL.values():
+        serve(monkeypatch, **posture)
+        writes.rules["runbooks"] = _rule(enabled=True, owner="you")
+        with pytest.raises(AuthInsufficientError, match="a person runs a copy rule"):
+            await real(None)
+    serve(monkeypatch)
+    writes.rules["runbooks"] = _rule(enabled=True)
+    with pytest.raises(AuthInsufficientError, match="only its owner runs a copy rule"):
+        await real(None)
+    assert (writes.asked, writes.calls, writes.written) == ([], [], [])
+    writes.rules["runbooks"] = _rule(enabled=True, owner="you")
+    with from_peer():
+        out = await real(None)
+    assert (out.applied, writes.written) == (1, [("a", TEAM, "copy_rule:runbooks@3")])
+    # The proposal row and its audit row name the user who ran it: the row as the actor,
+    # the audit row as the subject, as for a signed-in owner's run.
+    assert [(n["actor"], n["audit_actor"]) for n in writes.named] == [("human:you", "you")]
+
+
+@pytest.mark.parametrize("peer", NOT_THE_USER.values())
+async def test_a_run_the_single_user_s_agent_starts_names_no_person(
+    writes: Any, monkeypatch: pytest.MonkeyPatch, peer: str
+) -> None:
+    """Fails when a run of the single user's rule started over MCP or from another host
+    stores its proposals under no actor (or the person `human:you`) while the audit row
+    names `you`: the agent ran it, and both rows say so."""
+    writes.read = [_memory("a")]
+    serve(monkeypatch)
+    writes.rules["runbooks"] = _rule(enabled=True, owner="you")
+    with from_peer(peer):
+        out = await real(None)
+    assert out.applied == 1
+    assert [(n["actor"], n["audit_actor"]) for n in writes.named] == [("process:you", "you")]

@@ -11,8 +11,11 @@ have to think of a second call.
 
 Each leg is its op's own handler, called in-process as the consumer `<op>_lead`
 (`symbol_lead`, `grep_lead`) after the history policy gate the transports run for that
-op, so the numbers are the ones the op gives and its trace row is attributable. The
-callers and history legs read the definition by its symbol id.
+op, asked under the agent, user and session the call's ledger row is filed under
+(`_policy`), so the numbers are the ones the op gives and its trace row is
+attributable. The callers and history legs read the definition by its symbol id; the
+callers leg reads a definition whose row carries several ids by its location, which
+seeds them all.
 
 The block is best effort, and its share of the request's resources is bounded:
 
@@ -74,13 +77,14 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from pydantic import ValidationError
 
 from server.code.app import at_commit
 from server.code.app.spans import code_span, start_stage_wall
 from server.code.app.symbol.neighbours import is_doc_path
+from server.code.app.symbol.resolve import _parse_location, walk_ids
 from server.code.domain.index.coverage_claim import (
     UNKNOWN,
     claim_verdict,
@@ -98,6 +102,9 @@ from server.observability import degradations
 from server.observability.budgets import effective_budget_ms
 from server.settings import settings
 from server.settings.catalog import OP_SHAPE_BUDGETS_P99_MS
+
+if TYPE_CHECKING:
+    from server.code.app.common import AsOfAcross
 
 logger = logging.getLogger(__name__)
 
@@ -139,9 +146,9 @@ LEAD_KINDS = frozenset(
         "type",
     }
 )
-# The `unread` kind `degraded` lists: a fixed server-side bound (the lead's share of the
-# pool, or a full pool) left the leg unread. A failed leg is noted with the error `_answer`
-# returns; every other kind is a limit working, not a fallback.
+# The `unread` kind `degraded` lists: a fixed server-side bound (the lead's pool slots, or a
+# full pool) left the leg unread. A failed leg is noted with the error `_answer` returns;
+# every other kind is a limit working, not a fallback.
 _DEGRADED = frozenset({"busy"})
 
 
@@ -162,24 +169,37 @@ def call_slots() -> int:
 
 @functools.cache
 def _slots() -> ch.BestEffortSlots:
-    """The lead's share of the pool, sized once: the pool's size is read at startup."""
+    """The lead's pool slots, sized once: the pool's size is read at startup."""
     return ch.BestEffortSlots(limit=lead_slots())
 
 
-def lead_definition(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+def lead_definition(
+    rows: list[dict[str, Any]], indexed: list[dict[str, Any]] | None = None
+) -> dict[str, Any] | None:
     """The first of `rows` (resolved symbol rows or a grep page's enclosing definitions)
-    that a caller, a test or a PR can reach, with its symbol id when the row has one."""
-    for r in rows:
+    that a caller, a test or a PR can reach, with its symbol id when the row has one, and
+    its location when the callers leg walks it by that (`_walked_by_location`) and the
+    location reads back as the row's path and line (a path with a space does not). A
+    location is read on the index: it is that of the row's form in `indexed`, which has the
+    order of `rows`, `rows` themselves unless a request's edited files give them others.
+    `seed` is the name the index has there."""
+    indexed = rows if indexed is None else indexed
+    for r, seed in zip(rows, indexed, strict=True):
         name = str(r.get("qualified_name") or "")
         path = str(r.get("path") or "")
         kind = str(r.get("kind") or "function")
         if name and kind in LEAD_KINDS and not (is_test_path(path) or is_doc_path(path)):
-            return {
+            picked = {
                 "symbol": name,
                 "path": path,
                 "line": int(r.get("start_line") or 0),
                 "symbol_id": str(r.get("symbol_id") or ""),
             }
+            at = str(seed.get("path") or ""), int(seed.get("start_line") or 0)
+            location = f"{at[0]}:{at[1]}"
+            if _walked_by_location(seed, indexed) and _parse_location(location) == at:
+                picked |= {"location": location, "seed": str(seed["qualified_name"])}
+            return picked
     return None
 
 
@@ -394,6 +414,31 @@ def _pr_row(p: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
+def _walked_by_location(row: dict[str, Any], rows: list[dict[str, Any]]) -> bool:
+    """Whether the callers leg asks for `row` by its location, which seeds every id the
+    location read gives it (`walk_ids`: both tiers' ids, an overload's lent compiler ids),
+    where its symbol id seeds one. Only for a row read with its revisions
+    (`extent_commit`), whose tiers were joined at one commit or by the location read, so
+    its location reads it back; a read without revisions can join one definition's
+    compiler row to another's parser row. Not when another of `rows` in its file spans its
+    first line: that location would seed the enclosing definition too."""
+    line = int(row.get("start_line") or 0)
+    if not line or "extent_commit" not in row or len(walk_ids(row)) < 2:
+        return False
+    return not any(
+        r is not row
+        and r.get("path") == row.get("path")
+        and int(r.get("start_line") or 0) <= line <= int(r.get("end_line") or 0)
+        for r in rows
+    )
+
+
+def _by_walk(d: dict[str, Any]) -> dict[str, Any]:
+    """The seed of a walk: the definition's location (`_walked_by_location`), else
+    `_by_id`."""
+    return {"name": d["location"]} if d.get("location") else _by_id(d)
+
+
 def _by_id(d: dict[str, Any]) -> dict[str, Any]:
     """The seed of a leg whose op takes a symbol id: the id when the row had one, so the
     op reads that definition instead of resolving the name again."""
@@ -410,7 +455,7 @@ _TESTS_AT_COMMIT = 100
 LEGS: dict[str, tuple[str, Query, Callable[[Any, View | None], dict[str, Any]]]] = {
     "callers": (
         "code.callers",
-        lambda d, past: {**_by_id(d), "depth": 1, "max_nodes": _CALLER_NODES},
+        lambda d, past: {**_by_walk(d), "depth": 1, "max_nodes": _CALLER_NODES},
         callers_entry,
     ),
     "tested": (
@@ -432,7 +477,9 @@ LEGS: dict[str, tuple[str, Query, Callable[[Any, View | None], dict[str, Any]]]]
 
 
 def _ops() -> dict[str, tuple[Any, Callable[[Any], Awaitable[Any]]]]:
-    """op -> (input model, handler) for the legs."""
+    """op -> (input model, handler) for the legs. code.callers runs no check for the
+    repository groups not searched: the compact entry carries no cause that would name
+    one, and the check's reads would share the legs' claim and wall."""
     from server.code.api.models_history import CodeSymbolHistoryInput
     from server.code.api.models_symbol import CodeCallersInput
     from server.code.api.models_testing import CodeCoverageClaimInput
@@ -441,27 +488,39 @@ def _ops() -> dict[str, tuple[Any, Callable[[Any], Awaitable[Any]]]]:
     from server.code.app.symbol_history import handle_code_symbol_history
 
     return {
-        "code.callers": (CodeCallersInput, handle_code_callers),
+        "code.callers": (
+            CodeCallersInput,
+            functools.partial(handle_code_callers, compact=True),
+        ),
         "code.coverage_claim": (CodeCoverageClaimInput, handle_code_coverage_claim),
         "code.symbol_history": (CodeSymbolHistoryInput, handle_code_symbol_history),
     }
 
 
 async def _policy(op: str, query: Any) -> bool:
-    """The history policy gate the transports run before `op`'s handler, on the leg's
-    identity: False when an enforcing rule denies. The deny is returned, not raised: the
-    gate is shielded and may end after the wall cancelled its leg, when nothing awaits it
-    (`asyncio.shield` drops its callback once the outer wait is done), and an exception
-    there would be left unretrieved."""
-    from server.identity.app.policy_gate import PolicyForbiddenError, gate
+    """The history policy gate the transports run before `op`'s handler: False when an
+    enforcing rule denies. The leg is judged under the agent, user and session the ledger
+    row of the call that asked for it is filed under (`policy_gate.kept_labels`), as that
+    call is. A `breadth_within` leaf is bound to the leg query's agent and user, `-` for
+    an empty one, and to `-` for the session (`exposed_as`), the user without the white
+    space around it: the three a call of `op` sent directly binds it to. Where the
+    request holds no kept call (a pipeline, or the mode `off`) the three of `exposed_as`
+    are the labels too. The deny is returned, not raised: the gate is shielded and may
+    end after the wall cancelled its leg, when nothing awaits it (`asyncio.shield` drops
+    its callback once the outer wait is done), and an exception there would be left
+    unretrieved."""
+    from server.identity.app.policy_gate import PolicyForbiddenError, gate, kept_labels
     from server.operations.registry import OPERATIONS_BY_NAME
 
-    identity = {
+    exposed = (query.agent or "-", query.user_id or "-", "-")
+    labels = kept_labels()
+    if labels is None:
+        labels = dict(zip(("agent", "user_id", "session_id"), exposed, strict=True))
+    identity: dict[str, Any] = {
         "org": query.org or "-",
         "namespace": query.namespace or "-",
-        "agent": query.agent or "-",
-        "user_id": query.user_id or "-",
-        "session_id": "-",
+        **labels,
+        "exposed_as": exposed,
     }
     raw_args = query.model_dump(exclude_defaults=True)
     try:
@@ -493,8 +552,10 @@ async def _leg(
     base: dict[str, Any],
     d: dict[str, Any],
     claim: ch.BestEffortClaim,
-    pin: at_commit.AtCommit | None = None,
+    pin: at_commit.AtCommit | None,
+    answers: dict[str, Any],
 ) -> dict[str, Any]:
+    """The compact answer of the leg `name`; the op's own goes into `answers`."""
     op, fields, compact = LEGS[name]
     model, handler = _ops()[op]
     try:
@@ -523,6 +584,9 @@ async def _leg(
     # callers, untested), so its answer is not shown.
     if claim.refused:
         return {"unread": "busy"}
+    if name == "callers" and d.get("location") and set(out.seed_symbols) - {d["seed"]}:
+        # the location now holds another name's definition, whose callers are not this one's
+        return {"unread": "unresolved"}
     view = None
     if pin is not None and pin.past:
         files, merges = await asyncio.gather(
@@ -530,6 +594,7 @@ async def _leg(
             at_commit.merges_held(pin, _merge_shas(name, out), op=op),
         )
         view = View(files, merges)
+    answers[name] = out
     return compact(out, view)
 
 
@@ -602,10 +667,13 @@ def unread_of(lead: list[dict[str, Any]]) -> str:
 
 class Block(NamedTuple):
     """The `lead` block's entries, and whether a leg ran: one held a lane slot or ran until
-    the wall. Only a block that ran prices its call by the block's shape."""
+    the wall. Only a block that ran prices its call by the block's shape. `callers` is the
+    code.callers output behind the entry, None when that leg did not answer: the entry leaves
+    out what a request's edited files changed."""
 
     entries: list[dict[str, Any]]
     ran: bool
+    callers: Any = None
 
 
 async def definition_leads(
@@ -614,6 +682,7 @@ async def definition_leads(
     ns: str,
     rows: list[dict[str, Any]],
     *,
+    indexed: list[dict[str, Any]] | None = None,
     agent: str,
     user_id: str,
     started: float,
@@ -621,14 +690,18 @@ async def definition_leads(
     shape: str = LEAD_SHAPE,
     reserve: float = RESERVE_S,
     pin: at_commit.AtCommit | None = None,
+    across: AsOfAcross | None = None,
 ) -> Block:
     """The block for `rows`: one entry, for their `lead_definition`, with each leg's
     answer; no entry when no leg starts, as on a wall under `MIN_LEG_WALL_S`. The legs
-    carry the op's `agent` and `user_id`; `shape` is the budget shape the call is priced
-    by; `reserve` is what the answer after the legs needs, and `cap_s` a caller's own
-    deadline less it; `pin` the commit the block answers as of. Never raises but on
-    cancellation, which cancels every leg."""
-    picked = lead_definition(rows)
+    carry the op's `agent` and `user_id`; `indexed` is what `lead_definition` takes;
+    `shape` is the budget shape the call is priced by; `reserve` is what the answer after
+    the legs needs, and `cap_s` a caller's own deadline less it; `pin` the commit the block
+    answers as of, and `across` the answer's own block, whose state read after the legs
+    `at_commit.confirm` takes. Never raises but on cancellation, which cancels every leg,
+    and for a `pin` when a shipment was applied during the legs' reads
+    (`at_commit.confirm`)."""
+    picked = lead_definition(rows, indexed)
     wall = min(wall_s(op_name, started, shape, reserve), cap_s)
     if picked is None or wall < MIN_LEG_WALL_S:
         return Block([], ran=False)
@@ -642,10 +715,13 @@ async def definition_leads(
     tasks: dict[str, asyncio.Future[dict[str, Any]]] = {}
     deadline = time.monotonic() + wall + _MARGIN_S
     width = asyncio.Semaphore(call_slots())
+    answers: dict[str, Any] = {}
     claims = {name: ch.BestEffortClaim(_slots(), deadline=deadline, width=width) for name in LEGS}
     with _unshaped():
         for name in LEGS:
-            tasks[name] = asyncio.ensure_future(_leg(name, base, picked, claims[name], pin))
+            tasks[name] = asyncio.ensure_future(
+                _leg(name, base, picked, claims[name], pin, answers)
+            )
             tasks[name].add_done_callback(retrieved)
     try:
         await asyncio.wait(tasks.values(), timeout=wall)
@@ -653,6 +729,7 @@ async def definition_leads(
         for task in tasks.values():
             task.cancel()
     await asyncio.gather(*tasks.values(), return_exceptions=True)
+    await at_commit.confirm(pin, op=op_name, across=across)  # after the legs' last read
     entry = {k: picked[k] for k in ("symbol", "path", "line")}
     if pin is not None:
         entry["at_commit"] = {"sha": pin.sha, "head": pin.head}
@@ -661,4 +738,4 @@ async def definition_leads(
         if why != "":
             degradations.partial(op_name, f"lead_{name}_unread", why)
     ran = any(c.held for c in claims.values()) or any(t.cancelled() for t in tasks.values())
-    return Block([entry], ran)
+    return Block([entry], ran, answers.get("callers"))

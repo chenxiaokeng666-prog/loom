@@ -290,7 +290,7 @@ async def test_under_a_policy_the_write_step_writes_no_premise_fact(monkeypatch)
 
     written: list[str] = []
 
-    async def bulk(input: Any) -> Any:
+    async def bulk(input: Any, **_kw: Any) -> Any:
         written.extend(e.value for e in input.entries)
         return SimpleNamespace(written=[], stage_ms={})
 
@@ -542,7 +542,7 @@ async def test_an_org_admin_sets_reads_and_clears_the_policy(stored) -> None:
         assert (cleared.policy, cleared.effective) == ("", _POLICY), "the org's stays in force"
         assert stored[-1]["deleted"] == 1 and stored[-1]["policy"] == ""
         org = await extraction_policy.handle_extraction_policy_clear(
-            ExtractionPolicyClearInput(org="acme", scope="org", namespace="filled-by-mcp")
+            ExtractionPolicyClearInput(org="acme", scope="org", namespace="filled-in")
         )
         assert (org.scope, org.namespace, org.policy, org.effective, org.updated_at) == (
             "org",
@@ -590,8 +590,11 @@ def test_a_policy_is_at_most_4096_characters() -> None:
         ExtractionPolicySetInput(org="acme", scope="org", policy="x" * 4097)
 
 
-async def test_only_an_org_admin_of_the_org_calls_the_ops() -> None:
-    from server.auth.authz import check_authorized
+async def test_set_and_clear_are_the_org_admins_and_get_is_decided_by_its_handler() -> None:
+    """Fails when set or clear opens below the org's admin, when get's gate refuses a
+    caller its handler would admit (or stops authorizing the namespace in the handler),
+    or when a token of another org passes any of the three gates."""
+    from server.auth.authz import check_authorized, scope_flags
     from server.auth.jwt import AuthInfo
     from server.memory.api import ops_extraction_policy as ops
     from server.operations.base import Role
@@ -599,17 +602,35 @@ async def test_only_an_org_admin_of_the_org_calls_the_ops() -> None:
     def who(org: str, *role: Role, ns: tuple[str, ...] = ()) -> AuthInfo:
         return AuthInfo(subject="s", org=org, namespaces=ns, roles=role, is_service_account=False)
 
-    refused = [
+    below = [
         who("acme", Role.VIEWER),  # what an end-user token carries
         who("acme", Role.WRITER, ns=("chat",)),
         who("acme", Role.ADMIN, ns=("chat",)),
-        who("beta", Role.ORG_ADMIN),
     ]
-    for op in ops.OPERATIONS:
+    scoped_admin = AuthInfo(
+        subject="s",
+        org="acme",
+        namespaces=("chat",),
+        roles=(),
+        is_service_account=False,
+        ns_roles=(("chat", "admin"),),
+    )
+    for op in (ops.extraction_policy_set, ops.extraction_policy_clear):
         assert op.required_role is Role.ORG_ADMIN and op.skip_namespace_authz
-        for auth in refused:
+        assert not op.row_scoped
+        for auth in below:
             with pytest.raises(PermissionError):
-                await check_authorized(auth, op.required_role, "acme", None)
+                await check_authorized(auth, op.required_role, "acme", None, **scope_flags(op))
+    get = ops.extraction_policy_get
+    assert get.required_role is Role.VIEWER and get.skip_namespace_authz and get.row_scoped
+    # The gate lets a caller of the org through, a scoped token on its best role: the
+    # handler decides.
+    for auth in (*below, scoped_admin):
+        await check_authorized(auth, get.required_role, "acme", None, **scope_flags(get))
+    for op in ops.OPERATIONS:
+        for other in (who("beta", Role.ORG_ADMIN), who("beta", Role.VIEWER)):
+            with pytest.raises(PermissionError):
+                await check_authorized(other, op.required_role, "acme", None, **scope_flags(op))
     await check_authorized(who("acme", Role.ORG_ADMIN), Role.ORG_ADMIN, "acme", None)
     assert [op.audit for op in ops.OPERATIONS] == [True, False, True]
 
@@ -637,15 +658,15 @@ def _wire(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     async def _nothing(*args: Any, **kw: Any) -> Any:
         return 0
 
-    async def _cold(org: str, ns: str) -> dict[str, Any]:
-        return {}
+    async def _cold(org: str, ns: str, **_: Any) -> None:
+        return None  # the vocabulary unread: no notes, no fold
 
     monkeypatch.setattr(mx, "_write_source_evidence", _evidence)
     monkeypatch.setattr(pipe, "run_pipeline", _pipeline)
     monkeypatch.setattr(mx, "_link_written_memories_to_evidence", _nothing)
     monkeypatch.setattr(mx, "write_memory_chunks", _nothing)
     monkeypatch.setattr(mx, "_write_session_summary", _nothing)
-    monkeypatch.setattr(ont, "load_namespace_ontology", _cold)
+    monkeypatch.setattr(ont, "snapshot_or_none", _cold)
     return seen
 
 
@@ -988,10 +1009,9 @@ async def test_unreadable_policy_leaves_an_observe_session_undistilled(
     """Through the worker: the session's facts and its events are held, the
     model is never called, and no source is marked DONE, so the session is
     distilled once the policy is read."""
-    from types import SimpleNamespace
-
     import server.memory.store as memory_repo
     from server.llm import customer
+    from server.memory.store import MemoryRow
     from server.memory.workers import observe_extract as ox
 
     done: list[Any] = []
@@ -1011,7 +1031,7 @@ async def test_unreadable_policy_leaves_an_observe_session_undistilled(
     monkeypatch.setattr(memory_repo, "insert_memory_versions", insert)
     session = {"org": "acme", "namespace": "n", "agent": "a", "user_id": "-", "session_id": "s"}
     observations = [
-        SimpleNamespace(
+        MemoryRow.model_construct(
             memory_key=f"o{i}",
             value={"kind": "command_run", "tool_name": "Bash", "narrative": f"output: step {i}"},
             sensitivity="",
@@ -1172,8 +1192,8 @@ async def test_set_from_messages_under_a_policy_writes_no_speaker_or_path_from_t
     async def no_evidence(*a: Any, **k: Any) -> list[str]:
         return []
 
-    async def cold(org: str, ns: str) -> dict[str, Any]:
-        return {}
+    async def cold(org: str, ns: str, **_: Any) -> None:
+        return None  # the vocabulary unread: no notes, no fold
 
     async def no_conflict_policy(state: Any) -> bool:
         return False
@@ -1186,7 +1206,7 @@ async def test_set_from_messages_under_a_policy_writes_no_speaker_or_path_from_t
     monkeypatch.setattr(mx, "_link_written_memories_to_evidence", nothing)
     monkeypatch.setattr(mx, "write_memory_chunks", nothing)
     monkeypatch.setattr(mx, "_write_session_summary", nothing)
-    monkeypatch.setattr(ont, "load_namespace_ontology", cold)
+    monkeypatch.setattr(ont, "snapshot_or_none", cold)
     provider.text = (
         '{"facts": [{"key": "user_fixed_login", "value": "User fixed the login bug.",'
         ' "source_message_indices": [0]}]}'

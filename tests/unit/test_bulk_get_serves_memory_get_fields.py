@@ -4,11 +4,13 @@ usage counters too."""
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 import pytest
 
 import server.memory.store as memory_repo
+from server.core import usage_counters
 from server.core.ch_writes import batched_insert_settings
 from server.memory.api.models_bulk import MemoryBulkGetInput
 from server.memory.api.models_crud import MemoryListInput
@@ -188,30 +190,47 @@ async def test_bulk_get_audits_the_reader_named_by_the_token(served) -> None:
     assert served["actor"] == actor_for("ci-mirror", is_service_account=True)
 
 
+def _score_row(key: str, sensitivity: str = "", **columns: Any) -> dict[str, Any]:
+    """A row of the score list's statement."""
+    return {
+        "memory_id": "00000000-0000-0000-0000-000000000001",
+        "memory_key": key,
+        "memory_type": "semantic",
+        "confidence": 1.0,
+        "version": 1,
+        "created_at": "2026-09-19 00:00:00",
+        "expires_at": None,
+        "on_expire": "",
+        "tombstoned_at": None,
+        "value": '"plain words"' if sensitivity == "" else '"the door code"',
+        "value_truncated": 0,
+        "sensitivity": sensitivity,
+        "tags": [],
+        "entities": ["vault"] if sensitivity == "high" else [],
+        **columns,
+    }
+
+
+class _ScoreCH:
+    """Answers the score list's statement with `rows`, and keeps the statements sent."""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self.rows, self.sent = rows, []
+
+    async def query_all(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
+        self.sent.append(sql)
+        if sql == usage_counters.TOTALS_BY_ID:
+            return []  # the served rows' usage, read by id
+        return self.rows
+
+    async def query_one(self, sql: str, params: Any = None) -> dict[str, Any]:
+        return {"n": len(self.rows)}
+
+
 @pytest.mark.asyncio
 async def test_the_score_list_withholds_a_high_rows_value(monkeypatch) -> None:
-    def row(key: str, sensitivity: str) -> dict[str, Any]:
-        return {
-            "memory_key": key,
-            "memory_type": "semantic",
-            "confidence": 1.0,
-            "version": 1,
-            "created_at": "2026-09-19 00:00:00",
-            "value": '"plain words"' if sensitivity == "" else '"the door code"',
-            "value_truncated": 0,
-            "sensitivity": sensitivity,
-            "tags": [],
-            "entities": ["vault"] if sensitivity == "high" else [],
-        }
-
-    class _CH:
-        async def query_all(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
-            return [row("plain", ""), row("secret", "high")]
-
-        async def query_one(self, sql: str, params: Any = None) -> dict[str, Any]:
-            return {"n": 2}
-
-    monkeypatch.setattr(query, "get_client", lambda: _CH())
+    ch = _ScoreCH([_score_row("plain"), _score_row("secret", "high")])
+    monkeypatch.setattr(query, "get_client", lambda: ch)
     out = await query._handle_memory_list(
         MemoryListInput(org="o", namespace="n", agent="a", sort_by="score")
     )
@@ -219,6 +238,22 @@ async def test_the_score_list_withholds_a_high_rows_value(monkeypatch) -> None:
     assert by_key["secret"].value is None and by_key["secret"].value_truncated is True
     assert by_key["secret"].entities == []
     assert by_key["plain"].value == "plain words" and by_key["plain"].value_truncated is False
+
+
+@pytest.mark.asyncio
+async def test_the_score_list_marks_a_row_past_its_expiry(monkeypatch) -> None:
+    """A row whose expiry passed before the sweep reached it is listed as `expired`: the
+    statement selects every column `expiry.awaits_delete` reads."""
+    past = _score_row("gone", expires_at=datetime(2026, 1, 1))
+    ch = _ScoreCH([past, _score_row("kept")])
+    monkeypatch.setattr(query, "get_client", lambda: ch)
+    out = await query._handle_memory_list(
+        MemoryListInput(org="o", namespace="n", agent="a", sort_by="score")
+    )
+    assert {e.memory_key: e.expired for e in out.entries} == {"gone": True, "kept": False}
+    (listed,) = [sql for sql in ch.sent if "ORDER BY" in sql and "value_preview" in sql]
+    selected = listed.split("FROM", 1)[0]
+    assert all(column in selected for column in ("expires_at", "on_expire", "tombstoned_at"))
 
 
 @pytest.mark.asyncio
@@ -241,6 +276,7 @@ async def test_history_audits_every_served_version_of_a_row_with_a_high_version(
 ) -> None:
     from server.memory.api.models_temporal import MemoryHistoryInput
     from server.memory.app import curation
+    from server.memory.app.past_time import HistoryGuard
     from server.memory.store.history import HistoryVersion
 
     def version(
@@ -272,8 +308,13 @@ async def test_history_audits_every_served_version_of_a_row_with_a_high_version(
     async def _emit_many(event: str, **kw: Any) -> None:
         audits.append([s["version"] for s in kw["subjects"]])
 
+    async def _guard(_org: str, _ns: str, key: str, *_a: Any) -> HistoryGuard:
+        # Nothing of the key is withheld: the audit is what this test reads.
+        return HistoryGuard(key, frozenset(), {}, frozenset())
+
     monkeypatch.setattr(memory_repo, "list_history", _history)
     monkeypatch.setattr(memory_repo, "high_memory_ids", _high_ids)
+    monkeypatch.setattr(curation, "history_guard", _guard)
     monkeypatch.setattr(audit, "emit_many", _emit_many)
     note_budget_shape("")
     out = await curation.handle_memory_history(

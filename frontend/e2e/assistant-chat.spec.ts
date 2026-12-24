@@ -126,8 +126,16 @@ for (const width of [1400, 375]) {
       await expect(chat).toContainText("schedule.py 3.");
       await expect(chat).toContainText('<img src="https://evil.example/x.png">');
       expect(await chat.locator("img").count()).toBe(0);
-      expect(await chat.locator("a:not([href^='#'])").count()).toBe(0);
+      // The answer's text links nothing but its citation numbers: the one other link is the
+      // cited document's, in its Sources, to the document in the Library.
       const sources = chat.getByRole("list", { name: "Sources" });
+      expect(await chat.locator("a:not([href^='#'])").count()).toBe(1);
+      await expect(
+        sources.getByRole("link", { name: "https://example.com/specs/billing.pdf § Retries" }),
+      ).toHaveAttribute(
+        "href",
+        `/library?namespace=${NAMESPACE}&doc=${encodeURIComponent("https://example.com/specs/billing.pdf")}`,
+      );
       await expect(sources.getByRole("listitem")).toHaveCount(4);
       await expect(sources.getByRole("listitem").first()).toHaveText("1. billing/invoices");
       const one = chat.getByRole("link", { name: "Source 1" });
@@ -159,8 +167,8 @@ test("each turn sends the whole conversation", async ({ page }) => {
   expect(bodies[1]).toEqual({
     stream: true,
     messages: [
-      { role: "user", content: `${ON_MEMORIES}Who owns billing?` },
-      { role: "assistant", content: "Answer 1." },
+      { role: "user", content: `${ON_MEMORIES}Who owns billing?`, speaker: "asker" },
+      { role: "assistant", content: "Answer 1.", speaker: "assistant" },
       { role: "user", content: `${ON_MEMORIES}Since when?` },
     ],
   });
@@ -178,8 +186,26 @@ test("a refusal before the stream and an error event inside it are shown in the 
           detail: { code: "OVERLOADED", message: "the assistant is already answering 4 questions", retry_after_s: 5 },
         },
       });
-    // The route's one error inside a stream ends it: no [DONE] follows.
-    const error = { code: "ASSISTANT_UPSTREAM_FAILED", message: "The native assistant ended the answer with an error" };
+    // The route's one error inside a stream ends it: no [DONE] follows. As
+    // runtime.error_event sends it: a provider's refusal of the request (a 400) is not
+    // retryable; a provider that fails (a 502) is, after 5 s.
+    const error =
+      n === 2
+        ? {
+            code: "ASSISTANT_UPSTREAM_FAILED",
+            message: "the model provider answered HTTP 400",
+            category: "configuration",
+            retryable: false,
+            status: 503,
+          }
+        : {
+            code: "ASSISTANT_UPSTREAM_FAILED",
+            message: "the model provider answered HTTP 502",
+            category: "dependency",
+            retryable: true,
+            retry_after_s: 5,
+            status: 503,
+          };
     return r.fulfill({
       status: 200,
       contentType: "text/event-stream",
@@ -193,11 +219,21 @@ test("a refusal before the stream and an error event inside it are shown in the 
   // The refused question waits in the field.
   await expect(page.getByRole("textbox", { name: "Question" })).toHaveValue("Who owns billing?");
   await page.getByRole("button", { name: "Ask", exact: true }).click();
-  // One sentence; the server did not mark it retryable, so the alert offers no Retry.
-  const failed = page.getByRole("alert").filter({ hasText: "The model stopped before the answer finished." });
-  await expect(failed).toContainText("Your question is kept.");
-  await expect(failed.getByRole("button", { name: "Retry" })).toHaveCount(0);
+  // The server's reason; it did not mark it retryable, so the alert offers no Retry.
+  const refused = page.getByRole("alert").filter({ hasText: "the model provider answered HTTP 400" });
+  await expect(refused).toContainText(
+    "The assistant could not finish this answer: the model provider answered HTTP 400. Your question is kept.",
+  );
+  await expect(refused.getByRole("button", { name: "Retry" })).toHaveCount(0);
   await expect(conversation(page)).toContainText("Partly");
+  // A provider that failed may pass later: the alert offers Retry, with no advice to wait.
+  await ask(page, "Who runs billing?");
+  const failed = page.getByRole("alert").filter({ hasText: "the model provider answered HTTP 502" });
+  await expect(failed).toContainText(
+    "The assistant could not finish this answer: the model provider answered HTTP 502. Your question is kept.",
+  );
+  await expect(failed).not.toContainText("Try again in");
+  await expect(failed.getByRole("button", { name: "Retry" })).toBeVisible();
 });
 
 test("Stop aborts the request", async ({ page }) => {
@@ -295,7 +331,7 @@ for (const width of [360, 400]) {
         ask: true,
         newShown: false,
         small: [],
-        items: ["Memories", "Library", "Runs", "More"].map((text) => ({ text, big: true })),
+        items: ["Memories", "Documents", "Runs", "More"].map((text) => ({ text, big: true })),
       });
     });
 
@@ -388,7 +424,7 @@ test("at 390 px, Ask about this in the document preview opens the sheet, which B
     r.fulfill({ status: 200, json: { ready: true, checks: { assistant: { ok: true, required: false } } } }),
   );
   const uri = "docs/runbooks/handbook-000.md";
-  await page.goto(`/library?doc=${encodeURIComponent(uri)}`, { waitUntil: "domcontentloaded" });
+  await page.goto(`/documents?doc=${encodeURIComponent(uri)}`, { waitUntil: "domcontentloaded" });
   const preview = page.getByRole("dialog", { name: "Runbook 0: lane 0 recovery" });
   const ask = preview.getByRole("button", { name: "Ask AI about this document" });
   await expect(ask).toHaveText("Ask about this");
@@ -398,7 +434,7 @@ test("at 390 px, Ask about this in the document preview opens the sheet, which B
   await expect(field).toBeFocused();
   await expect(panel(page)).toHaveAttribute("data-mode", "sheet");
   await expect(panel(page).getByTestId("assistant-page-chip")).toHaveText(
-    "Includes: Library · document Runbook 0: lane 0 recovery",
+    "Includes: Documents · document Runbook 0: lane 0 recovery",
   );
   expect(await page.evaluate(() => (history.state as { loomSheet?: boolean } | null)?.loomSheet)).toBe(true);
   expect(await violations(page)).toEqual([]);
@@ -406,5 +442,5 @@ test("at 390 px, Ask about this in the document preview opens the sheet, which B
   expect(overflow).toBeLessThanOrEqual(0);
   await page.goBack();
   await expect(panel(page)).toBeHidden();
-  await expect(page.locator("main h1").first()).toHaveText("Library");
+  await expect(page.locator("main h1").first()).toHaveText("Documents");
 });

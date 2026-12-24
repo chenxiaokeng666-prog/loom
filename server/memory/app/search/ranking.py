@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
-from typing import cast
+from typing import Any, cast
 
+from server.core import label_scope
 from server.core.ch import get_client
 from server.core.datetimes import parse_iso_dt
+from server.llm import endpoint_posture
 from server.memory.api.models_search import _MemorySearchHit
 from server.memory.app.search.context import SearchContext
 from server.memory.app.search.knobs import _mention_boost_weight, _resolve_prior_cap
@@ -19,6 +21,7 @@ from server.memory.app.search.scoring import (
 )
 from server.memory.domain.search_types import RANK_SCORE_PRE_RERANK, hit_sort_key
 from server.observability import degradations
+from server.settings import settings
 
 log = logging.getLogger(__package__)
 
@@ -36,16 +39,18 @@ async def _apply_mention_boost(ctx: SearchContext) -> None:
     entities_by_key: dict[str, list[str]] = {}
     missing = [h.memory_key for h in ctx.all_hits if not getattr(h, "entities", None)]
     if missing:
+        params: dict[str, Any] = {"org": ctx.input.org, "keys": missing}
         try:
+            names = await label_scope.where(params, org=ctx.input.org, targets=ctx.namespaces)
             _rows = await get_client().query_all(
-                """
+                f"""
                 SELECT memory_key, any(entities) AS entities
                 FROM loom.memory_embeddings FINAL
-                WHERE org = {org:String} AND namespace IN {nss:Array(String)}
-                  AND memory_key IN {keys:Array(String)} AND tombstoned_at IS NULL
+                WHERE org = {{org:String}} AND {names}
+                  AND memory_key IN {{keys:Array(String)}} AND tombstoned_at IS NULL
                 GROUP BY memory_key
                 """,
-                {"org": ctx.input.org, "nss": list(ctx.namespaces), "keys": missing},
+                params,
             )
             entities_by_key = {
                 str(r["memory_key"]): [str(e) for e in (r["entities"] or []) if e] for r in _rows
@@ -73,19 +78,17 @@ def _apply_global_fusion(ctx: SearchContext) -> None:
     if not all_hits:
         return
     eff_boosts = _effective_ann_boosts(all_hits, rrf_pool=ctx.input.search_mode == "rrf")
-    from server.settings import settings as _fusion_settings
-
     key_boosts = _effective_arm_boosts(
         all_hits,
         component="key_match",
         rrf_pool=ctx.input.search_mode == "rrf",
-        scale=float(_fusion_settings.memory_search_key_match_boost_scale),
+        scale=float(settings.memory_search_key_match_boost_scale),
     )
     # A hand-asserted fact wins a near-tie against a derived row.
     from server.memory.app.search.scoring import asserted_component
     from server.memory.domain.fact_citations import defer_citing_rows as _defer_citing_rows
 
-    _asserted_scale = float(_fusion_settings.memory_search_asserted_boost_scale)
+    _asserted_scale = float(settings.memory_search_asserted_boost_scale)
     asserted_boosts = (
         _effective_arm_boosts(
             all_hits,
@@ -158,7 +161,7 @@ async def _run_external_rerank(ctx: SearchContext) -> None:
     """Pluggable rerank: if the request or namespace names a reranker, send the pool's rows
     that no identifier pin holds to it; it returns a permutation of them (the input order
     when it fails). Yields to chronological_intent (the date-sort above owns the order)."""
-    from server.memory.app.rerank import RerankCandidate, rerank
+    from server.memory.app.rerank import RerankCandidate, endpoint_timeout_s, rerank
 
     input = ctx.input
     if not (ctx.endpoint and ctx.all_hits and not ctx.chronological_intent):
@@ -182,12 +185,17 @@ async def _run_external_rerank(ctx: SearchContext) -> None:
         )
         for h in rest
     ]
-    reranked = await rerank(
-        endpoint=ctx.endpoint,
-        prompt_template=ctx.prompt_template,
-        query=input.query,
-        candidates=candidates,
-    )
+    # Judged by every namespace the candidates come from, in the searched org, not the
+    # request's alone: a search for a bound index may be another org's.
+    with endpoint_posture.carrying((input.org, c.namespace) for c in candidates):
+        reranked = await rerank(
+            endpoint=ctx.endpoint,
+            prompt_template=ctx.prompt_template,
+            query=input.query,
+            candidates=candidates,
+            org=input.org,
+            timeout_s=endpoint_timeout_s(ctx.endpoint, settings.memory_search_rerank_timeout_s),
+        )
     # Candidates map back to their hits by identity: extraction writes a key once per
     # session, so a key names several hits.
     hit_of = {id(c): h for c, h in zip(candidates, rest, strict=True)}

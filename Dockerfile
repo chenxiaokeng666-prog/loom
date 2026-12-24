@@ -9,8 +9,10 @@ COPY --from=ghcr.io/astral-sh/uv:0.12.2@sha256:069a51314a7bb6031777a9273205fe1b0
 WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
+    libjpeg62-turbo-dev \
+    zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
-COPY pyproject.toml uv.lock README.md ./
+COPY pyproject.toml uv.lock README.md hatch_build.py ./
 COPY server ./server
 COPY sdk ./sdk
 # [lemma] (lemmagen3) ships in the image: it is the lexical leg's English
@@ -19,12 +21,13 @@ COPY sdk ./sdk
 # `pip install -e .` without a compiler).
 # [aws] (boto3) ships in the image for `loom export-analytics` and for
 # LOOM_DOCUMENT_OBJECT_STORE=s3 (document originals in a bucket).
-# [code] extras (tree-sitter, numpy) ship in the image: the code-plane
+# [code] extras (tree-sitter) ship in the image: the code-plane
 # workers and the async code.refresh path lazy-import them at runtime,
 # so a plain "." install boots green and then crashes on first ingest.
 # [local-embedder] (fastembed plus onnxruntime) ships in the image: the
 # released stack embeds with it, and the runtime stage carries its default
-# model's pinned files, so a stack started with no network still embeds.
+# model's and the default local reranker's pinned files, so a stack started with
+# no network still embeds and reranks with builtin:local.
 # Dependencies come from uv.lock exactly (--locked: the build fails when the
 # lock no longer matches pyproject.toml; hashes checked) into a venv the
 # runtime stage copies at the same path.
@@ -32,11 +35,13 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=never UV_COMPILE_BYTECO
 RUN uv sync --locked --no-editable --no-cache \
     --extra aws --extra code --extra lemma --extra local-embedder
 
-# The default local embedding model, at its pinned revision and checked by sha256
-# (server/embedding/local_models.py), in a stage keyed on the venv and server/ alone,
-# so a frontend or docs change does not fetch it again.
+# The default local embedding model and the default local reranker (builtin:local), at
+# their pinned revisions and checked by sha256 (server/embedding/local_models.py), in a
+# stage keyed on the venv and server/ alone, so a frontend or docs change does not fetch
+# them again.
 FROM py-builder AS local-models
-RUN LOOM_LOCAL_EMBEDDING_MODEL_DIR=/models /opt/venv/bin/python -m server.embedding.local_models fetch bge-small
+RUN LOOM_LOCAL_EMBEDDING_MODEL_DIR=/models /opt/venv/bin/python -m server.embedding.local_models fetch bge-small \
+    && LOOM_LOCAL_EMBEDDING_MODEL_DIR=/models /opt/venv/bin/python -m server.embedding.local_models fetch-reranker jina-v1-tiny
 
 FROM node:22-alpine@sha256:0a7108bf6c7bf5de370ffb1a3ed6be93d405b43ff159f681a8d18c0e2bc2e402 AS frontend-builder
 WORKDIR /frontend
@@ -147,6 +152,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
          && chmod 0755 /out/bin/scip-clang; \
        fi
 
+# JDK 21, Maven, scip-java and sbt for the JVM compiler tier's harness
+# (scripts/scip_harness/run_jvm_delta.sh), pinned and checked by
+# scripts/install-jvm-toolchain.sh against the checksums in
+# scripts/code-toolchains/jvm-toolchain.env; TARGETARCH picks the JDK.
+FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1 AS jvm-builder
+ARG TARGETARCH
+COPY scripts/install-jvm-toolchain.sh /tmp/jvm/install-jvm-toolchain.sh
+COPY scripts/code-toolchains/jvm-toolchain.env /tmp/jvm/code-toolchains/jvm-toolchain.env
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && bash /tmp/jvm/install-jvm-toolchain.sh --prefix /opt/loom-jvm --arch "${TARGETARCH:-amd64}"
+
 FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1
 # git: the code_ingest worker and async code.refresh maintain the bare
 # repo mirror (fetch + cat-file) by shelling out to git. Mounted repos are
@@ -156,19 +173,20 @@ FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0
 # the compiler tiers run inside it). It needs user namespaces, which Docker's
 # default seccomp profile blocks: see "Repository-job sandbox" in
 # docs/operations/code-index-operations.md for the container options.
-# clang 21, lld, the llvm tools, cmake and ninja: the C++ tier's CMake configure
+# clang 22, lld, the llvm tools, cmake and ninja: the C++ tier's CMake configure
 # (plain http: apt checks the signature against the pinned key).
 COPY --from=cpp-builder /out/llvm.gpg /usr/share/keyrings/llvm.gpg
-RUN echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/trixie/ llvm-toolchain-trixie-21 main" \
+RUN echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/trixie/ llvm-toolchain-trixie-22 main" \
       >/etc/apt/sources.list.d/llvm.list \
     && apt-get update && apt-get install -y --no-install-recommends \
     bubblewrap \
     ca-certificates \
-    clang-21 \
+    clang-22 \
     cmake \
     git \
-    lld-21 \
-    llvm-21 \
+    libjpeg62-turbo \
+    lld-22 \
+    llvm-22 \
     ninja-build \
     xz-utils \
     && rm -rf /var/lib/apt/lists/* \
@@ -190,7 +208,9 @@ COPY --from=go-builder /usr/local/bin/scip-go /usr/local/bin/scip-go
 # so code_scip_ts_delta can run in the workers container (a repository's
 # TypeScript compiler tier refreshes per merge instead of by a host-side run)
 COPY --from=node-builder /usr/local/node /usr/local/node
-ENV PATH=/opt/venv/bin:/usr/local/node/bin:/usr/local/go/bin:$PATH GOFLAGS=-mod=mod GOMODCACHE=/app/var/gomodcache GOCACHE=/app/var/gocache
+# java, javac, jar, mvn, scip-java and sbt on PATH for the JVM harness
+COPY --from=jvm-builder /opt/loom-jvm /opt/loom-jvm
+ENV PATH=/opt/venv/bin:/usr/local/node/bin:/usr/local/go/bin:/opt/loom-jvm/bin:$PATH GOFLAGS=-mod=mod GOMODCACHE=/app/var/gomodcache GOCACHE=/app/var/gocache
 COPY server ./server
 COPY sdk ./sdk
 # Schema migrations: the `/v1/admin/schema.status` endpoint reads these
@@ -203,8 +223,8 @@ COPY schemas ./schemas
 # harness missing, whatever toolchain the image carries.
 COPY scripts/scip_harness ./scripts/scip_harness
 COPY scripts/serve.sh ./scripts/serve.sh
-# code.calibrate reads its probe corpus from bench/fixtures at a path
-# hard-coded relative to the handler — without this COPY the op 422s
+# code.calibrate reads its probe corpus from bench/fixtures
+# (server.core.paths.CODE_CALIBRATION_PROBES): without this COPY the op 422s
 # in-container ("probe corpus missing").
 COPY bench/fixtures ./bench/fixtures
 # mentor.guide serves the agent guide (SKILL.md, reference.md) from here.
@@ -212,9 +232,9 @@ COPY skills/loom ./skills/loom
 # help.search and help.get read the documentation from here (its Markdown; the
 # screenshots under docs/images/ stay out of the build context, .dockerignore).
 COPY docs ./docs
-# Dev tooling — loom_init.py, loom_ingest.py, verify_audit_chain.py, backup
-# and restore. Migrations run in the server's startup lifespan; these ship for
-# `docker exec` operational tasks (token mint, knowledge ingest, audit verification).
+# Dev tooling — loom_init.py, loom_ingest.py, backup and restore. Migrations run in
+# the server's startup lifespan; these ship for `docker exec` operational tasks
+# (token mint, knowledge ingest).
 COPY dev ./dev
 # Built React/Vite dashboard. Served at / (index.html) and /assets/*.
 # If this layer is missing, dashboard pages return 503 — admin endpoints
@@ -259,6 +279,7 @@ HEALTHCHECK --interval=10s --timeout=5s --start-period=900s --retries=3 \
 # The web tier: scripts/serve.sh says how it starts and stops. On SIGTERM Loom
 # answers not-ready for LOOM_SHUTDOWN_READY_DELAY_S (15 s) while it serves, uvicorn
 # then waits at most LOOM_GRACEFUL_SHUTDOWN_S (10 s) for in-flight requests, the
-# lifespan drains take at most 40 s (server/boot.py SHUTDOWN_DRAIN_BUDGET_S), and
-# participant retirement runs last: compose's stop_grace_period is 75 s.
+# lifespan drains take at most 40 s (server/core/instances.py
+# SHUTDOWN_DRAIN_BUDGET_S), and participant retirement runs last: compose's
+# stop_grace_period is 75 s.
 CMD ["/app/scripts/serve.sh"]

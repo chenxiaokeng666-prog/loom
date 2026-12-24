@@ -6,7 +6,6 @@ from __future__ import annotations
 import pytest
 
 from server.core.vectors import patch_parts as P
-from server.core.vectors.quantized_setting import set_quantized_codes_supported
 from server.core.vectors.search_settings import vector_search_settings
 from server.memory.app.retrieval import vector_search
 from tests.unit.test_memory_search_service import StubCH, _q
@@ -15,10 +14,8 @@ from tests.unit.test_memory_search_service import StubCH, _q
 @pytest.fixture(autouse=True)
 def _fresh():
     P.reset()
-    set_quantized_codes_supported(True)
     yield
     P.reset()
-    set_quantized_codes_supported(None)
 
 
 class _CH(StubCH):
@@ -93,22 +90,24 @@ async def test_fact_codes_first_follows_the_mode_and_the_probe() -> None:
     P.reset()
     assert await P.fact_codes_first(_CH(0), settings_obj=s) is False  # pinned off
     s.memory_search_fact_codes_first = "on"
-    set_quantized_codes_supported(False)
-    assert await P.fact_codes_first(_CH(0), settings_obj=s) is False  # server lacks the name
-    set_quantized_codes_supported(True)
     s.vector_search_quantized_codes = False
     assert await P.fact_codes_first(_CH(0), settings_obj=s) is False  # deployment flag off
 
 
-def test_vector_search_settings_quantized_override() -> None:
-    assert "vector_search_use_quantized_codes = 1" in vector_search_settings()
-    assert vector_search_settings(quantized=False, fetch_multiplier=10.0) == ""
-    on = vector_search_settings(quantized=True, fetch_multiplier=1.0)
+def test_vector_search_settings_quantized_override(settings_override) -> None:
+    settings_override(vector_scan_concurrent_read_min_rows=0)
+    assert "vector_search_use_quantized_codes = 1" in vector_search_settings(limit=60)
+    assert vector_search_settings(limit=60, quantized=False, fetch_multiplier=10.0) == ""
+    on = vector_search_settings(limit=100, quantized=True, fetch_multiplier=1.0)
     assert on == (
         "SETTINGS vector_search_index_fetch_multiplier = 1.0, vector_search_use_quantized_codes = 1"
     )
-    set_quantized_codes_supported(False)
-    assert vector_search_settings(quantized=True) == ""
+
+
+def test_quantized_true_still_needs_the_deployment_switch(settings_override) -> None:
+    # A cell that holds codes-first off reads full precision whatever a caller passes.
+    settings_override(vector_search_quantized_codes=False, vector_scan_concurrent_read_min_rows=0)
+    assert vector_search_settings(limit=60, quantized=True) == ""
 
 
 def _fact_sql(ch: StubCH) -> str:
@@ -146,14 +145,18 @@ async def test_main_leg_carries_the_codes_flag_only_on_a_patch_free_table() -> N
 
 
 @pytest.mark.asyncio
-async def test_exact_scan_opens_its_own_settings_block_before_the_thread_pin(monkeypatch) -> None:
-    from server.settings import settings
-
-    monkeypatch.setattr(settings, "memory_search_fact_leg_max_threads", 4)
+@pytest.mark.parametrize(
+    ("rows", "head"),
+    [(0, "max_threads = 4,"), (1024, "merge_tree_min_rows_for_concurrent_read = 1024,")],
+)
+async def test_exact_scan_opens_its_own_settings_block_before_the_thread_pin(
+    settings_override, rows: int, head: str
+) -> None:
+    settings_override(memory_search_scan_max_threads=4, vector_scan_concurrent_read_min_rows=rows)
     ch = _CH(5)
     await vector_search(_q(execution_planes=["fact"]), ch=ch)
-    sql = _fact_sql(ch)
-    assert _settings_tail(sql).lstrip().startswith("max_threads = 4,")
+    tail = _settings_tail(_fact_sql(ch)).lstrip()
+    assert tail.startswith(head) and "max_threads = 4," in tail
 
 
 @pytest.mark.asyncio

@@ -9,6 +9,7 @@ in the current schema's shape and says whether it is current.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime
 from typing import Any
@@ -20,7 +21,8 @@ from server.identity.app.request_scope import request_narrowed
 from server.identity.domain.read_scope import effective_read_scope, resolve_read_filters
 from server.memory.api.models_crud import MemorySetInput
 from server.memory.api.models_profile import (
-    ProfileSchemaInput,
+    ProfileSchemaClearInput,
+    ProfileSchemaGetInput,
     ProfileSchemaOutput,
     ProfileSchemaSetInput,
     ProfileStructuredInput,
@@ -38,7 +40,9 @@ from server.settings import settings
 async def handle_profile_schema_set(input: ProfileSchemaSetInput) -> ProfileSchemaOutput:
     """Set the namespace's profile schema. A changed schema leaves every
     profile built under the old one `stale` until the worker rebuilds it."""
-    props = profile_schema.parse(input.json_schema)
+    # On a worker thread: the patterns of one schema can take seconds to compile, and the
+    # event loop serves other requests between two of them.
+    props = await asyncio.to_thread(profile_schema.parse, input.json_schema)
     now = naive_utc_now()
     row = {
         "org": input.org,
@@ -54,7 +58,7 @@ async def handle_profile_schema_set(input: ProfileSchemaSetInput) -> ProfileSche
     return _output(row)
 
 
-async def handle_profile_schema_get(input: ProfileSchemaInput) -> ProfileSchemaOutput:
+async def handle_profile_schema_get(input: ProfileSchemaGetInput) -> ProfileSchemaOutput:
     """The namespace's profile schema, its hash, and who set it when. A token
     narrowed to one user reads the schema but not the subject that set it."""
     with own_write_reads():  # an admin reads right after setting it, on any replica
@@ -67,7 +71,7 @@ async def handle_profile_schema_get(input: ProfileSchemaInput) -> ProfileSchemaO
     return out
 
 
-async def handle_profile_schema_clear(input: ProfileSchemaInput) -> ProfileSchemaOutput:
+async def handle_profile_schema_clear(input: ProfileSchemaClearInput) -> ProfileSchemaOutput:
     """Clear the schema: no profile is built or rebuilt for the namespace, and
     reads answer `no_schema`. The profiles already built stay, as memory rows
     their users' erasure removes. Answers the schema it cleared (`found` true), or
@@ -163,7 +167,7 @@ async def handle_profile_structured(input: ProfileStructuredInput) -> ProfileStr
         if schema is None:
             return ProfileStructuredOutput(status="no_schema")
         try:
-            props = profile_schema.parse(json.loads(schema["schema_json"]))
+            props = profile_schema.parse_stored(schema["schema_json"])
         except (ValueError, ValidationError):
             # A stored schema that no longer parses is the namespace's to fix, never
             # the reader's: the worker builds nothing under it either.

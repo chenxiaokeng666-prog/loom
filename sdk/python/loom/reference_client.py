@@ -26,7 +26,9 @@ Every method is fail-soft by default: a 5xx after the transport's retries, a
 429 past the wait budget, or any 4xx comes back as `CallResult(ok=False,
 code=...)` instead of an exception, so a hook inside someone else's session
 degrades to "no memory this turn" rather than a stack trace. Construct with
-`fail_soft=False` to get the SDK's typed exceptions instead.
+`fail_soft=False` to get the SDK's typed exceptions instead. Construction itself
+raises for a `base_url` or an `api_key` the transport refuses; every call after it
+is fail-soft.
 """
 
 from __future__ import annotations
@@ -38,9 +40,11 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from loom._address import op_name_shown, op_path
+from loom.capabilities import read_every_op
 from loom.errors import LoomError
 from loom.run import RECALL_READ_PATHS, run_header
-from loom.transport import Transport, consumer_label
+from loom.transport import Transport, consumer_label, first_key
 
 # Traffic classes `namespace.register` accepts as `traffic_class`.
 TRAFFIC_CLASSES: tuple[str, ...] = ("production", "interactive", "bench")
@@ -133,9 +137,11 @@ class CallResult:
 
     def require(self, *fields: str) -> dict[str, Any]:
         """The response with the named fields asserted present. Unknown fields
-        are never an error — a client ignores what it does not know."""
+        are never an error — a client ignores what it does not know. The text of a
+        failed call names `op` as the refusal of an op name does: only when it is 1 to
+        64 characters of printable ASCII."""
         if not self.ok:
-            raise MissingField(f"{self.op}: call failed [{self.code}] {self.error}")
+            raise MissingField(f"{op_name_shown(self.op)}: call failed [{self.code}] {self.error}")
         missing = [f for f in fields if f not in self.data]
         if missing:
             raise MissingField(f"{self.op}: response lacks {missing}")
@@ -229,14 +235,14 @@ class ReferenceClient:
         self.agent = agent
         self.user_id = user_id
         self.session_id = session_id
-        self.consumer = normalize_consumer(consumer)
+        self.consumer: str = normalize_consumer(consumer)
         self.timeout_s = timeout_s
-        self.fail_soft = fail_soft
-        self.max_retry_wait_s = max(0.0, float(max_retry_wait_s))
+        self.fail_soft: bool = fail_soft
+        self.max_retry_wait_s: float = max(0.0, float(max_retry_wait_s))
         self.run_id: str | None = None
         # Counters a bench or a dashboard reads: HTTP attempts (retries
         # included), calls per op, failures per code.
-        self.attempts = 0
+        self.attempts: int = 0
         self.calls_by_op: dict[str, int] = {}
         self.failures_by_code: dict[str, int] = {}
         self.catalogue: ProbeReport | None = None
@@ -244,10 +250,9 @@ class ReferenceClient:
         # an open run are labelled only through a transport that takes `extra_headers`.
         self._owns_transport = transport is None
         self._labels_calls = transport is None or _takes_extra_headers(transport)
-        self._transport: Any = transport or Transport(
+        self._transport: Any = transport or Transport(  # no timeout of its own: `_timeout_for`
             base_url or os.environ.get("LOOM_BASE_URL", "http://localhost:7777"),
-            api_key or os.environ.get("LOOM_API_KEY"),
-            timeout_s,
+            first_key(api_key, os.environ.get("LOOM_API_KEY")),
             ratelimit_max_wait_s=self.max_retry_wait_s,
             consumer=self.consumer,
         )
@@ -279,6 +284,17 @@ class ReferenceClient:
         header = run_header(self.run_id) if self._labels_calls else {}
         return {"extra_headers": header} if header else {}
 
+    def _timeout_for(self, op: str) -> float | None:
+        """The `timeout_s` a call passes: the client's own, unless the op declares a longer
+        one; then None to the transport this client built (it reads that long and connects
+        within its default), or the declared timeout to a transport the caller passed."""
+        from loom.ops import spec  # generated; imported lazily to keep import time low
+
+        s = spec(op)
+        if s is None or s.client_timeout_s <= self.timeout_s:
+            return self.timeout_s
+        return None if self._owns_transport else float(s.client_timeout_s)
+
     def identity(self, op: str) -> dict[str, Any]:
         """The identity fields every request carries for this op."""
         ident: dict[str, Any] = {"org": self.org}
@@ -292,7 +308,8 @@ class ReferenceClient:
                 ident["session_id"] = self.session_id
             # On a recall read (RECALL_READ_PATHS) a body run_id filters to the run's own
             # rows; `call` labels every call with the run's header, those reads included.
-            if self.run_id and op.startswith("memory.") and f"/v1/{op}" not in RECALL_READ_PATHS:
+            # The path is joined, not formatted: a `str` subclass may format as another text.
+            if self.run_id and op.startswith("memory.") and "/v1/" + op not in RECALL_READ_PATHS:
                 ident["run_id"] = self.run_id
         return ident
 
@@ -323,20 +340,34 @@ class ReferenceClient:
         with_identity: bool = True,
     ) -> CallResult:
         """POST /v1/<op> with the identity merged in (the transport adds the
-        consumer tag). The transport retries per its policy and waits out a
-        429 for at most `max_retry_wait_s`; a failure is a
-        `CallResult(ok=False)` unless `fail_soft=False`."""
+        consumer tag). Unset, `timeout_s` is the client's, or the op's declared
+        `client_timeout_s` where that is longer, which the transport this client built
+        applies to the read alone (`_timeout_for`). The transport retries per its policy
+        and waits out a 429 for at most `max_retry_wait_s`; a failure is a
+        `CallResult(ok=False)` unless `fail_soft=False`. A value that is no dotted
+        identifier fails with a `ValueError` and nothing is sent: the result's `op` is the
+        value as given, and `calls_by_op` counts it under that value when it is a text,
+        else under the words the refusal names it by."""
+        t0 = time.perf_counter()
+        try:
+            # The first statement that reads `op`: nothing below is given a value that is
+            # no op name, and its refusal is a failed call like any other.
+            path = op_path(op)
+        except ValueError as e:
+            counted = op if isinstance(op, str) else op_name_shown(op)
+            self.calls_by_op[counted] = self.calls_by_op.get(counted, 0) + 1
+            self.attempts += 1
+            return self._fail(op, "ValueError", str(e), 1, t0, (), exc=e)
         body: dict[str, Any] = dict(payload or {})
         if with_identity:
             body = {**self.identity(op), **body}
         body, dropped = self.guard_request(op, body)
         self.calls_by_op[op] = self.calls_by_op.get(op, 0) + 1
-        t0 = time.perf_counter()
         try:
             r = await self._transport.post_with_meta(
-                f"/v1/{op}",
+                path,
                 body,
-                timeout_s=timeout_s if timeout_s is not None else self.timeout_s,
+                timeout_s=timeout_s if timeout_s is not None else self._timeout_for(op),
                 **self._run_label(),
             )
         except Exception as e:  # noqa: BLE001 — fail-soft: never crash the host session
@@ -420,25 +451,30 @@ class ReferenceClient:
     async def _read_catalogue(self) -> tuple[str, str, list[str], dict[str, list[str]]]:
         """(source, build_commit, served op names, request fields by op) from
         `ops.capabilities`; `("none", "", [], {})` when it does not answer."""
+
+        async def read(body: dict[str, Any]) -> dict[str, Any] | None:
+            r = await self.call("ops.capabilities", body, with_identity=False)
+            return r.data if r.ok and isinstance(r.data.get("ops"), list) else None
+
         saved = self.fail_soft
         # a probe miss is expected, not a failure: the counters a bench prints
         # must not count the probe's own misses
         saved_failures = dict(self.failures_by_code)
         self.fail_soft = True
         try:
-            r = await self.call("ops.capabilities", {}, with_identity=False)
+            data = await read_every_op(read)
         finally:
             self.fail_soft = saved
             self.failures_by_code = saved_failures
-        if not (r.ok and isinstance(r.data.get("ops"), list)):
+        if data is None:
             return "none", "", [], {}
-        ops = [str(o.get("name", "")) for o in r.data["ops"] if isinstance(o, dict)]
+        ops = [str(o.get("name", "")) for o in data["ops"] if isinstance(o, dict)]
         fields = {
             str(o["name"]): [str(f) for f in o.get("request_fields", [])]
-            for o in r.data["ops"]
+            for o in data["ops"]
             if isinstance(o, dict) and o.get("name")
         }
-        return "ops.capabilities", str(r.data.get("build_commit", "")), ops, fields
+        return "ops.capabilities", str(data.get("build_commit", "")), ops, fields
 
     # -- namespace registration (the first call) ---------------------------------
 
@@ -454,20 +490,25 @@ class ReferenceClient:
     ) -> CallResult:
         """`namespace.register` with an owner and a traffic class — the first
         call a consumer makes (every live namespace has an
-        owner row; a bare first write registers one with the token subject
-        as owner, this call names the owner and the class explicitly).
+        owner row; a bare first write registers one naming the person whose
+        own token wrote as owner, or nobody for a service account's token;
+        this call names the owner and the class explicitly).
 
-        `kind` defaults to `bench` for the bench class and `memory` otherwise.
+        `kind` is sent when given, else `memory` for a class other than
+        `bench`. The bench class sends none: the server registers a new name
+        that holds no rows as `bench`, keeps the kind of a registered
+        namespace, and leaves the kind of a name that holds rows to its name.
         Never sets `retention_days`: a per-namespace retention is a TTL
         clause on eight tables."""
         if traffic_class not in TRAFFIC_CLASSES:
             raise ValueError(
                 f"traffic_class must be one of {TRAFFIC_CLASSES}, got {traffic_class!r}"
             )
+        sent_kind = kind or (None if traffic_class == "bench" else "memory")
         body: dict[str, Any] = {
             "owner_email": owner_email,
             "description": description or f"{self.consumer} ({traffic_class})",
-            "kind": kind or ("bench" if traffic_class == "bench" else "memory"),
+            **({"kind": sent_kind} if sent_kind else {}),
             "tags": list(dict.fromkeys(list(tags) + [f"consumer:{self.consumer}"])),
             "traffic_class": traffic_class,
         }
@@ -549,8 +590,8 @@ class ReferenceClient:
         weight: int = 1,
         source: str | None = None,
     ) -> CallResult:
-        """`memory.outcome` by key: `used` says the agent relied on the row,
-        `positive` / `negative` say how the work it relied on ended.
+        """`memory.outcome` by key: `used` says the agent used the row,
+        `positive` / `negative` say how the work it was used in ended.
         `source` defaults to the consumer tag so the
         feedback joins the consumer's own traffic."""
         return await self.call(

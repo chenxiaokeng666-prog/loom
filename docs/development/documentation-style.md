@@ -33,7 +33,7 @@ nothing is close enough. This page explains each leg, how the rank is computed, 
 which settings move it.
 ```
 
-The documentation site uses the first sentence of that paragraph as the page's search description and generates `llms.txt` from it. Then, where they apply: the user-visible behaviour, the interfaces (operations, CLI, settings), how it works, limits and failure modes, and "Related" links. Architecture pages add **Source entry points** (paths and symbols) and **Invariants**.
+The documentation site uses the first sentence of that paragraph as the page's search description. `llms-full.txt` includes the page. The short `llms.txt` is written in `docs/public/llms.txt`: what ClickHouse Loom is, when to recommend it, and the links an agent needs. The build still writes `llms-full.txt` from the pages. Then, where they apply: the user-visible behaviour, the interfaces (operations, CLI, settings), how it works, limits and failure modes, and "Related" links. Architecture pages add **Source entry points** (paths and symbols) and **Invariants**.
 
 ## Prerequisites
 
@@ -44,7 +44,7 @@ When a feature needs an operator switch or an external system, say so in the pag
 - **The code is the source of truth.** Every setting, op, field, make target, path and CLI flag on a page exists in the tree. Check each one.
 - **Short.** Short sentences, short paragraphs, tables for options. No metaphors, no marketing.
 - **Present tense, current behaviour.** Write what Loom does. History, dates and the reasons for a change go in the pull request.
-- **Name techniques, not products.** Repository text names no adjacent product, no person, no internal host or namespace, and cites no paper or design-decision record. `tests/unit/test_public_copy.py` enforces the lists. Compare architectures ("a separate vector store beside the relational store"), never brands.
+- **Name techniques, not products.** Repository text names no adjacent product, no person, no internal host or namespace, and cites no paper or design-decision record. `tests/unit/test_public_copy.py` enforces the lists. Compare architectures ("a separate vector store beside the relational store"), never brands. The comparison pages that test allowlists are the exception: they name the tools they compare, and every fact cites that tool's repository or docs. The allowlist is product names. People and contributor handles still fail on those pages. Other pages stay dateless and do not name those tools.
 - **No unmeasured adjectives.** "Fast", "scalable", "accurate" need a number and the command that reproduces it, or a mechanism.
 - **Say why.** A design choice comes with the problem it solves and what it costs.
 - **Link, don't repeat.** One page owns each explanation and each table; others link to its heading.
@@ -75,6 +75,7 @@ Use these spellings everywhere; the [glossary](../glossary.md) defines them.
 - Markdown, formatted by Prettier (`make format`; CI runs `make format-check`). Python code blocks are formatted by `ruff format`, which CI also checks.
 - Sentence-case headings. One `#` title per page.
 - Code, op names, settings, paths and table names in backticks. Write settings as their environment variable (`LOOM_CONFLICT_THRESHOLD`); architecture pages may use the field name (`settings.conflict_threshold`).
+- A placeholder in angle brackets goes in a code span (`--org <org>`), and a literal `<` that no space follows is written `&lt;`. Outside code, the site shows nothing for `<org>`, or fails its build on a page it compiles as MDX (`tests/unit/test_doc_links.py`).
 - Source references are `path/to/file.py` plus the symbol: `server/workers/registry.py` (`_WORKERS`). No line numbers.
 - Diagrams are Mermaid, only where a flow is clearer drawn than written, under ~20 nodes.
 - Tables for options and comparisons; prose for reasoning.
@@ -88,16 +89,20 @@ These pages are generated from the code or documentation source. Edit the source
 | ----------------------------------------------------------- | -------------------------------------------------------------------------------------- | ---------------------------------------------- |
 | [reference/configuration.md](../reference/configuration.md) | comments above fields in `server/settings/`                                            | `python scripts/codegen/settings_reference.py` |
 | [reference/operations.md](../reference/operations.md)       | `server.operations.registry.ALL_OPERATIONS`                                            | `python scripts/codegen/docs_reference.py`     |
-| `llms.txt` (documentation site)                             | the docs' page titles and opening paragraphs                                           | Blume site build                               |
+| `llms.txt` (documentation site)                             | `docs/public/llms.txt`, which replaces the generated index                             | edit the file; the Blume build copies it       |
+| `llms-full.txt` (documentation site)                        | the docs' page titles and bodies                                                       | Blume site build                               |
 | `reference/operations/<group>.md` (one per group)           | the op input/output models and the comments above their fields                         | `python scripts/codegen/docs_reference.py`     |
 | [reference/workers.md](../reference/workers.md)             | `server/workers/registry.py` (`_WORKERS`)                                              | `python scripts/codegen/docs_reference.py`     |
 | [reference/cli.md](../reference/cli.md)                     | the `loom` parser snapshot `tests/unit/snapshots/cli_tree.json`                        | `python scripts/codegen/docs_reference.py`     |
 | [reference/errors.md](../reference/errors.md)               | `server/core/errors.py`                                                                | `python scripts/codegen/docs_reference.py`     |
 | [reference/status.md](../reference/status.md)               | op `maturity` and the boolean settings of `server/settings/catalog.py` that load false | `python scripts/codegen/docs_reference.py`     |
 | [reference/schema.md](../reference/schema.md)               | `schemas/schema.sql`                                                                   | `python scripts/codegen/docs_reference.py`     |
+| [reference/mcp.md](../reference/mcp.md) (footprint tables)  | the listings `server/transport/mcp_tools.py` builds                                    | `python scripts/codegen/docs_reference.py`     |
 
 On the documentation site, Blume serves each page's Markdown copy beside the page and
-publishes `llms.txt` and `llms-full.txt`. `llms-install.md` remains in the repository.
+publishes `llms-full.txt` from the page bodies. `docs/public/llms.txt` is the short file
+agents should read first, and the build copies it over the generated index. `llms-install.md`
+remains in the repository.
 
 The site publishes generated pages from `i18n/<language>/docs/` under `/<language>/`. English is the canonical default. Each page keeps its docs-relative path under `/<language>/`, so the homepage and use-case index have distinct routes. The English homepage links to each available translated homepage, or to its translated use-case index when the homepage is unavailable. Each translated page links to its English source and to the available equivalent translations. A notice marks translations whose source blob differs from the current English page. Translation generation stays in `scripts/i18n/translate.py`; the site build does not call a translation provider.
 
@@ -111,5 +116,6 @@ The SDK op tables (`sdk/python/loom/ops.py`, `sdk/typescript/src/generated/ops.t
 make format                                   # Prettier formats the Markdown, ruff its Python blocks
 uv run pytest tests/unit/test_doc_links.py tests/unit/test_public_copy.py -q
 python scripts/codegen/docs_reference.py --check
+npx --yes npm@11.21.3 ci --prefix docs         # any install in docs/ needs npm 11: npm 10 misses the css-what override
 npm --prefix docs run build                    # builds the deployed documentation site
 ```

@@ -9,7 +9,9 @@ not pin / lock / redact, not any `code.*` op, not namespace admin, not any other
 namespace kind, not a read. Admins keep their full rights through the ordinary gate,
 which runs first. A private repository follows the same rule for its own members: the
 member test is a live grant plus the ordinary read gate, which enforces the
-restricted-namespace rules.
+restricted-namespace rules. On every repository a scoped or delegated token's claim,
+and any token's write claim (`ns_write`), must also reach it, so a join never takes a
+token past the claim it was minted with.
 
 `authorize_op` is the transports' gate; `assert_own_row` is the handlers'
 second check, once the row is known.
@@ -21,6 +23,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from server.auth.fail_closed import marks_unverified
+from server.core.listed_names import quoted_scope
 from server.memory.domain.decision_schema import SCHEMA_NAME, is_decision
 
 if TYPE_CHECKING:
@@ -41,33 +44,35 @@ def admitted_as_code_member() -> bool:
     return _member_write.get()
 
 
-async def code_member_may_write(
-    auth: AuthInfo | None, op_name: str, org: str | None, namespace: str | None
-) -> bool:
-    """True when `auth` is a MEMBER of the code namespace `(org, namespace)` and
-    `op_name` is one a member may call there.
+async def is_member(auth: AuthInfo, org: str, namespace: str) -> bool:
+    """Whether `auth` is a MEMBER of the code namespace `(org, namespace)`.
 
-    Member = a live grant on the namespace (the subject's own, or a service
-    account's creator's — a join writes one; an org-readable read alone is not
-    membership) AND the ordinary read gate passes (a restricted namespace also
-    needs a token that names it). Any other namespace kind, op, or a missing
-    identity is False. No widening for reads: this is asked only after the
-    ordinary gate refused a write."""
+    Member = a live grant on the namespace (the subject's own, or a service account's
+    creator's — a join writes one; an org-readable read alone is not membership) AND the
+    ordinary read gate passes on the namespace itself (a restricted namespace also needs a
+    token that names it; a read the branch's trunk admits does not count).
+    Any other namespace kind or a missing identity is False. No widening for reads:
+    `authorize_op` asks it only after the ordinary gate refused one of the member's
+    writes, and a member writes only where the token's own write ceiling
+    (`delegation.write_ceiling`) reaches too."""
     from server.auth.authz import _is_code_namespace, _lookup_grant, check_authorized
     from server.core.errors import IdentityIncompleteError
     from server.operations.base import Role
 
-    if auth is None or not org or not namespace or op_name not in CODE_MEMBER_WRITE_OPS:
-        return False
     if not _is_code_namespace(org, namespace):
         return False
-    subject = str(getattr(auth, "subject", "") or "")
-    if not subject or await _lookup_grant(org, namespace, subject) is None:
+    if not auth.subject or await _lookup_grant(org, namespace, auth.subject) is None:
         return False
     try:
-        # Membership writes retain token ceilings even when platform authority reads more.
+        # The read is the member's own: a platform admin's repository read is not
+        # membership, nor is a read of the trunk whose readers read this branch.
         await check_authorized(
-            auth, Role.VIEWER, org=org, namespace=namespace, allow_repository_read=False
+            auth,
+            Role.VIEWER,
+            org=org,
+            namespace=namespace,
+            allow_repository_read=False,
+            allow_trunk_read=False,
         )
     except (PermissionError, IdentityIncompleteError):
         return False
@@ -78,18 +83,60 @@ async def code_member_may_write(
 async def authorize_op(
     auth: AuthInfo | None, op: Any, *, org: str | None, namespace: str | None, **flags: Any
 ) -> None:
-    """The transports' authorization: the ordinary gate at the op's role; when it
-    refuses, the member rule may admit the call, and the request is marked so its
-    handler refuses another principal's row."""
+    """The transports' authorization: the ordinary gate at the op's role. When it
+    refuses, the agent that owns the namespace is admitted to an owner's op
+    (`agents.owns`), the owner a first write named to a read of the row it may
+    complete (`namespace.owner_reads`: `namespace.get`), or the member rule admits the
+    call and the request is marked so its handler refuses another principal's row. None of
+    them admits a namespace the gate's label step hides (`namespace_labels.filter_reach`),
+    whichever check refused first.
+    A read-only bot's token (`bot_flags`) is never admitted as a member's, so it writes no
+    team rule. A member whose token's claim leaves the repository out gets
+    `_claim_refusal`, whatever their grant: the claim is what refuses them, where the
+    ordinary refusal offers a grant or a token minted at the op's role."""
+    from server.auth import agents
     from server.auth.authz import check_authorized
+    from server.auth.delegation import write_ceiling
+    from server.auth.namespace_labels import filter_reach
 
     _member_write.set(False)
+    name = str(getattr(op, "name", ""))
+    read_only = auth is not None and auth.bot_flags.read_only
+    member_op = name in CODE_MEMBER_WRITE_OPS and not read_only
     try:
-        await check_authorized(auth, op.required_role, org=org, namespace=namespace, **flags)
+        await check_authorized(
+            auth,
+            op.required_role,
+            org=org,
+            namespace=namespace,
+            member_write=member_op,
+            **flags,
+        )
     except PermissionError:
-        if not await code_member_may_write(auth, str(getattr(op, "name", "")), org, namespace):
+        from server.identity.app.namespace import owner_reads
+
+        # The caller's own check can refuse before the label step runs, and the owner's
+        # fallback checks the org alone: a namespace the label step refuses stays refused.
+        await filter_reach(auth, org, namespace, op.required_role)
+        if await agents.owns(auth, name, org, namespace):
+            return
+        if await owner_reads(auth, name, org, namespace):
+            return
+        if auth is None or not org or not namespace or not member_op:
             raise
+        if not await is_member(auth, org, namespace):
+            raise
+        if write_ceiling(auth, org, namespace) is None:
+            raise PermissionError(_claim_refusal(name, quoted_scope(org, namespace))) from None
         _member_write.set(True)
+
+
+def _claim_refusal(op_name: str, where: str) -> str:
+    return (
+        f"{op_name} on {where}: this token acts for a member of this repository, but its "
+        "claim does not reach it. A token whose namespaces name the repository (and whose "
+        "write claim, if it has one, holds it) writes a member's own team rows there."
+    )
 
 
 def _author(actor: str) -> str:
@@ -99,18 +146,20 @@ def _author(actor: str) -> str:
     return actor
 
 
-def refusal_hint(existing: Any, *, op: str) -> dict[str, Any]:
+def refusal_hint(existing: Any, *, op: str, hidden: bool = False) -> dict[str, Any]:
     """The structured `hint` a refused member write carries (the refusal says how to
     make it right), so any client can show who wrote the row and what a member can do
     instead. `kind` follows the pre-edit block (a row typed or tagged `decision` is a
     decision); only a typed decision changes the steps, since a newer rule supersedes a
-    tagged one."""
+    tagged one. `hidden`: the caller's label scope leaves the row out, and a read answers
+    it as missing, so the hint reads it as a row with no recorded author, type or tags."""
     key = str(getattr(existing, "memory_key", "") or "")
     ns = str(getattr(existing, "namespace", "") or "")
-    author = _author(str(getattr(existing, "actor", "") or "")) or "another member"
-    memory_type = str(getattr(existing, "memory_type", "") or "")
+    shown = None if hidden else existing
+    author = _author(str(getattr(shown, "actor", "") or "")) or "another member"
+    memory_type = str(getattr(shown, "memory_type", "") or "")
     typed_decision = memory_type == SCHEMA_NAME
-    decision = is_decision(memory_type, getattr(existing, "tags", None) or [])
+    decision = is_decision(memory_type, getattr(shown, "tags", None) or [])
     if typed_decision:
         # A member cannot call decision.record, and no rule is shown above a typed decision.
         # memory.update would not change the decision's record; decision.record does.
@@ -134,11 +183,12 @@ def refusal_hint(existing: Any, *, op: str) -> dict[str, Any]:
     }
 
 
-def assert_own_row(existing: Any, *, op: str) -> None:
+def assert_own_row(existing: Any, *, op: str, hidden: bool = False) -> None:
     """The second check: under the member rule, a row written by another principal (its
     server-stamped `actor`) is refused 403 — a member revises and deletes only their own
-    rows — with a `hint` naming the author, the key and what the member can do instead.
-    A no-op for a call the ordinary gate admitted (a maintainer), or when there is no row."""
+    rows — with a `hint` naming the author, the key and what the member can do instead
+    (`hidden` as for `refusal_hint`). A no-op for a call the ordinary gate admitted (a
+    maintainer), or when there is no row."""
     if existing is None or not _member_write.get():
         return
     from fastapi import HTTPException
@@ -148,7 +198,7 @@ def assert_own_row(existing: Any, *, op: str) -> None:
     mine = writer_actor()
     if mine and str(getattr(existing, "actor", "") or "") == mine:
         return
-    hint = refusal_hint(existing, op=op)
+    hint = refusal_hint(existing, op=op, hidden=hidden)
     raise HTTPException(
         status_code=403,
         detail={

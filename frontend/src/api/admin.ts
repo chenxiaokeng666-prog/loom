@@ -2,7 +2,9 @@
 // in that view's chunk and the shell evaluates only the functions it calls. Importers
 // still import from `api.ts`.
 import { post } from "../api";
-import type { Identity, RequestOpts } from "../api";
+import type { BudgetStatus, ClaimReleaseResponse, ConnectedAgentRow, Identity, RequestOpts } from "../api";
+import type { PersonAlias } from "./aliases";
+import type { DocumentReview, DocumentRulesOut } from "./knowledge";
 
 /** One row of the coding agent's own spend (`server/insights/api/models_cost.py`). */
 export interface AgentSpendRow {
@@ -35,7 +37,7 @@ export async function getAgentSpend(
 }
 
 /** The last `days` days, today included, as the inclusive UTC dates the cost ops take. */
-function lastDays(days: number): { from_date: string; to_date: string } {
+export function lastDays(days: number): { from_date: string; to_date: string } {
   const day = (d: Date) => d.toISOString().slice(0, 10);
   const today = new Date();
   return { from_date: day(new Date(today.getTime() - (days - 1) * 86_400_000)), to_date: day(today) };
@@ -162,7 +164,9 @@ export interface MentorHint {
   severity: MentorSeverity;
   text: string;
   ops: string[];
-  // The counts the rule fired on — checkable, never a value.
+  // The counts the rule fired on — checkable, never a value. For a hint about one key or
+  // one key prefix, also the name `mentor.brief` read from the request ledger for this
+  // brief; for `tracker_unused`, also the names of the org's tracker sources.
   evidence: Record<string, unknown>;
   // The plane of the first of the hint's ops that has one (a `planes` name); null or absent
   // (a server a release behind) when none does.
@@ -230,12 +234,15 @@ export type ConsolidationStatus = "written" | "skipped" | "failed";
 export interface ConsolidationRunRow {
   run_id: string;
   memory_type: string;
+  /** The memories the run deleted, in no order that matches `source_memory_keys`; empty on
+   *  a failed or skipped run. */
   source_memory_ids: string[];
   /** The original memory_keys that were merged. */
   source_memory_keys: string[];
   cluster_size: number;
   cluster_cohesion: number;
   output_memory_key: string;
+  /** `00000000-0000-0000-0000-000000000000` when the run wrote no summary. */
   output_memory_id: string;
   llm_provider: string;
   llm_model: string;
@@ -270,22 +277,55 @@ export interface NamespaceInfo {
   tags: string[];
   active: boolean;
   conversation_logging_enabled?: boolean;
+  /** Whether the namespace is the caller's own, where a writer sets its Record
+   *  conversations switch. A server that does not answer it sends no field. */
+  own?: boolean;
+  /** The caller may change the settings as the owner a first write named, until someone
+   *  else joins. Absent from a server a release behind. */
+  completes_registration?: boolean;
   /** null/undefined = inherit the server default; false = this namespace declined
    *  to have its prompt/completion text captured. */
   capture_generation_io?: boolean | null;
   /** true and false force the extraction coverage sweep on and off; null/undefined leaves
    *  it to each ingest's density. */
   coverage_sweep?: boolean | null;
+  /** false: session captures here record no user correction; true or null/undefined: they
+   *  do while the server's setting is on. */
+  user_corrections?: boolean | null;
+  /** What the daily clean-up expires here; "" is off. A server a release behind sends no
+   *  field. */
+  clean_up_auto?: CleanUpAuto;
   /** The defaults (manual, 2 passed, 0 failed, never rejects) when none is stored. */
   proposal_policy?: ProposalPolicy;
   /** Whether the curator's scheduled pass reads the namespace: `off` when never set, else
    *  the stored word, which can be a mode a newer server stored. */
   curator_mode?: string | null;
+  /** Whether new shared memory from a writer who is not a person waits for one: `off` when
+   *  never set, else the stored word, which reads as on and can be one a newer server
+   *  stored. A server that does not serve the rule sends no field. */
+  review_policy?: string | null;
+  /** Whether only a person may change a memory a person pinned or verified: `off` when never
+   *  set, else the stored word (`people`), which can be one a newer server stored. A server
+   *  that does not serve the rule sends no field. */
+  memory_protection?: string | null;
+  /** Whether every server keeps the rule, which a turn-on waits for. Absent from a server a
+   *  release behind. */
+  memory_protection_ready?: boolean;
+  /** What reads make of a memory whose linked code changed or is gone: `retire_removed`, which
+   *  a missing value means too, `flag` or `revise`. */
+  code_change_policy?: string | null;
+  /** How many memories `memory_protection` covers; null when they were not counted. */
+  protected_counts?: ProtectedCounts | null;
   daily_cost_cap_usd?: number;
   daily_user_cost_cap_usd?: number;
   budget_alert_inbox?: string;
+  /** The task inbox the weekly reminder is posted to; "" when none is named. A server that
+   *  does not serve the setting sends no field. */
+  reminder_inbox?: string;
   consolidation_enabled: boolean;
   conflict_threshold: number | null;
+  captured_conflict_policy?: "manual_review" | "resolver_update";
+  captured_conflict_confidence?: number;
   visibility?: "private" | "public";
   requires_approval?: boolean;
   /** The stored join word and the resolved one. */
@@ -294,20 +334,119 @@ export interface NamespaceInfo {
   kind?: "memory" | "code" | "qa" | "bench";
   /** "restricted": only a named-namespace ADMIN token with a direct grant may update it. */
   classification?: "standard" | "restricted" | null;
+  /** Its rules for its documents: the repository they describe when they name none,
+   *  whether their names written as code become anchors, the protected prefixes and Agent
+   *  drafts; absent from a server without them. */
+  document_rules?: DocumentRulesOut | null;
+  /** What a person's token is told where protection or Agent drafts do not hold its writes. */
+  document_rules_note?: string;
+  /** The date it is archived from ("YYYY-MM-DD"); null when none is set. */
+  archived_on?: string | null;
+  /** The namespaces that replace it, only those the caller reaches. */
+  preferred_namespaces?: string[] | null;
+  /** The factor a down-ranked search multiplies its archived hits by; null for the server's. */
+  archived_down_rank_factor?: number | null;
+  /** The attribution opt-out list, oldest first; null unless the caller administers it. */
+  attribution_opt_out?: OptOutEntry[] | null;
+  /** "deny" when facet counts and group-by on person facets are refused here; absent from a
+   *  server that does not keep the setting. */
+  facet_person_grouping?: PersonGrouping | null;
   created_at: string;
   updated_at: string;
 }
 
+/** The memories a namespace's `memory_protection` covers, each counted once. */
+export interface ProtectedCounts {
+  /** Pinned, by no agent. */
+  pinned: number;
+  /** The others a person verified, unchanged since. */
+  verified: number;
+}
+
+/** A person on an attribution opt-out list, as an administrator recognizes them: the
+ *  email masked to its first character and its domain. */
+export interface OptOutEntry {
+  hint: string;
+  added_at: string;
+}
+
+/** What a change to the attribution opt-out list rewrites: the dry run's counts with the
+ *  `preview_sha256` that confirms them, or the confirmed change's, whose hash is "". */
+export interface AttributionPreview {
+  meeting_maps: number;
+  held: number;
+  mirrored: boolean;
+  added: number;
+  removed: number;
+  preview_sha256: string;
+}
+
+/** Whether reads may count or group by a namespace's person facets. */
+export type PersonGrouping = "allow" | "deny";
+
+/** The settings a namespace (`namespace.register`) and a collection
+ *  (`collection.settings_set`) both take, each sent only when set, and the dry run and
+ *  confirmation of a change the server previews. */
+export interface SharedSettingsFields {
+  /** "YYYY-MM-DD"; null clears it. */
+  archived_on?: string | null;
+  /** The whole list; [] clears it. */
+  preferred_namespaces?: string[];
+  attribution_opt_out_add?: string[];
+  attribution_opt_out_remove?: string[];
+  facet_person_grouping?: PersonGrouping;
+  dry_run?: boolean;
+  preview_sha256?: string;
+}
+// Every shared field, which the compiler holds to the interface both ways: a field missing
+// here would be dropped from each namespace save that sets it.
+const SHARED_SETTINGS = Object.keys({
+  archived_on: 1,
+  preferred_namespaces: 1,
+  attribution_opt_out_add: 1,
+  attribution_opt_out_remove: 1,
+  facet_person_grouping: 1,
+  dry_run: 1,
+  preview_sha256: 1,
+} satisfies Record<keyof SharedSettingsFields, 1>) as (keyof SharedSettingsFields)[];
+
+/** The namespace's settings, null for a name with none stored. `protectedCounts` also counts
+ *  the memories its protection covers, for an administrator. */
 export async function getNamespace(
   id: Pick<Identity, "org" | "namespace">,
-  opts: RequestOpts = {},
+  opts: RequestOpts & { protectedCounts?: boolean } = {},
 ): Promise<NamespaceInfo | null> {
   const r = await post<{ found: boolean } & NamespaceInfo>(
     "/v1/namespace.get",
-    { org: id.org, namespace: id.namespace },
+    { org: id.org, namespace: id.namespace, ...(opts.protectedCounts && { protected_counts: true }) },
     opts.signal,
   );
   return r.found ? r : null;
+}
+
+/** One row of `namespace.list`: a namespace of the org, as an org admin reads it. */
+export interface OrgNamespace {
+  namespace: string;
+  kind: string;
+  owner_email: string;
+  description: string;
+  tags: string[];
+  visibility: "private" | "public";
+  /** Absent from a server a release behind, which is read as standard. */
+  classification?: "standard" | "restricted";
+}
+
+/** The rows of `namespace.list` one page holds at most. */
+export const ORG_NAMESPACES_LIMIT = 2000;
+
+/** POST /v1/namespace.list: the org's live namespaces, in name order, for an org admin (the
+ *  server leaves out the collections and restricted namespaces it cannot read). One page:
+ *  `truncated` says more namespaces follow it. */
+export async function listOrgNamespaces(
+  org: string,
+  opts: RequestOpts = {},
+): Promise<{ rows: OrgNamespace[]; truncated: boolean }> {
+  return post("/v1/namespace.list", { org, limit: ORG_NAMESPACES_LIMIT }, opts.signal);
 }
 
 /** Toggle whether this namespace records conversation transcripts.
@@ -323,8 +462,15 @@ export async function setConversationLogging(
   });
 }
 
+/** What a namespace's daily clean-up expires: nothing, the memories reported as misleading,
+ *  or those and the ones no agent reported using. */
+export type CleanUpAuto = "" | "misleading" | "misleading_and_unused";
+
+/** The protection rules `namespace.register` takes. */
+export type MemoryProtection = "off" | "people";
+
 /** The fields namespace.register writes. */
-export interface NamespaceRegisterFields {
+export interface NamespaceRegisterFields extends SharedSettingsFields {
   owner_email: string;
   description?: string;
   visibility?: "private" | "public";
@@ -333,21 +479,53 @@ export interface NamespaceRegisterFields {
   daily_cost_cap_usd?: number;
   daily_user_cost_cap_usd?: number;
   budget_alert_inbox?: string;
+  /** Omit to keep the stored inbox; "" turns the weekly reminder off. */
+  reminder_inbox?: string;
   consolidation_enabled?: boolean;
   conflict_threshold?: number | null;
+  captured_conflict_policy?: "manual_review" | "resolver_update";
+  captured_conflict_confidence?: number;
   requires_approval?: boolean;
   /** Omit to keep the stored value. */
   join_policy?: "inherit" | "open" | "approval" | "closed";
   capture_generation_io?: boolean | null;
   /** Omit to keep the stored choice; null returns it to each ingest's density. */
   coverage_sweep?: boolean | null;
+  /** Omit to keep the stored switch. */
+  user_corrections?: boolean;
+  /** Omit to keep the stored choice. */
+  clean_up_auto?: CleanUpAuto;
   /** Omit to keep the stored policy; it is written whole. */
   proposal_policy?: ProposalPolicy;
   /** Omit to keep the stored mode. */
   curator_mode?: CuratorMode;
+  /** Omit to keep the stored rule. */
+  review_policy?: "off" | "independent";
+  /** Omit to keep the stored rule. */
+  memory_protection?: MemoryProtection;
+  /** The repository the namespace's documents describe when they name none; "" clears it.
+   *  Omit to keep the stored one. */
+  document_repo?: string;
+  /** Whether names written as code in its documents become anchors. Omit to keep it. */
+  document_auto_anchors?: boolean;
+  /** Agent drafts for documents; omit to keep the stored value. */
+  document_review?: DocumentReview;
+  /** The whole list of protected prefixes; omit to keep the stored list. */
+  protected_prefixes?: string[];
 }
 
-type RegisterResult = { registered: boolean; namespace: string; updated_at: string; visibility?: string };
+export type RegisterResult = {
+  registered: boolean;
+  namespace: string;
+  updated_at: string;
+  visibility?: string;
+  /** The fields the server did not read (a build a release behind names the new ones). */
+  ignored_args?: string[];
+  /** The document rules as stored, when the call named one. */
+  document_rules?: DocumentRulesOut | null;
+  /** The count of the call's change to the attribution opt-out list; null for none. */
+  attribution_preview?: AttributionPreview | null;
+};
 
 /** Register or update the namespace. Doubles as the flag-flip op: a
  * re-register with a different flag value supersedes the prior row. */
@@ -361,20 +539,30 @@ export async function registerNamespace(
     owner_email: opts.owner_email,
     description: opts.description ?? "",
     visibility: opts.visibility ?? "private",
-    tags: opts.tags ?? [],
     active: opts.active ?? true,
     daily_cost_cap_usd: opts.daily_cost_cap_usd ?? 0.0,
     consolidation_enabled: opts.consolidation_enabled ?? false,
     requires_approval: opts.requires_approval ?? false,
   };
+  // Omitted tags keep the stored ones; a list sent replaces them.
+  if (opts.tags !== undefined) body["tags"] = opts.tags;
   if (opts.daily_user_cost_cap_usd !== undefined) {
     body["daily_user_cost_cap_usd"] = opts.daily_user_cost_cap_usd;
   }
   if (opts.budget_alert_inbox !== undefined) {
     body["budget_alert_inbox"] = opts.budget_alert_inbox;
   }
+  if (opts.reminder_inbox !== undefined) {
+    body["reminder_inbox"] = opts.reminder_inbox;
+  }
   if (opts.conflict_threshold !== undefined) {
     body["conflict_threshold"] = opts.conflict_threshold;
+  }
+  if (opts.captured_conflict_policy !== undefined) {
+    body["captured_conflict_policy"] = opts.captured_conflict_policy;
+  }
+  if (opts.captured_conflict_confidence !== undefined) {
+    body["captured_conflict_confidence"] = opts.captured_conflict_confidence;
   }
   // Sent only when explicitly set. Omitting it means "unchanged" server-side, so
   // an unrelated settings save cannot silently reset a privacy choice.
@@ -385,18 +573,43 @@ export async function registerNamespace(
   if (opts.coverage_sweep !== undefined) {
     body["coverage_sweep"] = opts.coverage_sweep;
   }
+  if (opts.user_corrections !== undefined) {
+    body["user_corrections"] = opts.user_corrections;
+  }
+  if (opts.clean_up_auto !== undefined) {
+    body["clean_up_auto"] = opts.clean_up_auto;
+  }
   if (opts.proposal_policy !== undefined) {
     body["proposal_policy"] = opts.proposal_policy;
   }
   if (opts.curator_mode !== undefined) {
     body["curator_mode"] = opts.curator_mode;
   }
+  if (opts.review_policy !== undefined) {
+    body["review_policy"] = opts.review_policy;
+  }
+  if (opts.memory_protection !== undefined) {
+    body["memory_protection"] = opts.memory_protection;
+  }
+  if (opts.document_repo !== undefined) {
+    body["document_repo"] = opts.document_repo;
+  }
+  if (opts.document_auto_anchors !== undefined) {
+    body["document_auto_anchors"] = opts.document_auto_anchors;
+  }
+  if (opts.document_review !== undefined) {
+    body["document_review"] = opts.document_review;
+  }
+  if (opts.protected_prefixes !== undefined) {
+    body["protected_prefixes"] = opts.protected_prefixes;
+  }
+  for (const key of SHARED_SETTINGS) if (opts[key] !== undefined) body[key] = opts[key];
   return post("/v1/namespace.register", body);
 }
 
 /** Rewrite an existing namespace's row with `patch` applied. The fields the settings
  * views show are carried from `ns` (a fresh namespace.get); every setting not sent here
- * keeps its stored value server-side. `tags` are replaced whole, so they are always sent. */
+ * keeps its stored value server-side. */
 export async function reregisterNamespace(
   id: Pick<Identity, "org" | "namespace">,
   ns: NamespaceInfo,
@@ -417,6 +630,25 @@ export async function reregisterNamespace(
   });
 }
 
+/** Set the namespace's protection rule and nothing else: the server keeps each setting a call
+ *  leaves out. One a release behind ignores the rule and, with ClickHouse as the memory
+ *  authority, resets each setting it does not know, so a call nobody is watching first reads
+ *  `memory_protection_ready`. `row`, the namespace as just read, gives the owner, which every
+ *  call names, and the tags, which a server a release behind clears when a call omits them. */
+export async function setMemoryProtection(
+  id: Pick<Identity, "org" | "namespace">,
+  row: Pick<NamespaceInfo, "owner_email" | "tags">,
+  memory_protection: MemoryProtection,
+): Promise<RegisterResult> {
+  return post("/v1/namespace.register", {
+    org: id.org,
+    namespace: id.namespace,
+    owner_email: row.owner_email,
+    tags: row.tags,
+    memory_protection,
+  });
+}
+
 /** Soft-delete a namespace (sets active=false); existing memories +
  * grants stay queryable. Issue an `erasure.request` separately if the
  * data must go too. */
@@ -428,18 +660,20 @@ export async function deleteNamespace(
 
 // ===== Consolidations =====
 
+/** How many runs Health's consolidations section reads, the op's own default: the op has no cursor,
+ *  so a read that answers this many may leave older runs out. */
+export const CONSOLIDATION_RUNS_LIMIT = 50;
+
+/** POST /v1/consolidations.list: the namespace's newest runs, across its agents and users. */
 export async function listConsolidations(
   id: Pick<Identity, "org" | "namespace">,
-  opts: { status?: ConsolidationStatus; limit?: number; before?: string } & RequestOpts = {},
-): Promise<{ rows: ConsolidationRunRow[]; next_before: string | null }> {
-  const body: Record<string, unknown> = {
-    org: id.org,
-    namespace: id.namespace,
-    limit: opts.limit || 50,
-  };
-  if (opts.status) body["status"] = opts.status;
-  if (opts.before) body["before"] = opts.before;
-  return post("/v1/consolidations.list", body, opts.signal);
+  opts: { limit?: number } & RequestOpts = {},
+): Promise<{ rows: ConsolidationRunRow[] }> {
+  return post(
+    "/v1/consolidations.list",
+    { org: id.org, namespace: id.namespace, limit: opts.limit ?? CONSOLIDATION_RUNS_LIMIT },
+    opts.signal,
+  );
 }
 
 // ===== Admin: ops.health (ORG_ADMIN) =====
@@ -494,8 +728,17 @@ export interface AdminUserRow {
   contact_email: string;
   grants: UserNamespaceGrant[];
   is_platform_admin: boolean;
+  /** An org admin of the org by its row; null where the deployment keeps no org admins,
+   *  absent from a server a release behind. */
+  is_org_admin?: boolean | null;
   last_active: string | null;
   has_password_auth: boolean;
+  /** True for a service account's subject (`sa:…`), false with evidence of a person, null
+   *  without evidence either way; absent from a server a release behind. */
+  is_service_account?: boolean | null;
+  /** The person's email aliases, pending and verified; absent from a server a release
+   *  behind. */
+  aliases?: PersonAlias[];
 }
 
 export interface AdminUsersResult {
@@ -504,16 +747,28 @@ export interface AdminUsersResult {
   total_pending_elevations: number;
   total_active_last_7d: number;
   platform_admins_configured: string[];
+  /** How many hold a live org admin row of the org; `org.admin.remove` keeps the last one.
+   *  Null or absent where the server keeps none or does not say. */
+  org_admin_count?: number | null;
+  /** Pass as `cursor` for the next page; null on the last. */
+  next_cursor?: string | null;
+  /** Inputs this server does not know (a release behind), named rather than refused. */
+  ignored_args?: string[];
+  /** Absent from a complete answer. `identity: restricted_unread`: the listing could not
+   *  check which restricted namespaces the caller may read and lists nobody (`users` empty,
+   *  `total` 0, no cursor). Any other note: part of the listing is left out. */
+  degraded?: string[];
 }
 
-/** Org-wide user list (platform admin only; the op refuses non-admin
- *  callers server-side). Aggregates subjects from namespace_grants +
- *  namespaces.owner_email + last-active on agent_events. */
+/** An org admin's listing of every subject with a grant or an owned namespace outside the
+ *  restricted namespaces the caller cannot read, with those grants and its last activity
+ *  from the audit log. */
 export async function adminListUsers(
   id: Pick<Identity, "org"> & {
     namespace?: string;
     include_service_accounts?: boolean;
     limit?: number;
+    cursor?: string;
   },
   opts: RequestOpts = {},
 ): Promise<AdminUsersResult> {
@@ -524,14 +779,153 @@ export async function adminListUsers(
       namespace: id.namespace,
       include_service_accounts: id.include_service_accounts ?? false,
       limit: id.limit ?? 200,
+      cursor: id.cursor,
     },
     opts.signal,
   );
 }
 
+/** Make or remove an org admin of `org`: the caller's own org, unless a platform admin calls.
+ *  A removal of the org's last org admin is refused (`reason: "last_org_admin"`). */
+export async function changeOrgAdmin(org: string, subject: string, admin: boolean): Promise<void> {
+  await post(admin ? "/v1/org.admin.add" : "/v1/org.admin.remove", { org, subject });
+}
+
+// ===== Admin: bots =====
+
+/** A bot's own quota as set (`server/core/bot_quota.py`): a null rate (and its null burst)
+ *  leaves the bot the subject tier's share, a set rate comes with its burst, and a 0 daily
+ *  bound sets none. */
+export interface BotQuota {
+  rate_per_s: number | null;
+  burst: number | null;
+  daily_requests: number;
+  daily_cost_usd: number;
+  /** Whether a quota of its own is set. */
+  own: boolean;
+}
+
+/** A bot's flags as its row holds them (`server/auth/bot_flags.py`); `label` words them. */
+export interface BotFlags {
+  read_only: boolean;
+  grants_only: boolean;
+  grants_only_max_role: string;
+  acting_for: string;
+  require_audience: boolean;
+  /** The bot that writes what this one reads ('' for none), which makes its reads recorded.
+   *  Absent from a server a release behind, as is `declares_derivation`. */
+  companion_writer?: string;
+  /** Whether the bot declares what each of its writes was derived from. */
+  declares_derivation?: boolean;
+  /** Flags this build does not know, kept as saved. */
+  unknown: string[];
+  delegation?: string;
+}
+
+/** An identity label the bot declares, with the sources within the reader's view that map it. */
+export interface BotMapping {
+  label: string;
+  sources: { namespace: string; name: string }[];
+}
+
+/** One registered bot of `/v1/admin/bots.list`, the fields the dashboard reads. The mappings
+ *  and use are cut to the reader's view, and the roles to an org admin's: a platform admin's
+ *  list every role the bot is registered with. The optional fields are absent from a server
+ *  a release behind. */
+export interface AdminBotRow {
+  name: string;
+  org: string;
+  active: boolean;
+  namespace_roles: string[];
+  key: boolean;
+  issuer: string;
+  flags?: BotFlags;
+  label?: string;
+  audience_groups?: string[];
+  reads_as?: BotMapping[];
+  /** False when more sources map its labels than the answer lists. */
+  reads_as_complete?: boolean;
+  quota?: BotQuota;
+  /** Its requests and spend over `use_window_s`; null when the ledger could not be read. */
+  use?: { requests: number; cost_usd: number } | null;
+  /** Whether it answered people it could not match to a Loom account in the last 30 days,
+   *  within the reader's view; null when the ledger could not be read and for a bot with a
+   *  role on `*`; absent from a server a release behind. */
+  answers_unmapped?: boolean | null;
+}
+
+/** The answer of `/v1/admin/bots.list`; the fields beside `bots` are absent from a server a
+ *  release behind. */
+export interface AdminBotsPage {
+  bots: AdminBotRow[];
+  /** `enforced` once every replica enforces the flags a registration sets. */
+  bot_flags?: "pending" | "enforced";
+  use_window_s?: number;
+  use_unread?: boolean;
+}
+
+/** The registered bots the caller may read: an org admin's own org, or every org a platform
+ *  admin is admitted in. */
+export async function adminListBots({ signal }: { signal?: AbortSignal } = {}): Promise<AdminBotsPage> {
+  return post("/v1/admin/bots.list", {}, signal);
+}
+
+/** A principal a source maps a bot's label to, with how many of the source's copies hold a
+ *  list naming it: `items` is null when the source's mirror holds more copies than one dry
+ *  run counts. `refused` says why it admits nothing: `reads_as_person` when Loom knows it as
+ *  a person, `unchecked` when its lookup failed. */
+export interface BotReadsAsTarget {
+  target: string;
+  items: number | null;
+  refused?: "reads_as_person" | "unchecked";
+}
+
+/** What one identity label of a bot reads as: each source within the reader's view that maps
+ *  it, with its principals. */
+export interface BotReadsAs {
+  label: string;
+  sources: { namespace: string; name: string; targets: BotReadsAsTarget[] }[];
+}
+
+/** The dry run of a bot's identity labels; `reads_as_complete` is false when more sources map
+ *  them than the answer lists. */
+export interface BotReadsAsPreview {
+  reads_as: BotReadsAs[];
+  reads_as_complete: boolean;
+}
+
+/** What bot `name`'s identity `labels` read as: the dry run of `/v1/admin/bots.create` (a
+ *  platform admin's), which saves nothing, as `loom bot create --reads-as … --dry-run` prints
+ *  it. */
+export async function previewBotReadsAs(
+  { org, name, labels }: { org: string; name: string; labels: string[] },
+  { signal }: { signal?: AbortSignal } = {},
+): Promise<BotReadsAsPreview> {
+  return post("/v1/admin/bots.create", { name, org, namespace_roles: [], reads_as: labels, dry_run: true }, signal);
+}
+
+/** Disable bot `name` (a platform admin's write): its tokens are revoked and its key leaves
+ *  the credential lists. `disabled` is false when no bot the caller reaches holds the name. */
+export async function adminDisableBot({ name }: { name: string }): Promise<{ disabled: boolean }> {
+  return post("/v1/admin/bots.disable", { name });
+}
+
+/** The bounds a quota sets; a field left out adds no bound. */
+export type BotQuotaBounds = Partial<Pick<BotQuota, "rate_per_s" | "burst" | "daily_requests" | "daily_cost_usd">>;
+
+/** Set bot `name`'s own quota in `org` (a platform admin's write), replacing the one set. */
+export async function setBotQuota(org: string, name: string, bounds: BotQuotaBounds): Promise<void> {
+  await post("/v1/admin/ratelimit.set", { org, subject: `sa:${name}`, ...bounds });
+}
+
+/** Remove bot `name`'s own quota in `org`: the org and subject tiers alone bound it again. */
+export async function clearBotQuota(org: string, name: string): Promise<void> {
+  await post("/v1/admin/ratelimit.set", { org, subject: `sa:${name}`, clear: true });
+}
+
 // ===== Erasure history =====
 
-export interface ErasureListRow {
+export interface ErasureListRow extends ErasureHoldFields {
   erasure_id: string;
   scope_type: string;
   scope_value: string;
@@ -544,24 +938,71 @@ export interface ErasureListRow {
   /** Rows tombstoned by this erasure that were later restored. Non-zero
    *  means "completed" status overstates what's actually erased. */
   reversals_count: number;
+  /** The request's ticket id; '' when none was given (absent from a server a release behind). */
+  reference?: string;
+  /** A speaker erasure's counts; null for other scopes. */
+  documents_rewritten?: number | null;
+  turns_removed?: number | null;
+  decisions_purged?: number | null;
 }
+
+/** Mirrors `server/erasure/api/erasure.py::WaitingOnHold`: documents of an erasure a
+ *  legal hold keeps, not erased yet. */
+export interface WaitingOnHold {
+  /** "H-7"; null when no active hold keeps the documents any more: their hold was
+   *  released, and the release leg erases them on its next pass. */
+  hold_id: string | null;
+  /** The namespace of the hold and its documents. */
+  namespace: string;
+  documents: number;
+  /** Turns of a speaker erasure the hold keeps. */
+  turns: number;
+}
+
+/** The hold fields of `erasure.status` and `erasure.list`, answered to an admin of the
+ *  namespaces they count only (absent otherwise, and from a server a release behind). */
+export interface ErasureHoldFields {
+  /** Documents the erasure skipped because a legal hold covered them, finished or not. */
+  held_skipped?: number;
+  /** Per hold, the documents not erased yet; absent when none waits. */
+  waiting_on_holds?: WaitingOnHold[];
+  /** The scope reaches namespaces whose holds the caller may not read, so both fields
+   *  count only the namespaces it can read. */
+  holds_partial?: boolean;
+}
+
+/** What `listErasures` throws when a replica a release behind answered a `personEmail`
+ *  list: it names the field in `ignored_args` and answers every erasure the caller may
+ *  see, which are not all that person's. */
+export const BY_EMAIL_NOT_READY = "Not every Loom replica can find erasures by email yet; retry in a minute.";
 
 /** Audit roll-up of every erasure ever issued in this org. Scoped
  *  by caller: platform/org admin sees all; others see only
  *  namespace-scoped erasures on their accessible namespaces. */
 export async function listErasures(
   id: Pick<Identity, "org">,
-  opts: { limit?: number; status?: ErasureListRow["status"] } & RequestOpts = {},
-): Promise<{ rows: ErasureListRow[] }> {
+  opts: { limit?: number; status?: ErasureListRow["status"]; personEmail?: string; cursor?: string } & RequestOpts = {},
+): Promise<{ rows: ErasureListRow[]; next_cursor?: string | null }> {
   const body: Record<string, unknown> = {
     org: id.org,
     limit: opts.limit ?? 50,
   };
   if (opts.status) body["status"] = opts.status;
-  return post("/v1/erasure.list", body, opts.signal);
+  // The next page of the same list: `next_cursor` of the page before.
+  if (opts.cursor) body["cursor"] = opts.cursor;
+  // The speaker erasures of the person with this email (admins; the server matches its hash).
+  if (opts.personEmail) body["person_email"] = opts.personEmail;
+  const out = await post<{ rows: ErasureListRow[]; next_cursor?: string | null; ignored_args?: string[] }>(
+    "/v1/erasure.list",
+    body,
+    opts.signal,
+  );
+  if (opts.personEmail && out.ignored_args?.includes("person_email")) throw new Error(BY_EMAIL_NOT_READY);
+  return out;
 }
 
-/** What an erasure or an export covers: one namespace, or one user across the org. */
+/** What an erasure or an export covers: one namespace, or the rows filed under one user id
+ *  across the org. */
 export interface ErasureScope {
   scope_type: "namespace" | "user_id";
   scope_value: string;
@@ -577,7 +1018,7 @@ export interface ErasureStepResult {
 export type ErasureStatusValue = "in_progress" | "completed" | "failed";
 
 /** Mirrors `server/erasure/api/erasure.py::ErasureRequestOutput` (the parts shown). */
-export interface ErasureRequestResult {
+export interface ErasureRequestResult extends MemoriesWrittenLeftFields {
   erasure_id: string;
   status: ErasureStatusValue;
   steps: ErasureStepResult[];
@@ -585,21 +1026,37 @@ export interface ErasureRequestResult {
   failure_reason: string;
 }
 
-/** POST /v1/erasure.request: runs the delete saga and answers when it ends, or
- *  `in_progress` when another run of it is still at work. `purge` hard-deletes instead
- *  of tombstoning, with no restore window. */
+/** Mirrors `server/erasure/api/erasure.py::MemoriesWrittenLeft`. */
+export interface MemoriesWrittenLeft {
+  namespace: string;
+  memories: number;
+}
+
+/** For a user erasure: the memories the person wrote under their own account, deleted ones
+ *  included, filed under another user id (usually '-'), so outside its scope
+ *  (`server/erasure/api/erasure.py`). */
+export interface MemoriesWrittenLeftFields {
+  /** By namespace, at most 100; `[]` none; `null` could not be read; absent from a server
+   *  a release behind. */
+  memories_written_left?: MemoriesWrittenLeft[] | null;
+  /** More namespaces hold such memories than the list names. */
+  memories_written_left_truncated?: boolean;
+}
+
+/** POST /v1/erasure.request: runs the delete saga, which deletes every row of the scope
+ *  with no restore window, and answers when it ends, or `in_progress` when another run
+ *  of it is still at work. */
 export async function requestErasure(
   org: string,
   scope: ErasureScope,
   requester: string,
-  purge: boolean,
   signal?: AbortSignal,
 ): Promise<ErasureRequestResult> {
-  return post("/v1/erasure.request", { org, ...scope, requester, purge }, signal);
+  return post("/v1/erasure.request", { org, ...scope, requester }, signal);
 }
 
 /** Mirrors `server/erasure/api/erasure.py::ErasureStatusOutput` (the parts shown). */
-export interface ErasureStatus {
+export interface ErasureStatus extends ErasureHoldFields, MemoriesWrittenLeftFields {
   found: boolean;
   erasure_id: string;
   scope_type: string | null;
@@ -613,6 +1070,73 @@ export interface ErasureStatus {
   residue_count: number;
   residue: Record<string, number>;
   verified_at: string | null;
+  /** Every store the saga reached, with what it left; `null` while it runs, without a
+   *  complete census and for a receipt written without it, `[]` for a withheld mirror
+   *  receipt; absent from a server a release behind. */
+  copies_reached?: CopyReached[] | null;
+  /** For a user erasure: the organization's sources in collections no one can read now
+   *  (its present state, no part of the receipt). `null` could not be read; absent from a
+   *  server a release behind. */
+  sources_without_reader?: SourceWithoutReader[] | null;
+  /** The list above is cut: more sources exist than it names. */
+  sources_without_reader_truncated?: boolean;
+  /** The request's ticket id; '' when none was given. */
+  reference?: string;
+  /** A speaker erasure's counts (null for other scopes). */
+  documents_rewritten?: number | null;
+  turns_removed?: number | null;
+  titles_rewritten?: number | null;
+  titles_kept?: number | null;
+  decisions_purged?: number | null;
+  decisions_outside_scope?: number | null;
+  found_after_preview?: number | null;
+  name_only_not_erased?: number | null;
+  deleted_documents_purged?: number | null;
+  /** Listed documents whose current text no longer held the person while an older version
+   *  or a deleted head did (every version purged), those no copy held any more, and those
+   *  the request left out; absent from a server a release behind. */
+  copies_purged?: number | null;
+  already_removed?: number | null;
+  left_out?: number | null;
+  /** Change-history rows by the person's code-host logins written again without their text. */
+  code_rows_stripped?: number | null;
+  /** The upstream ids the preview matched, each as its hash. */
+  matched_ids?: { kind: string; id_sha256: string; step: string }[] | null;
+  /** One line per mirror the request named; `count` for a platform admin only. */
+  mirror_lines?: { code: string; choice: "include" | "leave"; count?: number | null }[] | null;
+  /** The source kinds whose upstream system keeps its own original. */
+  upstream_holders?: string[] | null;
+  /** The copies of the person's words Loom keeps no record of, which no erasure reaches. */
+  held_outside?: string[] | null;
+  /** The fixed words for what the erasure leaves inside a unit credited to another author. */
+  unattributed?: string | null;
+  /** The fixed words for what the erasure covered, for the kind of view its requester had. */
+  scope_sentence?: string | null;
+}
+
+/** Mirrors `server/erasure/api/erasure.py::CopyReachedOut`: one store an erasure reached. */
+export interface CopyReached {
+  /** The census key, kept for scripts; the dashboard shows `label`. */
+  store: string;
+  label: string;
+  /** Rows or objects left; `null` when not counted (`note` says why). */
+  residue: number | null;
+  rows?: number | null;
+  step?: string;
+  /** When a copy that expires by itself is gone at the latest (UTC). */
+  gone_by?: string | null;
+  /** `noncurrent_days:<n>`, `no_noncurrent_expiry`, `not_versioned`, `lifecycle_unreadable`,
+   *  `keys_not_listed`, `ttl`, `codes_only` or `""`. */
+  note?: string;
+}
+
+/** Mirrors `server/erasure/api/erasure.py::SourceWithoutReader`. */
+export interface SourceWithoutReader {
+  /** The collection that holds the source. */
+  namespace: string;
+  name: string;
+  /** As `knowledge.source.list` answers it. */
+  kind: string;
 }
 
 export async function getErasureStatus(erasureId: string, opts: RequestOpts = {}): Promise<ErasureStatus> {
@@ -627,8 +1151,9 @@ export interface MemoryClearResult {
   locked_skipped: number;
 }
 
-/** POST /v1/memory.clear: tombstones every memory one agent holds in the namespace
- *  (restorable for 14 days). The agent is sent again as the server's `confirm_subject`. */
+/** POST /v1/memory.clear: tombstones every memory one agent holds in the namespace and
+ *  refuses their text from then on, so no restore brings one back. The agent is sent again
+ *  as the server's `confirm_subject`. */
 export async function clearAgentMemories(
   id: Pick<Identity, "org" | "namespace">,
   agent: string,
@@ -840,6 +1365,9 @@ export interface PolicyRule {
   policy_id: string;
   effect: PolicyEffect;
   actions: string[];
+  /** The entries of `actions` that match no operation a call of which the rules judge;
+   *  absent from a server that does not report them. */
+  unjudged_actions?: string[];
   condition: PolicyCondition;
   description: string;
   enabled: boolean;
@@ -912,6 +1440,9 @@ export interface PolicyRuleVerdict {
 }
 
 export interface PolicyCheckResponse {
+  /** False when no call to the operation is judged by a namespace's rules; an answer
+   *  without it is a judged one. */
+  judged?: boolean;
   decision: PolicyDecisionKind;
   would_enforce: boolean;
   mode: string;
@@ -983,13 +1514,40 @@ export async function listPolicyDecisions(
 // Shape backed by /v1/cost.summary — field names mirror the backend
 // (loom.agent_cost_rollup MV). Do NOT rename here; the server controls
 // these.
-export type CostGroupDim = "namespace" | "agent" | "day" | "operation" | "memory_key" | "user_id";
+export type CostGroupDim =
+  | "namespace"
+  | "agent"
+  | "day"
+  | "operation"
+  | "memory_key"
+  | "user_id"
+  | "model"
+  // A caller-declared turn, the server's run and the session: each the only dimension.
+  | "prompt_id"
+  | "run_id"
+  | "session_id"
+  | "bot"
+  | "source"
+  | "idp_group";
+
+/** What a summary reads beside the ledger: storage and index memory per namespace, compute per row. */
+export type CostMeasure = "storage" | "index_memory" | "compute";
 
 export interface CostRow {
   day: string | null;
   agent: string | null;
   namespace: string | null;
   user_id: string | null;
+  // Grouped by model: the model whose own cost the row books ('' = no model call).
+  model: string | null;
+  // Grouped by bot: the bot behind the calls, by its name ('' = none recorded).
+  bot?: string | null;
+  // Grouped by source: its id ('' = work of no source) and name, a removed source's included
+  // ('' = an id the registry no longer holds, or a source outside what the caller reads).
+  source?: string | null;
+  source_name?: string | null;
+  // Grouped by identity-provider group: `group:<id>` ('' = a caller in no group).
+  idp_group?: string | null;
   operation: string;
   ops: number;
   errors: number;
@@ -999,12 +1557,69 @@ export interface CostRow {
   latency_p50_ms: number;
   latency_p95_ms: number;
   latency_p99_ms: number;
+  // Ops that called a model with no price; by model, the ops whose calls of this model had
+  // none. Absent from a server that does not count them.
+  unpriced_ops?: number;
+  // Estimated tokens the row's ops handed back (`response_tokens_basis`), not provider usage.
+  response_tokens?: number | null;
+  response_tokens_basis?: string;
+  // Prompt tokens the row's model calls read from, and wrote to, a provider's prompt cache;
+  // by model, that model's own. 0 on roll-up rows; absent from a server that sums none.
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  // Grouped by turn, run or session: the id ('' = the undeclared group) and the turn's own
+  // figures. Absent on every other grouping.
+  prompt_id?: string | null;
+  run_id?: string | null;
+  session_id?: string | null;
+  started_at?: string | null;
+  calls?: number | null;
+  calls_empty?: number | null;
+  loom_ms?: number | null;
+  provider_wait_ms?: number | null;
+  first_evidence_ms?: number | null;
+  top_ops?: { op: string; n: number }[] | null;
+  // With measures: bytes on disk and loaded index bytes (namespace rows), CPU seconds, and
+  // their cost at the deployment's unit prices (null when no measure the row holds has a price).
+  storage_bytes?: number | null;
+  index_memory_bytes?: number | null;
+  compute_cpu_s?: number | null;
+  estimated_cost_usd?: number | null;
+}
+
+/** `/v1/cost.summary`'s answer. Grouped by identity-provider group the rows overlap: the
+ *  totals count each call once. */
+export interface CostSummary {
+  rows: CostRow[];
+  total_ops: number;
+  total_unpriced_ops?: number;
+  total_cost_usd?: number;
+  total_storage_bytes?: number | null;
+  total_index_memory_bytes?: number | null;
+  total_compute_cpu_s?: number | null;
+  total_estimated_cost_usd?: number | null;
+  // True when a measure read has a unit price: each estimated cost is an estimate at those prices.
+  estimated?: boolean;
+  // The first day the query log holds in the window; compute before it is not counted.
+  compute_from?: string | null;
+  // The request fields the server did not apply: `measures` from a server a release behind.
+  ignored_args?: string[] | null;
+  // The group_by values the server accepts; absent from a server that lists none.
+  group_by_values?: string[];
 }
 
 export async function listCostRollup(
   id: Pick<Identity, "org" | "namespace">,
-  opts: { days?: number; groupBy?: CostGroupDim[]; orgWide?: boolean; includeCache?: boolean } & RequestOpts = {},
-): Promise<{ rows: CostRow[] }> {
+  opts: {
+    days?: number;
+    groupBy?: CostGroupDim[];
+    orgWide?: boolean;
+    // Only this op's rows; omitted, every op's.
+    operation?: string;
+    includeCache?: boolean;
+    measures?: CostMeasure[];
+  } & RequestOpts = {},
+): Promise<CostSummary> {
   const body: Record<string, unknown> = {
     org: id.org,
     ...lastDays(opts.days ?? 7),
@@ -1019,6 +1634,9 @@ export async function listCostRollup(
   // Omit namespace for the org-wide operator view — the backend then scopes by
   // role (platform/org admin → every namespace; everyone else → their own).
   if (!opts.orgWide) body.namespace = id.namespace;
+  if (opts.operation) body.operation = opts.operation;
+  // The measures read every org-keyed table and the query log: sent only when asked for.
+  if (opts.measures?.length) body.measures = opts.measures;
   return post("/v1/cost.summary", body, opts.signal);
 }
 
@@ -1042,6 +1660,8 @@ export interface MemoryHistoryEntry {
   pinned?: boolean;
   // State a version can change with the value unchanged.
   status?: string;
+  /** The stored reason of a rejected version; null where none is stored or its text is not served. */
+  rejection_reason?: string | null;
   conflict_with?: string[];
   tags?: string[];
   verified_at?: string | null;
@@ -1050,15 +1670,47 @@ export interface MemoryHistoryEntry {
   lock_mode?: string;
   lock_reason?: string;
   lock_until?: string | null;
+  // Who wrote the version, and its source.
+  actor?: string;
+  source_class?: string;
+  redaction_reason?: string;
+  /** `refused`: the text matches a deletion and is not returned. */
+  withheld?: string | null;
+  /** The record-time period the version stood for; `end` is null for the newest. */
+  held_for?: { start: string; end: string | null } | null;
+  /** When the retirement the version records took effect. */
+  retired_at?: string | null;
+  /** When the content starts to hold; null when it held from an unknown time until `valid_to`. */
+  valid_from?: string | null;
+  /** Where `valid_from` comes from, or would: `stated`, `anchor` or `first_write`. */
+  valid_basis?: string | null;
+  /** When the content stops holding; null while it still holds. */
+  valid_to?: string | null;
+  /** The version is a correction of a past period, written by `memory.amend`. */
+  amend?: boolean;
 }
 
-/** Version-by-version timeline for a single memory key. */
+/** Version-by-version timeline for a single memory key, newest first. `since` and `until`
+ *  are record times that keep the versions recorded after the one and by the other, and
+ *  `cursor` is the `next_cursor` of the page before, sent with the same period. A server
+ *  that does not read one of the three names it in `ignored_args` and answers the newest
+ *  versions: that is a failed read, not the period asked. */
 export async function memoryHistory(
   id: Identity,
   memoryKey: string,
   limit: number = 10,
-): Promise<{ rows: MemoryHistoryEntry[] }> {
-  return post("/v1/memory.history", { ...id, memory_key: memoryKey, limit });
+  period: { since?: string; until?: string; cursor?: string } = {},
+  opts: RequestOpts = {},
+): Promise<{ rows: MemoryHistoryEntry[]; next_cursor?: string | null }> {
+  const sent = Object.fromEntries(Object.entries(period).filter(([, value]) => value));
+  const out = await post<{ rows: MemoryHistoryEntry[]; next_cursor?: string | null; ignored_args?: string[] }>(
+    "/v1/memory.history",
+    { ...id, memory_key: memoryKey, limit, ...sent },
+    opts.signal,
+  );
+  const ignored = (out.ignored_args ?? []).filter((name) => name in sent);
+  if (ignored.length) throw new Error(`This server does not read ${ignored.join(", ")} on memory.history.`);
+  return out;
 }
 
 export interface RelatedMemoryRow {
@@ -1124,27 +1776,184 @@ export interface SettingChange {
   cleared: boolean;
 }
 
-/** POST /v1/admin/settings.list — every setting's value in force on the replica that answers. */
-export async function adminSettingsList(opts: RequestOpts = {}): Promise<SettingRow[]> {
-  const out = await post<{ settings: SettingRow[] }>("/v1/admin/settings.list", {}, opts.signal);
-  return out.settings;
+/** Mirrors `ClickHouseFloor`: the oldest ClickHouse replica's version against Loom's floor. */
+export interface ClickHouseFloor {
+  // Null when the version could not be read.
+  version: string | null;
+  // The oldest release Loom runs on: the version's line's patch where the floor names
+  // the line, else the floor line's patch, e.g. "26.8.66.20".
+  floor: string;
+  // Null when the version is unread.
+  admitted: boolean | null;
 }
+
+/** Mirrors `SettingsListOutput`. `clickhouse` and `notices` are absent from a server that
+ *  does not report them. */
+export interface SettingsList {
+  settings: SettingRow[];
+  clickhouse?: ClickHouseFloor | null;
+  /** What holds for a value in force, by setting, whoever set it. */
+  notices?: SettingWarning[];
+}
+
+/** POST /v1/admin/settings.list — every setting's value in force on the replica that answers. */
+export async function adminSettingsList(opts: RequestOpts = {}): Promise<SettingsList> {
+  return post<SettingsList>("/v1/admin/settings.list", {}, opts.signal);
+}
+
+/** Mirrors `SettingWarningSource`: a source a warning names. */
+export interface SettingWarningSource {
+  org: string;
+  namespace: string;
+  name: string;
+  /** Seconds between the source's last two turns that ended without an error. */
+  gap_seconds: number;
+}
+
+/** Mirrors `SettingWarning`: what a stored change means, or what holds while a value is in force. */
+export interface SettingWarning {
+  /** bound_shorter_than_turns · interval_reaches_bound · advice_unavailable ·
+   *  receipts_refused_while_replica_down · fleet_not_ready. */
+  code: string;
+  setting: string;
+  previous?: unknown;
+  // As on `SettingChange`; absent or null on a warning that carries no value before.
+  previous_source?: string | null;
+  sources?: SettingWarningSource[];
+  /** Sources outside the bound beyond the ones named. */
+  more?: number;
+  /** The server's sentence for the warning; empty or absent where the code says it. */
+  text?: string;
+}
+
+/** A stored change: the setting's row after it (null after the reset of a setting the
+ *  answering replica does not have), and its warnings (none from an older server). */
+export interface SettingChanged {
+  setting: SettingRow | null;
+  warnings: SettingWarning[];
+}
+
+type SettingSetAnswer = { setting: SettingRow | null; warnings?: SettingWarning[] };
 
 /** POST /v1/admin/settings.set — override a live setting, refused (409) unless `expected`
  *  is still the value in force. */
-export async function adminSettingSet(name: string, value: unknown, expected: unknown): Promise<SettingRow> {
-  const out = await post<{ setting: SettingRow }>("/v1/admin/settings.set", { name, value, expected });
-  return out.setting;
+export async function adminSettingSet(name: string, value: unknown, expected: unknown): Promise<SettingChanged> {
+  const out = await post<SettingSetAnswer>("/v1/admin/settings.set", { name, value, expected });
+  return { setting: out.setting, warnings: out.warnings ?? [] };
 }
 
 /** POST /v1/admin/settings.set with `clear` — back to the environment's value or the default. */
-export async function adminSettingReset(name: string, expected: unknown): Promise<SettingRow> {
-  const out = await post<{ setting: SettingRow }>("/v1/admin/settings.set", { name, clear: true, expected });
-  return out.setting;
+export async function adminSettingReset(name: string, expected: unknown): Promise<SettingChanged> {
+  const out = await post<SettingSetAnswer>("/v1/admin/settings.set", { name, clear: true, expected });
+  return { setting: out.setting, warnings: out.warnings ?? [] };
 }
 
 /** POST /v1/admin/settings.history — recorded changes, newest first. */
 export async function adminSettingsHistory(name = "", limit = 50, opts: RequestOpts = {}): Promise<SettingChange[]> {
   const out = await post<{ changes: SettingChange[] }>("/v1/admin/settings.history", { name, limit }, opts.signal);
   return out.changes;
+}
+
+/** Per-agent rollup over agent_events. Filters out sentinels server-side
+ *  so the UI only sees real clients. Empty namespace = org-wide. */
+export async function listConnectedAgents(
+  id: Pick<Identity, "org"> & { namespace?: string; window_hours?: number },
+  opts: RequestOpts = {},
+): Promise<{ rows: ConnectedAgentRow[]; window_hours: number }> {
+  const body: Record<string, unknown> = {
+    org: id.org,
+    window_hours: id.window_hours ?? 24,
+  };
+  if (id.namespace) body["namespace"] = id.namespace;
+  return post("/v1/agents.connected", body, opts.signal);
+}
+
+/** Org-wide 24h LLM spend rollup (all namespaces in the org). For
+ *  admin visibility into "what's this tenant burning across the
+ *  whole org" without per-namespace summation. */
+export async function getOrgBudgetStatus(id: Pick<Identity, "org">, opts: RequestOpts = {}): Promise<BudgetStatus> {
+  return post("/v1/cost.budget_status", { org: id.org }, opts.signal);
+}
+
+export async function claimRelease(org: string, namespace: string, reason: string = ""): Promise<ClaimReleaseResponse> {
+  return post<ClaimReleaseResponse>("/v1/admin/claim_release", { org, namespace, reason });
+}
+
+// ===== Read receipts =====
+
+/** One read receipt (`server/insights/api/models_reads.py::ReceiptRow`): which item a request
+ *  read, for whom and through which leg. A field an older server does not send is absent. */
+export interface ReceiptRow {
+  ts: string;
+  receipt_id: string;
+  /** "private": a mirror leg's, private work's or a reserved name's receipt, whose namespace
+   *  reads "mirror" or "private". */
+  store: "ordinary" | "private";
+  request_id: string;
+  operation: string;
+  namespace: string;
+  kind: string;
+  item_key: string;
+  version?: number | null;
+  source_id?: string;
+  leg?: string;
+  credential_mode?: string;
+  bot?: string;
+  /** The reader. */
+  actor?: string;
+  /** The person the read was made for. */
+  person?: string;
+  /** The one principal the answer was addressed to; empty when the caller read for itself. */
+  audience?: string[];
+}
+
+export interface AuditReadsInput {
+  org: string;
+  /** Unset: every namespace the caller administers in the org. */
+  namespace?: string;
+  /** Exact principals, at most 20. */
+  actor?: string[];
+  bot?: string;
+  /** A subject or an email, as the reader, the person read for or a member of the audience. */
+  person?: string;
+  source_id?: string;
+  item?: { kind: string; key: string };
+  request_id?: string;
+  since?: string;
+  until?: string;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface AuditReadsOutput {
+  rows: ReceiptRow[];
+  /** The window read, as the server resolved it: a start before the receipts kept is moved up. */
+  since: string;
+  until: string;
+  /** The call that reads the next, older page; absent on the last page. */
+  next?: { op: string; arguments: AuditReadsInput } | null;
+}
+
+/** POST /v1/audit.reads: one page of read receipts, newest first. A later page is read by
+ *  sending the previous page's `next.arguments` as they are. */
+export async function auditReads(input: AuditReadsInput, opts: RequestOpts = {}): Promise<AuditReadsOutput> {
+  return post("/v1/audit.reads", input, opts.signal);
+}
+
+export interface RequestAlertsResponse {
+  org: string;
+  alerts: Array<{
+    alert_namespace: string | null;
+    requests: number;
+    faults: number;
+    ok: number;
+    over_budget: number;
+    failing: boolean;
+    slow: boolean;
+  }>;
+  truncated: boolean;
+}
+
+export function getRequestAlerts(org: string, signal: AbortSignal): Promise<RequestAlertsResponse> {
+  return post("/v1/admin/requests.alerts", { org }, signal);
 }

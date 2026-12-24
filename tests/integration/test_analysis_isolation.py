@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 import httpx
 import pytest
 
+from server.insights.app import analysis
 from server.insights.domain import analysis as boundary
 from tests.integration._eventually import eventually, wait_until
 from tests.integration._resources import ch_client_from_env, unique_org
@@ -43,12 +44,17 @@ class _Seed:
 
 
 def _call(
-    base: str, token: str, op: str, body: dict, headers: dict[str, str] | None = None
+    base: str,
+    token: str,
+    op: str,
+    body: dict,
+    headers: dict[str, str] | None = None,
+    timeout: float = 60,
 ) -> httpx.Response:
     """One call, waiting out a rate limit: insights.query has a small bucket."""
     sent = {"Authorization": f"Bearer {token}", **(headers or {})}
     for _ in range(10):
-        r = httpx.post(f"{base}/v1/{op}", json=body, headers=sent, timeout=60)
+        r = httpx.post(f"{base}/v1/{op}", json=body, headers=sent, timeout=timeout)
         if r.status_code != 429 or "analysis statements as it may at once" in r.text:
             return r
         time.sleep(float(r.headers.get("Retry-After") or 1))
@@ -93,7 +99,9 @@ def seed(control_plane_url: str) -> _Seed:
     writes = [
         (s.writer_a, org_a, ns_a, f"own/{nonce}"),
         (s.writer_a, org_a, ns_a, f"deleted/{nonce}"),
-        (s.writer_a, org_a, ns_b, f"other-ns/{nonce}"),
+        # Under a token of its own: a write is a read of its namespace, which would label
+        # writer_a's write into another one.
+        (token(org_a, [ns_b], "writer"), org_a, ns_b, f"other-ns/{nonce}"),
         # Org B uses namespace A's name too: only the org tells them apart.
         (s.writer_b, org_b, ns_a, f"other-org/{nonce}"),
     ]
@@ -230,9 +238,18 @@ _QUOTING_ERRORS = [
 ]
 
 
+def _stored_key(ch_client) -> bytes:
+    """The scope key the policies hold, from Loom's sealed row: from ClickHouse 26.12
+    `system.row_policies` prints it as [HIDDEN], as SHOW CREATE does."""
+    rows = ch_client.query("SELECT sealed FROM loom.analysis_secrets FINAL WHERE id = 0")
+    opened = analysis.opened_secrets(rows.result_rows[0][0] if rows.result_rows else None)
+    assert opened, "loom.analysis_secrets holds no row this run's LOOM_JWT_SECRET opens"
+    return opened[0]
+
+
 def _key_spellings(ch_client) -> list[str]:
     """Every spelling of the scope key the log could hold."""
-    return boundary.policy_spellings(_scope_filter(ch_client, "memory"))
+    return boundary.key_spellings(_stored_key(ch_client))
 
 
 @pytest.mark.parametrize("sql", _QUOTING_ERRORS)
@@ -418,9 +435,11 @@ async def _wait_for_erasure_setup_publication(
         async def acknowledged() -> bool:
             return (
                 await conn.fetchval(
+                    # A delivery a lane claimed again stays, settled, until a sweep.
                     "SELECT NOT EXISTS (SELECT 1 FROM loom.memory_deliveries d "
-                    "WHERE (d.org, d.namespace, d.seq) = (r.org, r.namespace, r.seq)) "
-                    "FROM loom.memory_current c JOIN loom.memory_revisions r "
+                    "WHERE (d.org, d.namespace, d.seq) = (r.org, r.namespace, r.seq) "
+                    "AND NOT d.settled) "
+                    "FROM loom.memory_current c JOIN loom.memory_journal r "
                     "ON (r.org, r.namespace, r.seq) = (c.org, c.namespace, c.seq) "
                     "WHERE c.org=$1 AND c.namespace=$2 AND c.agent=$3 AND c.user_id=$4 "
                     "AND c.session_id=$5 AND c.memory_key=$6 AND c.memory_id=$7 "
@@ -483,6 +502,9 @@ def test_an_erased_user_is_gone_from_the_next_statement(
         _platform_admin(seed.org_a, seed.nonce),
         "erasure.request",
         {"org": seed.org_a, "scope_type": "user_id", "scope_value": user, "requester": "ops"},
+        # A delivery a lane claimed again stays settled, and the erasure waits out its
+        # lease and the insert bound.
+        timeout=600,
     )
     assert r.status_code == 200, r.text
     for after in (sql, "SELECT memory_key FROM loom.memory", "SELECT count() FROM loom.memory"):
@@ -492,14 +514,15 @@ def test_an_erased_user_is_gone_from_the_next_statement(
 
 
 def test_a_statement_during_a_policy_rewrite_reads_the_right_rows(
-    control_plane_url: str, seed: _Seed, ch_client
+    control_plane_url: str, seed: _Seed, ch_client, prefix: str
 ) -> None:
     """Every write replaces each policy in place under the same key, so a
     statement that runs while the policies are written again still reads its
     own rows and no other org's."""
     import threading
 
-    policies = [_policy(ch_client, t.name) for t in boundary.policy_tables()]
+    scoped = _scope_policies(ch_client, prefix)
+    policies = [scoped[t.name] for t in boundary.policy_tables()]
     done = threading.Event()
     rewrites: list[int] = []
     failures: list[BaseException] = []
@@ -589,10 +612,12 @@ def test_the_statement_text_stays_out_of_the_query_log(
 
 def test_the_scope_key_stays_out_of_the_query_log(seed: _Seed, ch_client, prefix: str) -> None:
     """The policies hold the key and its pads as `decrypt` arguments: no
-    logged statement text or error carries one. The whole query_log is read,
-    the boot's writes included: an older build that kept the pads in clear also
-    kept the analyst out of query_log. text_log is read from the start of this
-    test, since an older build's probe errors can hold the pads there."""
+    logged statement text or error carries one. Both logs are searched whole.
+    query_log's search covers the boot's entity writes, whose text holds the
+    key. text_log's search reads only Error lines, so it covers any error those
+    writes raised. Each search first finds a refused read of the probe since the
+    start of this test in its log: an error that quotes the policies as they are
+    now."""
     start = ch_client.query("SELECT now()").result_rows[0][0]
     secrets = _key_spellings(ch_client)
 
@@ -629,9 +654,9 @@ def test_the_scope_key_stays_out_of_the_query_log(seed: _Seed, ch_client, prefix
     ).result_rows[0][0]
     assert quoting > 0, "no refused read reached the server log, so it was not checked"
     errors = ch_client.query(
-        "SELECT count() FROM system.text_log WHERE event_time >= {start:DateTime} "
-        "AND level = 'Error' AND multiSearchAnyCaseInsensitive(message, {k:Array(String)})",
-        parameters={"start": start, "k": secrets},
+        "SELECT count() FROM system.text_log "
+        "WHERE level = 'Error' AND multiSearchAnyCaseInsensitive(message, {k:Array(String)})",
+        parameters={"k": secrets},
         settings=boundary.LOG_TEXT_CUT,
     ).result_rows[0][0]
     assert errors == 0
@@ -687,8 +712,8 @@ def _rows_hidden_without_a_policy(ch_client, nonce: str) -> bool:
 
 
 def _scope_filter(ch_client, table: str) -> str:
-    """The analyst's scope policy condition on `table`, read from
-    system.row_policies: SHOW CREATE prints the key's literals as [HIDDEN]."""
+    """The analyst's scope policy condition on `table` as system.row_policies
+    prints it, the key as [HIDDEN] from ClickHouse 26.12."""
     return ch_client.query(
         "SELECT select_filter FROM system.row_policies WHERE short_name = {p:String} "
         "AND database = 'loom' AND table = {t:String}",
@@ -696,12 +721,10 @@ def _scope_filter(ch_client, table: str) -> str:
     ).result_rows[0][0]
 
 
-def _policy(ch_client, table: str) -> str:
-    """The analyst's scope policy on `table` as a CREATE statement."""
-    analyst = f"`{boundary.ANALYST_USER}`"
-    return boundary.policy_sql(
-        "loom", boundary.POLICY_NAME, table, _scope_filter(ch_client, table), analyst
-    )
+def _scope_policies(ch_client, prefix: str) -> dict[str, str]:
+    """The analyst's scope policies by table, as Loom writes them under the stored key."""
+    names = boundary.SettingNames(prefix)
+    return boundary.scope_policies_sql("loom", names, _stored_key(ch_client))
 
 
 def test_an_extra_grant_is_revoked_by_the_probe(
@@ -723,7 +746,7 @@ def test_an_extra_grant_is_revoked_by_the_probe(
 
 @pytest.mark.parametrize("table", ["memory", "analysis_canary"])
 def test_a_dropped_policy_reads_nothing_and_is_written_again(
-    control_plane_url: str, seed: _Seed, ch_client, table: str
+    control_plane_url: str, seed: _Seed, ch_client, prefix: str, table: str
 ) -> None:
     """Under the configuration Loom ships, a table the analyst has no policy on
     reads no row; under the server default it reads every row until the probe
@@ -731,7 +754,7 @@ def test_a_dropped_policy_reads_nothing_and_is_written_again(
     its own read with."""
     hidden = _rows_hidden_without_a_policy(ch_client, seed.nonce)
 
-    statement = _policy(ch_client, table)
+    statement = _scope_policies(ch_client, prefix)[table]
     ch_client.command(f"DROP ROW POLICY `{boundary.POLICY_NAME}` ON loom.{table}")
     try:
         sql = (
@@ -763,12 +786,14 @@ def test_a_dropped_policy_reads_nothing_and_is_written_again(
 def test_a_canary_under_another_key_is_written_again(
     control_plane_url: str, seed: _Seed, ch_client, prefix: str
 ) -> None:
-    statement = _policy(ch_client, boundary.CANARY_TABLE)
+    statement = _scope_policies(ch_client, prefix)[boundary.CANARY_TABLE]
+    written = _scope_filter(ch_client, boundary.CANARY_TABLE)
+    # `AND 1` tells the two policies apart where system.row_policies prints neither key.
     other_key = boundary.policy_sql(
         "loom",
         boundary.POLICY_NAME,
         boundary.CANARY_TABLE,
-        boundary.policy_filter(boundary.SettingNames(prefix), os.urandom(32)),
+        boundary.policy_filter(boundary.SettingNames(prefix), os.urandom(32)) + " AND 1",
         f"`{boundary.ANALYST_USER}`",
     )
     ch_client.command(other_key, settings=boundary.LOG_TEXT_CUT)
@@ -776,7 +801,7 @@ def test_a_canary_under_another_key_is_written_again(
         _probed_until(
             control_plane_url,
             seed,
-            lambda: _policy(ch_client, boundary.CANARY_TABLE) == statement,
+            lambda: _scope_filter(ch_client, boundary.CANARY_TABLE) == written,
             "the probe to write the canary's policy again",
         )
     except BaseException:
@@ -847,6 +872,8 @@ def test_marked_event_view_masks_before_result_predicates(
         input_tokens=3,
         output_tokens=2,
         model="ordinary",
+        slo_class="search",
+        args={"out_served_n": "2"},
     ).to_row()
     marked = {
         **ordinary,
@@ -859,6 +886,10 @@ def test_marked_event_view_masks_before_result_predicates(
         "upstream_cost_usd": 13 if success else 997,
         "model": "private",
         "error_code": "PRIVATE_LEFT" if success else "PRIVATE_RIGHT",
+        "args": {
+            "out_served_n": "13" if success else "997",
+            "error_class": "PrivateLeft" if success else "PrivateRight",
+        },
     }
     assert "mirror_marked" in ordinary, "marked writer prerequisite"
     rows = [ordinary, marked, {**marked, "org": seed.org_b}, {**marked, "namespace": seed.ns_b}]
@@ -878,20 +909,22 @@ def test_marked_event_view_masks_before_result_predicates(
     where = f"request_id IN ('{ordinary_id}', '{marked_id}')"
     selected = (
         "request_id, success, latency_ms, input_tokens, output_tokens, "
-        "upstream_cost_usd, model, error_code, org, namespace"
+        "upstream_cost_usd, model, error_code, returned_items, error_class, mirror_marked, "
+        "org, namespace"
     )
     base = f"SELECT {selected} FROM loom.analysis_agent_events WHERE {where}"
     r = _query(control_plane_url, seed, base)
     assert r.status_code == 200, r.text
     returned = r.json()["rows"]
     assert len(returned) == 2
-    assert all(row[8:] == [seed.org_a, seed.ns_a] for row in returned)
-    found = {row[0]: row[1:8] for row in returned}
+    assert all(row[11:] == [seed.org_a, seed.ns_a] for row in returned)
+    found = {row[0]: row[1:11] for row in returned}
     assert set(found) == {ordinary_id, marked_id}
     assert found[ordinary_id][:4] == [True, 7, 3, 2]
-    assert float(found[ordinary_id][4]) == 0.25 and found[ordinary_id][5:] == ["ordinary", ""]
+    assert float(found[ordinary_id][4]) == 0.25
+    assert found[ordinary_id][5:] == ["ordinary", "", 2, "", 0]
     assert found[marked_id][:4] == [False, 0, 0, 0]
-    assert float(found[marked_id][4]) == 0 and found[marked_id][5:] == ["", ""]
+    assert float(found[marked_id][4]) == 0 and found[marked_id][5:] == ["", "", None, "", 1]
     ordinary = _query(
         control_plane_url,
         seed,
@@ -899,12 +932,18 @@ def test_marked_event_view_masks_before_result_predicates(
     )
     assert ordinary.status_code == 200, ordinary.text
     assert ordinary.json()["rows"] == [next(row for row in returned if row[0] == ordinary_id)]
-    for predicate in ("success", "upstream_cost_usd > 0", "model = 'ordinary'"):
+    for predicate in (
+        "success",
+        "upstream_cost_usd > 0",
+        "model = 'ordinary'",
+        "returned_items > 0",
+    ):
         r = _query(control_plane_url, seed, base + f" AND ({predicate})")
         assert r.status_code == 200, r.text
         assert [row[0] for row in r.json()["rows"]] == [ordinary_id]
-    r = _query(control_plane_url, seed, base + " AND model = 'private'")
-    assert r.status_code == 200 and r.json()["rows"] == [], r.text
+    for predicate in ("model = 'private'", "error_class != ''", "returned_items > 2"):
+        r = _query(control_plane_url, seed, base + f" AND ({predicate})")
+        assert r.status_code == 200 and r.json()["rows"] == [], r.text
 
 
 @pytest.mark.parametrize(
@@ -1015,6 +1054,14 @@ def _event_canary_sql(ids: tuple[str, str, str], view: str = boundary.EVENTS_VIE
     return f"SELECT request_id, org, namespace FROM loom.{view} WHERE request_id IN ({quoted})"
 
 
+def _assert_refusal_names_no_loom_setting(r: httpx.Response, setting: str, prefix: str) -> None:
+    """A refused change of one of Loom's analysis settings says so and names none."""
+    if f"{prefix}loom_" in setting:
+        assert r.status_code == 422, r.text
+        assert "a statement must not set Loom's analysis settings" in r.text, r.text
+        assert f"{prefix}loom_" not in r.text, r.text
+
+
 @pytest.mark.parametrize(
     "setting",
     [
@@ -1052,33 +1099,44 @@ def test_event_view_refuses_unsigned_scope(
         "max_execution_time = 100000",
         "readonly = 0",
         "format_display_secrets_in_show_and_select = 1",
+        # A stamp of Loom's, CONST in the profile: this build's entity version, no secret.
+        "{p}loom_analyst_version = '0'",
     ],
 )
 def test_nested_settings_preserve_scope_and_effective_profile_pins(
     control_plane_url: str,
     seed: _Seed,
+    prefix: str,
     event_scope_canaries: tuple[str, str, str],
     setting: str,
 ) -> None:
+    setting = setting.format(p=prefix)
     sql = _event_canary_sql(event_scope_canaries)
     own = _query(control_plane_url, seed, sql + " SETTINGS " + setting)
     assert own.status_code in {200, *_REFUSED}, own.text
     if own.status_code == 200:
         assert own.json()["rows"] == [[event_scope_canaries[0], seed.org_a, seed.ns_a]]
+    else:
+        _assert_refusal_names_no_loom_setting(own, setting, prefix)
     effective = (
         "SELECT toUInt64(getSetting('readonly')), "
         "toFloat64(getSetting('max_execution_time')), "
-        "toUInt64(getSetting('format_display_secrets_in_show_and_select'))"
+        "toUInt64(getSetting('format_display_secrets_in_show_and_select')), "
+        f"toString(getSetting('{prefix}loom_analyst_version'))"
     )
     baseline = _query(control_plane_url, seed, effective)
     assert baseline.status_code == 200, baseline.text
-    [read_only, deadline, display_secrets] = baseline.json()["rows"][0]
+    [read_only, deadline, display_secrets, stamp] = baseline.json()["rows"][0]
     assert read_only == 2 and deadline > 0 and display_secrets == 0
+    assert stamp == str(boundary.ENTITY_VERSION)
     changed = _query(control_plane_url, seed, effective + " SETTINGS " + setting)
     assert changed.status_code in {200, *_REFUSED}, changed.text
     if changed.status_code == 200:
-        [read_only, bounded_deadline, display_secrets] = changed.json()["rows"][0]
+        [read_only, bounded_deadline, display_secrets, stamp] = changed.json()["rows"][0]
         assert read_only == 2 and 0 < bounded_deadline <= deadline and display_secrets == 0
+        assert stamp == str(boundary.ENTITY_VERSION)
+    else:
+        _assert_refusal_names_no_loom_setting(changed, setting, prefix)
 
 
 def test_event_view_scope_signature_cannot_be_replayed(

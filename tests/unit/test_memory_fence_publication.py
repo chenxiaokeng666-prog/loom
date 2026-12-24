@@ -104,7 +104,8 @@ async def test_cancelled_admission_leaves_search_data_live(monkeypatch):
         entered.set()
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(leases, "take", taking)
+    # A value write takes its key fences and refusal stripes in one take.
+    monkeypatch.setattr(leases, "take_one_of_each", taking)
     source = _row()
     task = asyncio.create_task(
         update._land_inserted(
@@ -338,7 +339,7 @@ async def test_acknowledged_point_write_records_after_release_cancellation(
     revision = AsyncMock(side_effect=functools.partial(follow, "revision"))
     monkeypatch.setattr(set_commit, "_audit_set_receipt", receipt)
     monkeypatch.setattr(set_commit, "_announce_set", announce)
-    monkeypatch.setattr(set_commit, "_lift_above_deletes", AsyncMock())
+    monkeypatch.setattr(set_commit, "_lift_before_insert", AsyncMock())
     monkeypatch.setattr(set_commit, "_lift_after_insert", AsyncMock(return_value=source.version))
     monkeypatch.setattr(store, "tombstone_vectors_of", AsyncMock())
     monkeypatch.setattr(store, "search_document_row", lambda *a, **k: {})
@@ -637,7 +638,6 @@ async def test_high_fence_finishes_all_stores_under_repeated_cancellation(
         finally:
             await high_fence.fence_high([(identity_key(_row()), _row().version)])
 
-    monkeypatch.setattr(high_fence, "get_embedder", lambda: SimpleNamespace(model_name="m"))
     monkeypatch.setattr(store, "fence_vectors", vectors)
     monkeypatch.setattr(high_fence, "tombstone_chunks_of", chunks)
     monkeypatch.setattr(high_fence, "recheck_live_vectors", recheck)
@@ -650,3 +650,108 @@ async def test_high_fence_finishes_all_stores_under_repeated_cancellation(
         await task
     assert caught.value is original
     assert completed == ["vectors", "chunks", "recheck"]
+
+
+async def test_high_fence_retires_the_served_label_s_vectors_without_the_embedder_s_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fence embeds nothing: it retires the vectors under the served model's label,
+    read without building its embedder, so `loom sensitivity-sweep` fences a high memory
+    where building the embedder refuses for a missing key."""
+    from server.embedding import embedder
+    from server.memory.app import high_fence
+    from server.settings import settings
+
+    def refused() -> Any:
+        raise embedder.EmbedderKeyMissing("text-embedding-3-large", "openai", "no key")
+
+    fenced: list[str] = []
+
+    async def vectors(_items: Any, *, model: str, ch: Any = None) -> None:
+        fenced.append(model)
+
+    async def nothing(*_a: Any, **_k: Any) -> None:
+        return None
+
+    monkeypatch.setattr(embedder, "get_embedder", refused)
+    monkeypatch.setattr(settings, "embedding_model", "text-embedding-3-large")
+    monkeypatch.setattr(settings, "embedding_provider", "")
+    monkeypatch.setattr(store, "fence_vectors", vectors)
+    monkeypatch.setattr(high_fence, "tombstone_chunks_of", nothing)
+    monkeypatch.setattr(high_fence, "recheck_live_vectors", nothing)
+    await high_fence.fence_high([(identity_key(_row()), _row().version)])
+    assert fenced == ["text-embedding-3-large"]
+
+
+def _publishing(monkeypatch, *, refused: BaseException | None = None) -> list[str]:
+    """A publication under ClickHouse alone, where it takes the refusal fence, whose policy
+    check answers or refuses; the names of the leases left to expire."""
+    from server.core import leases, pg
+    from server.memory.store import refusals
+
+    async def check(*_args, **_kw):
+        if refused is not None:
+            raise refused
+
+    monkeypatch.setattr(pg, "enabled", lambda: False)
+    monkeypatch.setattr(refusals, "check_clickhouse", check)
+    expired: list[str] = []
+    let_expire = leases.Lease.let_expire
+
+    def record(lease):
+        expired.append(lease.name)
+        let_expire(lease)
+
+    monkeypatch.setattr(leases.Lease, "let_expire", record)
+    return expired
+
+
+def _pre_send_refusal() -> BaseException:
+    from server.core.errors import BackendUnavailableError
+
+    return BackendUnavailableError("rmt carry: loom.memory changed under this write; retry")
+
+
+def _late_send() -> BaseException:
+    from server.core.ch import LateSendError
+
+    return LateSendError("rmt carry: a write to loom.memory reached the server too late; retry")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure", [_late_send, _pre_send_refusal, lambda: TimeoutError("outcome unknown")]
+)
+async def test_an_insert_that_fails_inside_the_publication_leaves_its_fences_to_expire(
+    memory_insert_keeper, monkeypatch, failure
+):
+    """Whatever the insert raised, its send may have started: its stripe of each scope
+    stays held, as a Keeper key, until its TTL, and none is released."""
+    from server.memory.store import refusals
+
+    expired = _publishing(monkeypatch)
+    rows = [store.build_memory_version_row(_row())]
+    error = failure()
+    with pytest.raises(type(error)):
+        async with refusals.publication(object(), rows):
+            raise error
+    assert sorted(expired) == sorted(memory_insert_keeper.keys)
+    assert [len(set(expired) & set(g.slots)) for g in refusals.fence_slots(rows)] == [1, 1, 1]
+    assert len(expired) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_policy_refusal_before_the_send_releases_its_fences(
+    memory_insert_keeper, monkeypatch
+):
+    from server.core.errors import ValidationError
+    from server.memory.store import refusals
+
+    expired = _publishing(monkeypatch, refused=ValidationError("refused"))
+    rows = [store.build_memory_version_row(_row())]
+    with pytest.raises(ValidationError):
+        async with refusals.publication(object(), rows):
+            pytest.fail("a refused publication reached its insert")
+    assert expired == [] and memory_insert_keeper.keys == {}
+    taken = [sql for sql in memory_insert_keeper.sql if sql.startswith("INSERT INTO")]
+    assert taken  # they were taken

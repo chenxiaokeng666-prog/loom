@@ -8,18 +8,26 @@ import asyncio
 import logging
 import time
 import uuid
+from collections.abc import Coroutine, Mapping, Sequence
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypedDict
 
+from server.code.app import shipments
+from server.code.app.call_identity import code_call_identity
+from server.code.app.shipments import ShipmentWatch
 from server.code.app.spans import (
     current_otel_ids,
     set_code_span_attributes,
 )
-from server.code.app.ttl_cache import TtlCache
 from server.core.background import create_deferred_task
-from server.core.errors import PreconditionFailedError, caller_text
+from server.core.ch import sequential_reads, sequential_reads_var
+from server.core.diagnostics import public_diagnostics
+from server.core.error_summary import error_summary
+from server.core.errors import PreconditionFailedError, ValidationError, caller_text
 from server.core.relative_paths import without_dot_slashes
+from server.core.ttl_cache import TtlCache
 from server.observability import degradations
 from server.observability.consumer import current_consumer
 from server.settings import settings
@@ -72,8 +80,8 @@ if TYPE_CHECKING:
 
 
 def require_code_intel() -> None:
-    """Kill switch (rollback level 1): every code.* handler but `code.repo.remove`
-    calls this first."""
+    """Kill switch (rollback level 1): every code.* handler but `code.repo.remove` and
+    `code.repo.remove_all` calls this first."""
     if not settings.code_intel_enabled:
         raise PreconditionFailedError(
             "code intelligence is disabled on this deployment (LOOM_CODE_INTEL_ENABLED=false)"
@@ -83,15 +91,10 @@ def require_code_intel() -> None:
 def plane_org_for(op_name: str) -> str:
     """The org an op is authorized against — and its handler reads — when the
     body names none. code.* defaults to the code plane (its handler's
-    `resolve_code_identity`), tracker.* to the tracker org (which falls back to
-    the code org: the two planes mirror one repository). Every
-    other op returns "", and an absent org is the verified token's own single
-    org (`server.transport.gates.resolve_org`)."""
-    if op_name.startswith("code."):
-        return str(settings.code_org)
-    if op_name.startswith("tracker."):
-        return str(settings.tracker_org or settings.code_org or "")
-    return ""
+    `resolve_code_identity`). Every other op, tracker.* among them (a tracker
+    namespace belongs to one org), returns "", and an absent org is the verified
+    token's own single org (`server.transport.gates.resolve_org`)."""
+    return str(settings.code_org) if op_name.startswith("code.") else ""
 
 
 # The gate's refusal of the default code namespace for this request, if any: the
@@ -124,6 +127,49 @@ def gate_default_refused() -> Exception | None:
     return _GATE_DEFAULT_REFUSED.get()
 
 
+# The most code namespaces a refusal names; `code.repos` lists the rest.
+NAMESPACES_NAMED = 20
+
+
+def name_a_namespace(
+    readable: Sequence[str] | None = None, *, shown: int = NAMESPACES_NAMED
+) -> str:
+    """What a code call that names no namespace is told to do: name one of `readable`,
+    the code namespaces its caller reads (the first `shown`, then how many more), or,
+    with none or where they were not read (None), find one in `code.repos`."""
+    if not readable:
+        return "name the code namespace to read (code.repos lists them)"
+    more = len(readable) - shown
+    rest = f" and {more} more; code.repos lists them" if more > 0 else ""
+    named = ", ".join(readable[:shown])
+    return f"name one of the code namespaces you can read: {named}{rest}"
+
+
+def namespaces_field(readable: Sequence[str] | None) -> dict[str, list[str]]:
+    """The `namespaces` the body of such a refusal carries: the first `NAMESPACES_NAMED` of
+    `readable`, possibly none; the message may give fewer. No field where the names were
+    not read (None): an empty list would say the caller reads none."""
+    return {} if readable is None else {"namespaces": list(readable[:NAMESPACES_NAMED])}
+
+
+class NoCodeNamespaceError(ValidationError):
+    """A code call in `org` names no namespace and the deployment sets no default. Its
+    body lists as `namespaces` the code namespaces the caller reads there, where they
+    were read. A handler does not know them and raises it without: the transport that
+    answers it reads them, within the caller's budget (`gates.handler_refusal`), and may
+    say in its own words what to do (`remedy`)."""
+
+    def __init__(
+        self, org: str, readable: Sequence[str] | None = None, *, remedy: str = ""
+    ) -> None:
+        super().__init__(
+            "no code namespace given and this deployment sets no default "
+            f"(LOOM_CODE_NAMESPACE); {remedy or name_a_namespace(readable)}",
+            **namespaces_field(readable),
+        )
+        self.org = org
+
+
 def resolve_code_identity(org: str, namespace: str) -> tuple[str, str]:
     """Default empty org/namespace to the deployment's code namespace so a
     caller on a personal namespace lands on the indexed repo without knowing
@@ -131,18 +177,18 @@ def resolve_code_identity(org: str, namespace: str) -> tuple[str, str]:
     deployment that sets no default (LOOM_CODE_ORG / LOOM_CODE_NAMESPACE empty)
     refuses a request naming none: a read of namespace "" answers nothing."""
     from server.code.domain.index.repos import default_code_namespace
-    from server.core.errors import ValidationError
 
     org = org or settings.code_org
     if not namespace and (refused := gate_default_refused()) is not None:
         raise refused  # the gate checked no namespace: a registry read since changes nothing
     namespace = namespace or default_code_namespace(org)
-    if not org or not namespace:
-        missing = " and ".join(n for n, v in (("org", org), ("namespace", namespace)) if not v)
+    if org and not namespace:
+        raise NoCodeNamespaceError(org)
+    if not org:
+        missing = "org" if namespace else "org and namespace"
         raise ValidationError(
-            f"no code {missing} given and this deployment sets no default "
-            f"(LOOM_CODE_{'ORG' if not org else 'NAMESPACE'}); name the code namespace "
-            "to read (code.repos lists them)"
+            f"no code {missing} given and this deployment sets no default (LOOM_CODE_ORG); "
+            f"{name_a_namespace()}"
         )
     return org, namespace
 
@@ -175,7 +221,8 @@ def freshness_status(lag: int, stale: bool) -> str:
     """One word an agent can read without arithmetic:
     `fresh` (at the tip), `behind` (trails by a few merged commits, under the
     stale threshold), `stale` (over it), `unknown` (no watermark or the clone
-    was unreadable, lag -1)."""
+    was unreadable, lag -1). A block whose `stale_reason` is `shipment_unfinished`
+    says `stale` whatever its lag (`index_as_of`)."""
     if lag < 0:
         return "unknown"
     if stale:
@@ -186,18 +233,32 @@ def freshness_status(lag: int, stale: bool) -> str:
 # (org, ns) -> (as_of block, the failed lag read's text or ""). The block is one point
 # read of code_index_state plus a cached rev-list, and a code.search fan-out asks for it
 # once per namespace per call. 30 s per namespace per worker; code.refresh and the
-# ingest pass invalidate it when git_head moves.
-_AS_OF_CACHE: TtlCache[tuple[str, str], tuple[dict[str, Any], str]] = TtlCache(30.0, maxsize=2000)
+# ingest pass invalidate it when git_head moves. Only entries this deployment indexes
+# are kept: an external entry's block is built from the call's own state reads
+# (`server.code.app.shipments`).
+_AS_OF_CACHE: TtlCache[tuple[str, str], tuple[dict[str, Any], str]] = TtlCache(
+    30.0, name="code.as_of", maxsize=2000
+)
 
 
 def invalidate_index_as_of(org: str, ns: str) -> None:
     _AS_OF_CACHE.pop((org, ns))
 
 
+# (org, ns) whose failed freshness read was logged in the last 30 s. A failed read is not
+# cached, and a fan-out, a handler and its trace write each read the block, so one failing
+# store would otherwise log a line per read.
+_AS_OF_UNREAD_LOGGED: TtlCache[tuple[str, str], bool] = TtlCache(
+    30.0, name="code.as_of_unread_logged", maxsize=2000
+)
+
+
 # (org, ns) -> (note, failed read's text or ""). Sixty seconds per namespace; the count
 # behind it is `table_counts`' fingerprint-cached scan, held a minute while the entry is
-# building and ten otherwise (code_context).
-_COVERAGE_NOTE_CACHE: TtlCache[tuple[str, str], tuple[str, str]] = TtlCache(60.0, maxsize=256)
+# building and ten otherwise (code_context). Only entries this deployment indexes.
+_COVERAGE_NOTE_CACHE: TtlCache[tuple[str, str], tuple[str, str]] = TtlCache(
+    60.0, name="code.coverage_note", maxsize=256
+)
 
 
 def coverage_note_text(coverage: float) -> str:
@@ -213,7 +274,13 @@ def coverage_note_text(coverage: float) -> str:
 async def embedding_coverage_note(repo: CodeRepo, org: str, ns: str) -> str:
     """The note "lexical only until embeddings finish (41% embedded)" while the
     namespace's vector leg covers less than the ready threshold of its chunks, ""
-    otherwise. Fail-open to "": a note must never sink a served answer."""
+    otherwise. Fail-open to "": a note must never sink a served answer. For an entry
+    another Loom instance indexes it comes from the counts its last shipment published,
+    in the call's state read after its index reads ("" before that read)."""
+    if shipments.external(org, ns):
+        rnd = shipments.current(org)
+        state = rnd.after.get(ns) if rnd is not None else None
+        return _shipped_coverage_note(state)
     hit = _COVERAGE_NOTE_CACHE.get((org, ns))
     if hit is None:
         hit = await _coverage_note(repo, org, ns)
@@ -221,6 +288,17 @@ async def embedding_coverage_note(repo: CodeRepo, org: str, ns: str) -> str:
     if hit[1]:  # each answer served from a failed read names it
         degradations.partial("code_index", "coverage_note_unread", hit[1])
     return hit[0]
+
+
+def _shipped_coverage_note(state: IndexState | None) -> str:
+    """The note from the published `table_counts` row in `state`; "" without one."""
+    from server.code.app.index_status import coverage_fields
+    from server.code.store.index import parse_shared_counts
+
+    counts = parse_shared_counts((state or {}).get("table_counts"))
+    if counts is None:
+        return ""
+    return coverage_note_text(float(coverage_fields(counts)["embedding_coverage"]))
 
 
 async def _coverage_note(repo: CodeRepo, org: str, ns: str) -> tuple[str, str]:
@@ -243,7 +321,9 @@ async def _coverage_note(repo: CodeRepo, org: str, ns: str) -> tuple[str, str]:
     return note, ""
 
 
-async def index_as_of(repo: CodeRepo, org: str, ns: str) -> dict[str, Any]:
+async def index_as_of(
+    repo: CodeRepo, org: str, ns: str, *, since: ShipmentWatch | None = None
+) -> dict[str, Any]:
     """Provenance + freshness block for conversational responses: which
     branch/commit the index reflects, when it got there, how many merged
     commits it trails the fetched tip by (`lag_commits`, -1 unknown), one
@@ -252,7 +332,65 @@ async def index_as_of(repo: CodeRepo, org: str, ns: str) -> dict[str, Any]:
     Cached answers are hash-verified against THIS state on every hit, so
     'current as of git_head' is truthful for them too. Served from a 30 s
     per-namespace cache. Fail-open: provenance must never sink a served
-    answer."""
+    answer.
+
+    An entry another Loom instance indexes is built, uncached, from the call's newest
+    state read (`server.code.app.shipments`), and is stale while a shipment is half
+    applied or, with `since`, when one was applied after that earlier read."""
+    if not shipments.external(org, ns):
+        return await _local_as_of(repo, org, ns)
+    try:
+        if since is not None and since.unread:
+            return {}  # noted where the state was read
+        rnd = shipments.current(org)
+        if rnd is not None and rnd.covers(ns):
+            state = rnd.latest(ns)
+            if state is None:
+                return {}  # noted where the read failed
+        else:
+            with sequential_reads():
+                state = await repo.all_state(org, ns)
+        return _shipped_as_of(org, ns, state, since)
+    except Exception as err:  # noqa: BLE001 — unknown freshness, not an error
+        _as_of_unread(org, ns, err)
+        return {}
+
+
+def _shipped_as_of(
+    org: str, ns: str, state: IndexState, since: ShipmentWatch | None
+) -> dict[str, Any]:
+    """The block of an entry another Loom instance indexes, from its state rows alone:
+    no mirror is read, and its lag is the one its last shipment carried."""
+    from server.code.domain.index.repos import repo_for_namespace
+
+    cfg = repo_for_namespace(org, ns)
+    now = shipments.watch_of(state)
+    unfinished = now.unfinished or (since is not None and since.moved(now))
+    head = state.get("git_head") or {}
+    commit = str(head.get("value") or "")
+    if not commit and not now.unfinished:
+        return {}
+    lag = -1 if now.unfinished or cfg is None else _published_lag(state, cfg, commit)
+    stale = unfinished or lag > settings.code_stale_after_commits
+    updated = head.get("updated_at")
+    block: dict[str, Any] = {
+        "branch": cfg.git_branch if cfg else "",
+        "commit": commit,
+        "indexed_at": updated.isoformat() if isinstance(updated, datetime) else "",
+        "lag_commits": lag,
+        "stale": stale,
+        "status": "stale" if unfinished else freshness_status(lag, stale),
+    }
+    if unfinished:
+        block["stale_reason"] = shipments.SHIPMENT_UNFINISHED
+    if failing := failing_tiers(state, cfg, ingest_lag=lag):
+        block["failing_tiers"] = failing
+    set_code_span_attributes(lag_commits=lag, stale=stale)
+    return block
+
+
+async def _local_as_of(repo: CodeRepo, org: str, ns: str) -> dict[str, Any]:
+    """`index_as_of` of an entry this deployment indexes: cached 30 s per namespace."""
     hit = _AS_OF_CACHE.get((org, ns))
     if hit is not None:
         block = dict(hit[0])
@@ -304,8 +442,171 @@ async def index_as_of(repo: CodeRepo, org: str, ns: str) -> dict[str, Any]:
         _AS_OF_CACHE.put((org, ns), (block, lag_failure))
         return dict(block)
     except Exception as err:  # noqa: BLE001 — unknown freshness, not an error
-        degradations.partial("code_index", "as_of_unread", err)
+        _as_of_unread(org, ns, err)
         return {}
+
+
+def _as_of_unread(org: str, ns: str, err: Exception) -> None:
+    """Note a freshness read that failed, and log it once per namespace per 30 s."""
+    # The note names only a non-Loom error's type; this line keeps its ClickHouse code
+    # or SQLSTATE.
+    # Where diagnostics are not public the line is dropped: it keeps no key.
+    if public_diagnostics() and (org, ns) not in _AS_OF_UNREAD_LOGGED:
+        _AS_OF_UNREAD_LOGGED.put((org, ns), True)
+        logger.warning("code index freshness of %s/%s unread: %s", org, ns, error_summary(err))
+    degradations.partial("code_index", "as_of_unread", err)
+
+
+@dataclass
+class AsOfAcross:
+    """An answer's `as_of` block, made by `after` once the answer's reads of index rows
+    are done. `watch` is the state of an entry another Loom instance indexes as read
+    before those reads; None for an entry indexed here. `others`: further namespaces the
+    answer reads (`also`). Made by `start` (`as_of_watch`)."""
+
+    repo: CodeRepo
+    org: str
+    ns: str
+    watch: ShipmentWatch | None
+    others: list[str] = field(default_factory=list, compare=False)
+    # an entry indexed here: its block, started beside the answer's reads
+    _early: asyncio.Future[dict[str, Any]] | None = field(
+        default=None, init=False, compare=False, repr=False
+    )
+    # the sequential-reads flag as the read-your-writes window found it; None when the
+    # window is not open
+    _window: bool | None = field(default=None, init=False, compare=False, repr=False)
+    _made: dict[str, Any] | None = field(default=None, init=False, compare=False, repr=False)
+
+    @classmethod
+    async def start(cls, repo: CodeRepo, org: str, ns: str, *, beside: bool = False) -> AsOfAcross:
+        """Call before an answer's first read of index rows, and await `after()` on the
+        result once its last read is done. For an entry another Loom instance indexes this
+        reads its state (once per call). `beside`: for an entry indexed here, start the
+        block now, beside the answer's reads; it is cached 30 s, never raises, and stops
+        when the task that started it ends first (`_beside`)."""
+        rnd = await shipments.begin(repo, org, [ns])
+        if rnd is None or not rnd.covers(ns):
+            across = cls(repo, org, ns, None)
+            if beside:
+                across._early = _beside(index_as_of(repo, org, ns))
+            return across
+        across = cls(repo, org, ns, rnd.watch(ns))
+        if rnd.recent(ns):
+            across._window = sequential_reads_var.get()
+            sequential_reads_var.set(True)
+        return across
+
+    @property
+    def applied(self) -> str | None:
+        """The shipment applied last before the answer's reads; None for an entry indexed
+        here. What outlives the call (a memo, a pool) is kept under it, since a complete
+        snapshot of the head's own commit leaves the head where it was."""
+        return self.watch.applied if self.watch is not None else None
+
+    @property
+    def applied_after(self) -> str | None:
+        """The shipment applied last by the call's newest state read."""
+        if self.watch is None:
+            return None
+        rnd = shipments.current(self.org)
+        state = rnd.latest(self.ns) if rnd is not None else None
+        return shipments.watch_of(state).applied if state is not None else self.applied
+
+    async def also(self, ns: str) -> None:
+        """Read the state of another namespace the answer reads, before its rows are read;
+        `after` then marks the block stale when a shipment was applied to it."""
+        if ns == self.ns or ns in self.others or not shipments.external(self.org, ns):
+            return
+        await shipments.begin(self.repo, self.org, [ns])
+        self.others.append(ns)
+
+    def end_window(self) -> None:
+        """Turn the read-your-writes window off, as `after` does: for an answer that ends
+        without a block."""
+        if self._window is not None:
+            sequential_reads_var.set(self._window)
+            self._window = None
+
+    async def after(self, *, settled: bool = False) -> dict[str, Any]:
+        """The block, made once: one state read of this namespace and the `also` ones,
+        unless a fan-out reads them itself (`shipments.Round.reads_after`). `settled`: the
+        answer has read no index row since the call's last state read (a build at one head
+        reads the state after its rows, `at_stable_head`), so the block is made from that
+        read; a namespace not read after yet is still read."""
+        if self._made is None:
+            self._made = await self._make(settled)
+        return dict(self._made)
+
+    async def _make(self, settled: bool) -> dict[str, Any]:
+        self.end_window()
+        rnd = shipments.current(self.org)
+        pending = [
+            ns
+            for ns in (self.ns, *self.others)
+            if rnd is not None and rnd.covers(ns) and not (settled and ns in rnd.after)
+        ]
+        if rnd is not None and pending and rnd.reads_after():
+            await rnd.settle(pending)
+        if self.watch is not None:
+            block = await index_as_of(self.repo, self.org, self.ns, since=self.watch)
+        elif self._early is not None:
+            block = await self._early
+        else:
+            block = await index_as_of(self.repo, self.org, self.ns)
+        if not block or rnd is None:
+            return block
+        for ns in self.others:
+            since, later = rnd.watch(ns), shipments.watch_of(rnd.latest(ns))
+            if since.unread or later.unread:
+                return {}  # noted where the state was read
+            if since.moved(later):
+                block["stale"], block["stale_reason"] = True, shipments.SHIPMENT_UNFINISHED
+                block["status"] = "stale"
+        return block
+
+
+# What every answer calls before its first read of index rows.
+as_of_watch = AsOfAcross.start
+
+
+def _beside(block: Coroutine[Any, Any, dict[str, Any]]) -> asyncio.Future[dict[str, Any]]:
+    """`block` run beside the current task, and cancelled when that task ends first: the
+    answer it was started for was cut, failed, or returned without it."""
+    early = asyncio.ensure_future(block)
+    task = asyncio.current_task()
+    if task is None:
+        return early
+
+    def stop(_task: object) -> None:
+        early.cancel()
+
+    task.add_done_callback(stop)
+    early.add_done_callback(lambda _early: task.remove_done_callback(stop))
+    return early
+
+
+async def fan_out_blocks(
+    rnd: shipments.Round | None, namespaces: Sequence[str]
+) -> dict[str, dict[str, Any]]:
+    """A fan-out's state read after its members' reads, in one statement, and the block
+    of each externally indexed member made from it. {} without such members."""
+    shipped = [ns for ns in namespaces if rnd is not None and rnd.covers(ns)]
+    if rnd is None or not shipped:
+        return {}
+    await rnd.settle(shipped)
+    return {ns: await index_as_of(rnd.repo, rnd.org, ns, since=rnd.watch(ns)) for ns in shipped}
+
+
+def rebased_as_of(provisional: dict[str, Any], block: dict[str, Any]) -> dict[str, Any]:
+    """A fan-out member's block from the fan-out's read after (`block`), keeping the memo
+    replay fields of the block the member made (`provisional`)."""
+    out = dict(block)
+    if "memo_commit" in provisional:
+        memo = str(provisional.get("memo_commit") or "")
+        out["memo_commit"], out["memo_age_s"] = memo, provisional.get("memo_age_s", 0)
+        out["memo_stale"] = bool(memo and out.get("commit") and memo != out.get("commit"))
+    return out
 
 
 def failing_tiers(
@@ -314,14 +615,17 @@ def failing_tiers(
     """The entry's failing tiers from their health records: tier, kind, failing_since, the
     failed passes in a row, the fix, and for a tier with a watermark how many commits
     that watermark trails the fetched tip by: `ingest_lag` (the block's own count) for the
-    parser tier, the published count for a compiler tier; -1 unknown."""
+    parser tier, the published count for a compiler tier; -1 unknown. A tier switched off
+    on Lite is left out (`switched_off_tiers`)."""
+    from server.code.app.index.tier_health import switched_off_tiers
     from server.code.app.index_status import published_clone_head, published_lags
     from server.code.domain.index import tier_health
 
     tip = published_clone_head(state, cfg.git_branch) if cfg else ""
+    off = switched_off_tiers()
     out: list[dict[str, Any]] = []
     for tier, health in tier_health.from_state(state).items():
-        if not health.failing:
+        if not health.failing or tier in off:
             continue
         row: dict[str, Any] = {
             "tier": tier,
@@ -340,12 +644,14 @@ def failing_tiers(
 
 
 def fetch_freshness(
-    fetched_at: Any, now: datetime | None = None, *, indexed_at: Any = None
+    fetched_at: Any, now: datetime | None = None, *, indexed_at: Any = None, external: bool = False
 ) -> tuple[str, bool]:
     """The mirror's last fetch as ISO-8601 UTC ('' when the `clone_head` row is missing)
     and whether it is overdue by `mirror_fetch_overdue`'s rule: what `code.index_status`
-    and `code.repos` carry so a client's freshness verdict sees a stalled mirror."""
-    overdue = mirror_fetch_overdue(fetched_at, now, indexed_at=indexed_at)
+    and `code.repos` carry so a client's freshness verdict sees a stalled mirror. For an
+    entry another Loom instance indexes (`external`) the time is when its last shipment
+    was applied, and it is never overdue."""
+    overdue = mirror_fetch_overdue(fetched_at, now, indexed_at=indexed_at, external=external)
     if not isinstance(fetched_at, datetime):
         return "", overdue
     ts = fetched_at if fetched_at.tzinfo else fetched_at.replace(tzinfo=UTC)
@@ -353,7 +659,7 @@ def fetch_freshness(
 
 
 def mirror_fetch_overdue(
-    fetched_at: Any, now: datetime | None = None, *, indexed_at: Any = None
+    fetched_at: Any, now: datetime | None = None, *, indexed_at: Any = None, external: bool = False
 ) -> bool:
     """The entry's mirror has not fetched for longer than
     `code_fetch_stale_after_seconds`. `fetched_at` is the `clone_head` row's `updated_at`
@@ -361,7 +667,13 @@ def mirror_fetch_overdue(
     without it has an index no pass ever fetched for (a backfill with no poller and no
     `code.refresh`): `indexed_at`, the `git_head` row's `updated_at`, stands in as the
     last moment the mirror is known to have matched its remote. With neither there is no
-    index to be stale."""
+    index to be stale.
+
+    Never for an entry another Loom instance indexes (`external`): this deployment keeps
+    no mirror of it and fetches nothing, and a quiet repository ships nothing. Such an
+    index is stale by how far the remote tip was ahead at its last shipment."""
+    if external:
+        return False
     limit = int(settings.code_fetch_stale_after_seconds)
     at = fetched_at if isinstance(fetched_at, datetime) else indexed_at
     if limit <= 0 or not isinstance(at, datetime):
@@ -372,16 +684,21 @@ def mirror_fetch_overdue(
 
 # (git_dir, branch, git_head) -> (lag, failed read's text or ""). One rev-list per
 # minute per repo instead of one subprocess per search call.
-_LAG_CACHE: TtlCache[tuple[str, str, str], tuple[int, str]] = TtlCache(60.0, maxsize=64)
+_LAG_CACHE: TtlCache[tuple[str, str, str], tuple[int, str]] = TtlCache(
+    60.0, name="code.lag", maxsize=64
+)
 
 
 def _published_lag(state: Any, cfg: Any, git_head: str) -> int:
     """A host without the mirror has no clone to count with: the lag another process
-    published for this same index head and clone tip, else -1 (unknown)."""
+    published for this same index head and clone tip, else -1 (unknown). An entry
+    another Loom instance indexes has the lag its last shipment carried (`published_lags`)."""
     from server.code.app.index_status import published_clone_head, published_lags
+    from server.code.domain.index.repos import externally_indexed
 
     tip = published_clone_head(state, cfg.git_branch)
-    return published_lags(state, {"git_head": git_head}, tip)["git_head"]
+    marks = {"git_head": git_head}
+    return published_lags(state, marks, tip, shipped=externally_indexed(cfg))["git_head"]
 
 
 async def _lag_commits_cached(cfg: Any, git_head: str) -> tuple[int, str]:
@@ -490,11 +807,15 @@ def schedule_code_trace(
 
     The row carries the OTel trace/span ids of the request it describes and the span
     carries `loom.code.trace_run_id`, so a HyperDX waterfall and a code_search_trace row
-    resolve to each other from either side."""
+    resolve to each other from either side.
+
+    The session, client, actor and origin are the request's (`code_call_identity`), read
+    here, on the request path, before the deferred write."""
     otel_trace_id, otel_span_id = current_otel_ids()
     set_code_span_attributes(trace_run_id=trace_run_id)
     if not settings.code_trace_log_enabled:
         return
+    ident = code_call_identity()
 
     # A read of a restricted namespace stores the query's digest and no returned paths /
     # scope; ids, scores and counts stay so the ledger still measures the plane.
@@ -545,6 +866,7 @@ def schedule_code_trace(
         "args_json": bounded_args_json(args, redacted=bool(redacted)),
         "error_code": str(error_code or "")[:32],
         "error_text": bounded_error_text(error_text),
+        **{c: getattr(ident, c) for c in _TRACE_IDENTITY_COLS},
     }
     if as_of is not None:
         row.update(as_of_columns(as_of))
@@ -552,10 +874,15 @@ def schedule_code_trace(
     async def _write() -> None:
         try:
             if "as_of_commit" not in row:
-                row.update(as_of_columns(await _trace_as_of(org, ns)))
+                # The row is telemetry, not the answer: its read must not add to `degraded`.
+                with degradations.scoped():
+                    row.update(as_of_columns(await _trace_as_of(org, ns)))
+            from server.core import write_deadline
             from server.core.ch import get_client
 
             cols = TRACE_COLUMNS
+            # The driver's insert skips CHClient's deadline check, so it is made here.
+            write_deadline.check("a code search trace insert")
             await get_client().client.insert(
                 "loom.code_search_trace",
                 [[row[c] for c in cols]],
@@ -622,6 +949,8 @@ _TRACE_DECIDABLE_COLS = [
     "error_code",
     "error_text",
 ]
+# Who made the call: the `CallIdentity` fields, stamped from the request.
+_TRACE_IDENTITY_COLS = ["session_id", "client", "actor", "origin"]
 # Every column the insert sends, in order.
 TRACE_COLUMNS: list[str] = (
     _TRACE_COLS
@@ -631,6 +960,7 @@ TRACE_COLUMNS: list[str] = (
     + _TRACE_RESTRICTED_COLS
     + _TRACE_STAGE_COLS
     + _TRACE_DECIDABLE_COLS
+    + _TRACE_IDENTITY_COLS
 )
 
 
@@ -733,10 +1063,15 @@ def as_of_columns(block: dict[str, Any] | None) -> dict[str, Any]:
 async def _trace_as_of(org: str, ns: str) -> dict[str, Any]:
     """The index's as_of block for a trace row, from the 30 s per-namespace
     cache (`index_as_of`); one point read per namespace per 30 s at most,
-    inside the write task. Fail-open to the unknown block."""
+    inside the write task. Fail-open to the unknown block. An entry another Loom instance
+    indexes reads nothing here: its block comes from the call's state reads, if any."""
     try:
         from server.code.store.index import CodeRepo
 
+        if shipments.external(org, ns):
+            rnd = shipments.current(org)
+            if rnd is None or not rnd.covers(ns):
+                return {}
         return await index_as_of(CodeRepo(), org, ns)
     except Exception:  # noqa: BLE001 — the unknown block
         return {}
@@ -768,36 +1103,41 @@ _VALIDATION_ARG_KEYS = (
 
 
 def schedule_code_trace_validation_failure(
-    op_name: str, raw_body: dict[str, Any], errors: list[dict[str, Any]]
+    op_name: str, row_args: dict[str, Any], errors: list[dict[str, Any]], filed: dict[str, str]
 ) -> None:
     """The 422 path's trace row: a code.* request pydantic refused leaves a row with
     `error_code = VALIDATION_FAILED`, the failing field in `error_text`, and the knobs it
     sent in `args_json`, so a request retried unchanged is diagnosable from the ledger.
-    The query is stored as its digest (the request was never authorized). Never raises."""
-    if not str(op_name).startswith("code.") or not isinstance(raw_body, dict):
+    The query is stored as its digest (the request was never authorized). `filed` is the
+    identity the refusal's ledger row is filed under and `row_args` the arguments that
+    row is built from (the transport's `ledger_arguments`), never the call's own body:
+    the trace names the org, namespace, agent and user the ledger row names, whole, and
+    holds no argument of a call that row holds none of. Never raises."""
+    if not str(op_name).startswith("code.") or not isinstance(row_args, dict):
         return
     from server.auth import tenancy
 
     # Refused before the org was checked: on a cell, no row for an org it does not hold.
-    if not tenancy.attributable(str(raw_body.get("org") or "-")):
+    if not tenancy.attributable(filed["org"]):
         return
     try:
         from server.identity.app.restricted_access import digest_text
+        from server.observability.consumer import explicit_consumer
         from server.observability.event_args import validation_error_text
 
         query = str(
-            raw_body.get("query")
-            or raw_body.get("pattern")
-            or raw_body.get("name")
-            or raw_body.get("symbol_id")
-            or raw_body.get("subject")
+            row_args.get("query")
+            or row_args.get("pattern")
+            or row_args.get("name")
+            or row_args.get("symbol_id")
+            or row_args.get("subject")
             or ""
         )
-        diff = raw_body.get("diff")
+        diff = row_args.get("diff")
         extra = {"diff_bytes": len(diff)} if isinstance(diff, str) and diff else {}
         schedule_code_trace(
-            org=str(raw_body.get("org") or "-")[:200],
-            ns=str(raw_body.get("namespace") or "-")[:200],
+            org=filed["org"],
+            ns=filed["namespace"],
             op=str(op_name),
             query=digest_text(query) if query else "",
             route="validation_failed",
@@ -811,10 +1151,10 @@ def schedule_code_trace_validation_failure(
             embedding_model="",
             started_monotonic=time.monotonic(),
             trace_run_id=new_trace_run_id(),
-            consumer=str(raw_body.get("consumer") or ""),
-            agent=str(raw_body.get("agent") or "-"),
-            user_id=str(raw_body.get("user_id") or "-"),
-            args=answer_args(raw_body, *_VALIDATION_ARG_KEYS, **extra),
+            consumer=explicit_consumer(row_args),
+            agent=filed["agent"],
+            user_id=filed["user_id"],
+            args=answer_args(row_args, *_VALIDATION_ARG_KEYS, **extra),
             error_code="VALIDATION_FAILED",
             error_text=validation_error_text(errors),
             as_of={},
@@ -858,7 +1198,6 @@ def record_code_shunt(
     decision: str,
     count: int,
     tokens_saved: int,
-    namespace: str,
     reason: str = "",
 ) -> None:
     """Add to `loom.code.shunt` (attrs decision=hit|pass, reason = the pass reason from
@@ -883,7 +1222,6 @@ def record_code_shunt(
         attrs = {
             "decision": decision if decision in ("hit", "pass") else "other",
             "reason": (reason or "")[:32],  # closed set: SHUNT_PASS_REASONS | unattributed | ''
-            "loom.namespace": (namespace or "-")[:64],
         }
         _SHUNT_COUNTER.add(max(1, int(count)), attributes=attrs)
         if tokens_saved > 0:
@@ -900,7 +1238,7 @@ def reset_shunt_counters_for_tests() -> None:
 _OUTCOME_COUNTER: Any = None
 
 
-def record_code_outcome(*, action: str, reason: str, namespace: str) -> None:
+def record_code_outcome(*, action: str, reason: str) -> None:
     """Add to `loom.code.outcome` (attrs action = the retrieval outcome, reason = the
     fell_back_grep / ignored reason from OUTCOME_REASONS or ''). The table row stays the
     durable counter. Never raises."""
@@ -919,10 +1257,86 @@ def record_code_outcome(*, action: str, reason: str, namespace: str) -> None:
             attributes={
                 "action": (action or "")[:32],
                 "reason": (reason or "")[:32],  # closed set: OUTCOME_REASONS | ''
-                "loom.namespace": (namespace or "-")[:64],
             },
         )
     except Exception:  # noqa: BLE001 — metrics never fail an op
+        pass
+
+
+_OVERLAY_COUNTER: Any = None
+
+
+def record_code_overlay(*, kind: str, outcome: str) -> None:
+    """Add to `loom.code.overlay` (attrs kind = pr | working, outcome = hit, answered from a
+    kept parse; built; partial, built with a changed file left on its index rows; refused, a
+    working tree of another repository). Never raises."""
+    global _OVERLAY_COUNTER
+    try:
+        from opentelemetry import metrics as _metrics
+
+        if _OVERLAY_COUNTER is None:
+            _OVERLAY_COUNTER = _metrics.get_meter("loom.code").create_counter(
+                name="loom.code.overlay",
+                description="Changed files read over the code index, by kind and outcome",
+                unit="1",
+            )
+        _OVERLAY_COUNTER.add(1, attributes={"kind": kind, "outcome": outcome})
+    except Exception:  # noqa: BLE001 — metrics never fail an op
+        pass
+
+
+_HOOK_EVENTS_COUNTER: Any = None
+
+
+def record_hook_events(
+    client: str, *, decisions: Mapping[str, int], dropped: Mapping[str, int]
+) -> None:
+    """Add to `loom.code.hook_events` the events one `code.hook_events` call stored, by
+    decision, and those it dropped, as decision `dropped` with the dropped reason. Every
+    attribute comes from a closed set: `client` a hook client id or `unknown`, `decision`
+    one of DECISIONS or `dropped`, `reason` one of DROPPED_REASONS or ''. The table row
+    stays the durable counter. Never raises."""
+    global _HOOK_EVENTS_COUNTER
+    try:
+        from opentelemetry import metrics as _metrics
+
+        if _HOOK_EVENTS_COUNTER is None:
+            _HOOK_EVENTS_COUNTER = _metrics.get_meter("loom.code").create_counter(
+                name="loom.code.hook_events",
+                description="Code hook events posted, by client, decision and dropped reason",
+                unit="1",
+            )
+        counts = [((d, ""), n) for d, n in decisions.items()]
+        counts += [(("dropped", r), n) for r, n in dropped.items()]
+        for (decision, reason), n in counts:
+            attrs = {"client": client, "decision": decision, "reason": reason}
+            _HOOK_EVENTS_COUNTER.add(n, attributes=attrs)
+    except Exception:  # noqa: BLE001 — metrics never fail an op
+        pass
+
+
+_CONNECTIONS_COUNTER: Any = None
+
+
+def record_code_connection(client: str, binding: str) -> None:
+    """Add one to `loom.code.connections`: an MCP connection that lists code tools, by
+    `client` (a `CallIdentity.client`) and `binding`, where its code reads that name no
+    namespace are sent: `bound` (the repository the connection names, whether or not the
+    caller may read it), `defaulted` (the one repository its caller reads, or the
+    deployment's default, which a connection that says nothing of where it works takes only
+    where its caller reads it) or `refused`. Never raises."""
+    global _CONNECTIONS_COUNTER
+    try:
+        from opentelemetry import metrics as _metrics
+
+        if _CONNECTIONS_COUNTER is None:
+            _CONNECTIONS_COUNTER = _metrics.get_meter("loom.code").create_counter(
+                name="loom.code.connections",
+                description="MCP connections that list code tools, by client and binding",
+                unit="1",
+            )
+        _CONNECTIONS_COUNTER.add(1, attributes={"client": client, "binding": binding})
+    except Exception:  # noqa: BLE001 — metrics never fail a handshake
         pass
 
 
@@ -931,13 +1345,11 @@ _ASK_CACHE_COUNTERS: dict[str, Any] = {}
 
 def cache_outcome_label(cache: str) -> str:
     """The bounded label of a code.ask cache outcome: `reused_from:<ns>`
-    counts as `reused` (the namespace rides its own attribute)."""
+    counts as `reused`."""
     return "reused" if (cache or "").startswith("reused_from:") else (cache or "miss")[:16]
 
 
-def record_code_ask_cache(
-    *, cache: str, namespace: str, saved_ms: int = 0, saved_usd: float = 0.0
-) -> None:
+def record_code_ask_cache(*, cache: str, saved_ms: int = 0, saved_usd: float = 0.0) -> None:
     """Add to `loom.code.ask_cache` (attr outcome = hit | miss | stale | guarded |
     key_mismatch | negative | reused | bypassed) and, on a served entry, to
     `loom.code.ask_cache_saved_ms` / `loom.code.ask_cache_saved_usd`: the stored synthesis
@@ -962,10 +1374,7 @@ def record_code_ask_cache(
                 description="synthesis cost a served code.ask cache entry saved",
                 unit="USD",
             )
-        attrs = {
-            "outcome": cache_outcome_label(cache),
-            "loom.namespace": (namespace or "-")[:64],
-        }
+        attrs = {"outcome": cache_outcome_label(cache)}
         _ASK_CACHE_COUNTERS["outcome"].add(1, attributes=attrs)
         if saved_ms > 0:
             _ASK_CACHE_COUNTERS["ms"].add(int(saved_ms), attributes=attrs)

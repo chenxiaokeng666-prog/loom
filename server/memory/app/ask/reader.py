@@ -7,6 +7,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from server.llm import endpoint_posture
 from server.memory.app.ask.identity import memory_identity_where
 from server.memory.app.ask.pool import _AskRun
 from server.memory.app.ask.question_shapes import is_count_intent
@@ -27,7 +28,6 @@ class _AskReader:
     question: str
     answer_chars: int
     hedge_ident: str
-    as_of: Any
     stage: str
     recent_block: str
     presupposition: bool
@@ -50,7 +50,6 @@ class _AskReader:
         return dict(
             raw_evidence=self.order_turns_text,
             hedge_ident=self.hedge_ident,
-            as_of=self.as_of,
             stage=self.stage,
             recent_block=self.recent_block,
             presupposition=self.presupposition,
@@ -113,12 +112,13 @@ async def _check_premise(run: _AskRun, *, llm: Any, llm_cheap: Any) -> tuple[Any
         if premise_rows:
             from server.memory.app import answer_consistency as _acp
 
-            premise = await _acp.premise_check(
-                llm_cheap if llm_cheap is not None else llm,
-                run.query_text,
-                _by_keys(run.memories, [t.memory_key for t in premise_rows]),
-                premise_rows,
-            )
+            with endpoint_posture.carrying(run.read_from()):
+                premise = await _acp.premise_check(
+                    llm_cheap if llm_cheap is not None else llm,
+                    run.query_text,
+                    _by_keys(run.memories, [t.memory_key for t in premise_rows]),
+                    premise_rows,
+                )
     premise_system = ""
     if premise.conflict:
         from server.memory.app.answer_consistency import premise_note as _pn
@@ -140,7 +140,7 @@ async def _trusted_in_pool(search_input: Any, memories: list[Any]) -> list[Any]:
     from server.memory.store.sql import attested_sql
 
     keys = _keys_of(memories)
-    identity = memory_identity_where(search_input)
+    identity = await memory_identity_where(search_input) if keys else None
     if not keys or identity is None:
         return []
     where, params = identity

@@ -9,13 +9,14 @@ table consistent and recall useless. Each of those facts is derivable from `loom
 `loom.agent_events` with SQL; this op says it, so the namespace owner can run it and the
 optimize skill can act on it.
 
-Thirteen checks, each one read over existing tables scoped to (org, namespace).
-No mutation, no new storage. A check that fails to run is reported in
-`skipped` and the rest still return. Samples carry keys and counts only,
-never a value. Under Postgres the checks start once ClickHouse holds what the
-namespace committed (`pg_validation.published_reads`; as for a search, the wait
-may publish another writer's lapsed deliveries), and a sample is cited only while
-the authority serves its row at the version read.
+Fourteen checks (thirteen while `namespace_scan_ceiling_rows` is 0), each one read over
+existing tables scoped to (org, namespace). No mutation, no new storage. A check that fails
+to run is reported in `skipped` and the rest still return. Samples carry keys and counts
+only, never a value. Under Postgres the checks start once ClickHouse holds what the
+namespace committed (`pg_validation.published_reads`; as for a search, the wait may publish
+another writer's lapsed deliveries), a sample read from the memory tables is listed only
+while the authority holds a head under its key (`drop_unheld_samples`), and a sample is
+cited only while the authority serves its row at the version read.
 
 There is no query-shape check: the ledger keeps no query text
 (`server/observability/event_args.py` replaces every free-text argument with
@@ -36,6 +37,7 @@ import re
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from typing import Any
 
+from server.core import label_scope
 from server.core.ch import get_client
 from server.core.datetimes import naive_utc_now_seconds
 from server.identity.api.models_namespace_catalog import (
@@ -46,8 +48,10 @@ from server.identity.api.models_namespace_catalog import (
 )
 from server.identity.app.namespace_summary import state_change_ops
 from server.identity.app.report_rules import RuleContract, RuleLog, attach_evidence
+from server.memory.app import scan_ceiling
+from server.memory.app.finding_evidence import keys_held
 from server.memory.app.search import pg_validation
-from server.memory.domain.excerpt import EXCERPT_LIMIT
+from server.memory.domain.excerpt import EXCERPT_LIMIT, clipped_sql
 from server.memory.domain.memory_types import NON_SEARCHABLE_TYPES
 from server.memory.domain.namespace_shapes import (
     COORDINATION_MAX_WORDS,
@@ -104,7 +108,9 @@ _HASH_KEY_SEGMENT_RE = r"(^|[/:])[0-9a-fA-F]{24,}$|(^|[/:])[0-9a-fA-F]{40,}([/:]
 _TOKEN_SPLIT_RE = re.compile(r"""[\s"',\[\]{}()<>\\]+""")
 
 _LEDGER_GETS = "('memory.get', 'memory.bulk_get')"
-_LEDGER_SEARCHES = "('memory.search', 'memory.ask')"
+# A recall by meaning: `search.query` is what an MCP client's `loom_search` calls, and the
+# default MCP listing carries no other search (`mentor_rules.RECALLS` counts the same ops).
+_LEDGER_SEARCHES = "('memory.search', 'memory.ask', 'search.query')"
 _LEDGER_SETS = (
     "('memory.set', 'memory.append_batch', 'memory.bulk_set', 'memory.update', "
     "'memory.update_by_id', 'memory.set_from_messages')"
@@ -113,7 +119,6 @@ _LEDGER_SETS = (
 _NOT_STRUCTURED = "memory_type NOT IN {structured:Array(String)}"
 
 _SCOPE = "org = {org:String} AND namespace = {ns:String}"
-_LIVE = f"FROM loom.memory FINAL WHERE {_SCOPE} AND tombstoned_at IS NULL"
 _SEARCHABLE = "memory_type NOT IN {ns_types:Array(String)}"
 _LEDGER_ALL = (
     f"FROM {MASKED_EVENTS} WHERE {_SCOPE} AND ts >= now() - INTERVAL {{win:UInt32}} SECOND"
@@ -128,17 +133,16 @@ _HOT_KEY = "read_key != '' AND reads >= {hot:UInt32}"
 # The key a ledger read names: the column over HTTP, the argument over MCP (whose rows
 # leave the column empty). A `memory.bulk_get` names no single key.
 _READ_KEY = "if(memory_key != '', memory_key, args['memory_key'])"
-# An exact-key read the object-store gauge counts: not a plugin hook's read of a test cost row.
-_GET = f"operation IN {_LEDGER_GETS} AND {_READ_KEY} NOT LIKE {{hook_keys:String}}"
+# An exact-key read the object-store gauge counts: not a plugin hook's read of a test cost
+# row or a command conventions row.
+_GET = f"operation IN {_LEDGER_GETS} AND NOT match({_READ_KEY}, {{hook_keys:String}})"
 # The reports on a namespace: their own ledger rows say nothing about whether the window's
 # calls were recorded.
 _REPORT_OPS = (
     "('namespace.audit', 'namespace.validate', 'namespace.summary', 'namespace.inventory', "
     "'namespace.tune', 'memory.inspect', 'knowledge.inspect', 'mentor.brief', "
-    "'namespace.worklist')"
+    "'namespace.worklist', 'namespace.findings_history')"
 )
-# The live keys of a type that is structured by design: read back whole by key on purpose.
-_TYPED_KEYS = f"SELECT memory_key {_LIVE} AND memory_type IN {{structured:Array(String)}}"
 _HOT_KEYS = (
     f"SELECT {_READ_KEY} AS read_key, count() AS reads {_LEDGER} "
     f"AND operation IN {_LEDGER_GETS} "
@@ -183,10 +187,11 @@ _TEXT: dict[str, tuple[str, str]] = {
     ),
     "exact_key_store": (
         "Exact-key reads (memory.get, memory.bulk_get) counted against searches "
-        "(memory.search, memory.ask) in the window; critical once reads reach "
+        "(memory.search, memory.ask, search.query) in the window; critical once reads reach "
         f"{EXACT_KEY_STORE_MIN_GETS} and {EXACT_KEY_STORE_RATIO:g}× the searches — the "
         "namespace is then an object store, and nothing in it is recalled by meaning.",
-        "Write readable keys and recall with `memory.search` (tags carry the facets); "
+        "Write readable keys and recall with `search.query` (`loom_search` over MCP) or "
+        "`memory.search` (tags carry the facets); "
         "keep leases and pointers in `working_memory`, not `memory.set`. "
         f"See {_RECIPE}.",
     ),
@@ -241,8 +246,10 @@ _TEXT: dict[str, tuple[str, str]] = {
         "Searchable rows the embedding worker gave up on (no vector, an embed error of the "
         "row's own): "
         "invisible to memory.search however well the key is chosen.",
-        "Shorten or split the value (`knowledge.upsert` for documents), then memory.set "
-        "the row again; `namespace.validate` lists them among its `unembedded` rows.",
+        "An admin's `memory.reindex` on the namespace re-embeds them from their stored "
+        "values; one still refused needs its value shortened or split (`knowledge.upsert` "
+        "for documents) and memory.set again. `namespace.validate` lists them among its "
+        "`unembedded` rows.",
     ),
     "hash_keys": (
         "Live keys whose last segment is 24+ hex chars, or any segment a 40+ hex sha: "
@@ -273,9 +280,25 @@ _TEXT: dict[str, tuple[str, str]] = {
         "Rewrite less — revise the claim, not the blob; documents that change belong in "
         "`knowledge.upsert`, checkpoints in `context.offload`.",
     ),
+    "namespace_over_scan_ceiling": (
+        "Vector rows past the namespace's scan ceiling (`namespace_scan_ceiling_rows`): a "
+        "search scans up to all of them, so searches slow as the namespace grows; the "
+        "count is the rows past the ceiling.",
+        "Send new writes to narrower namespaces (one per project, team or user). A "
+        "`memory.delete` keeps its tombstone row, which the scan still reads, so deletes "
+        "do not shrink the count; an erasure removes every row of the namespaces it names, "
+        "for ones being retired: an admin asks for it with `erasure.request` over HTTP, with "
+        "`loom erasure request --namespace <namespace>`, or with Erase data on the dashboard.",
+    ),
 }
 
 FINDING_CODES: tuple[str, ...] = tuple(_TEXT)
+
+
+def meaning(code: str) -> str:
+    """The detail sentence of a finding code; '' for a code this build does not know."""
+    return _TEXT[code][0] if code in _TEXT else ""
+
 
 # Each code's contract (`RuleContract`). The version goes up when the
 # code's predicate or built-in threshold changes; a setting it reads is not versioned.
@@ -289,7 +312,8 @@ _CONTRACT: dict[str, RuleContract] = {
         # 2: namespace.tune and memory.inspect calls do not close a gap.
         # 3: nor do knowledge.inspect calls.
         # 4: nor do namespace.worklist calls.
-        4,
+        # 5: nor do namespace.findings_history calls.
+        5,
         windowed=True,
         exceptions=(
             "Only rows created in the window are judged: a quiet namespace has nothing to "
@@ -314,13 +338,17 @@ _CONTRACT: dict[str, RuleContract] = {
         "usage_heuristic",
         # 2: reads of structured-by-design rows are left out of the gauge.
         # 3: so is a coding-agent plugin's read of a repository's test cost row.
-        3,
+        # 4: and its read of the repository's command conventions row.
+        # 5: a `search.query` (an MCP client's `loom_search`) counts as a search.
+        5,
         windowed=True,
         exceptions=(
             "Reads of rows whose type is structured by design are not counted "
             "(intentional_exact_key_reads), nor are reads of a repository's test cost row "
-            "(`repo:<id>/test-cost/pytest`), which a coding-agent plugin's prompt hook reads "
-            "by its key in a session: such a read is matched by its key, whoever sent it."
+            "(`repo:<id>/test-cost/pytest`), command conventions row "
+            "(`repo:<id>/command-flags/shell`) and command cost row "
+            "(`repo:<id>/command-cost/shell`), which a coding-agent plugin's prompt hook reads "
+            "by their keys in a session: such a read is matched by its key, whoever sent it."
         ),
         uncertainty=(
             "A workflow that reads known keys on purpose shows the same ratio, and the ledger "
@@ -330,11 +358,12 @@ _CONTRACT: dict[str, RuleContract] = {
     "intentional_exact_key_reads": RuleContract(
         "usage_heuristic",
         # 2: a read of a test cost row, which exact_key_store leaves out, is not counted here.
-        2,
+        # 3: nor is a read of a command conventions row.
+        3,
         windowed=True,
         exceptions=(
-            "A read of a repository's test cost row is not counted, whatever the row's type "
-            "(exact_key_store)."
+            "A read of a repository's test cost row or command conventions row is not "
+            "counted, whatever the row's type (exact_key_store)."
         ),
         uncertainty=(
             "Only the structured-by-design types are recognised; an agent's other workflows "
@@ -441,6 +470,21 @@ _CONTRACT: dict[str, RuleContract] = {
             "counted."
         ),
     ),
+    "namespace_over_scan_ceiling": RuleContract(
+        "usage_heuristic",
+        1,
+        exceptions=(
+            "Every memory vector row of the namespace counts, the most the fact leg's scan "
+            "reads: both scopes, tombstoned rows, versions not yet merged away and another "
+            "model's rows included. Chunk vectors, which the chunk leg scans beside it, "
+            "are not counted. 0 in the setting turns the check off."
+        ),
+        uncertainty=(
+            "A namespace searched only by agent scans mostly that agent's share of the "
+            "rows, which may be well under the ceiling; a search by user alone gets less "
+            "of that narrowing, as the index sorts by agent first."
+        ),
+    ),
 }
 
 
@@ -514,9 +558,12 @@ class _Audit:
     """One report in progress: the CH client, the bound parameters, the
     summary being filled, the findings and the rules that ran or were skipped."""
 
-    def __init__(self, ch: Any, inp: NamespaceAuditInput) -> None:
+    def __init__(
+        self, ch: Any, inp: NamespaceAuditInput, ceiling_rows: int, label: label_scope.LabelScope
+    ) -> None:
         self.ch = ch
         self.inp = inp
+        self.ceiling_rows = ceiling_rows
         self.params: dict[str, Any] = {
             "org": inp.org,
             "ns": inp.namespace,
@@ -544,6 +591,14 @@ class _Audit:
             "holds": list(EMBED_HOLDS),
             "state_changes": list(state_change_ops()),
         }
+        # The memory tables' namespace condition, from the request's label scope `label`: a
+        # row it leaves out is neither counted nor sampled. The call ledger keeps the plain
+        # namespace filter. Then the live rows and the live vector rows under it.
+        self.scope = f"org = {{org:String}} AND {label_scope.namespaces_sql(label, self.params)}"
+        self.live = f"FROM loom.memory FINAL WHERE {self.scope} AND tombstoned_at IS NULL"
+        self.vectors = (
+            f"FROM loom.memory_embeddings FINAL WHERE {self.scope} AND tombstoned_at IS NULL"
+        )
         self.summary = NamespaceAuditSummary()
         self.searchable_rows = 0
         self.episodic_rows = 0
@@ -553,6 +608,20 @@ class _Audit:
         self.rules = RuleLog()
         # Set by `telemetry_unavailable`: the window's writes left no ledger row.
         self.telemetry_gap = False
+
+    @property
+    def typed_keys(self) -> str:
+        """The live keys of a type that is structured by design: read back whole by key on
+        purpose."""
+        return f"SELECT memory_key {self.live} AND memory_type IN {{structured:Array(String)}}"
+
+    def codes(self) -> tuple[str, ...]:
+        """The checks a full report runs: the scan-ceiling check only while the report's
+        ceiling is set. One switched off is not run and not listed, as a report missing it
+        is not incomplete."""
+        if self.ceiling_rows > 0:
+            return FINDING_CODES
+        return tuple(c for c in FINDING_CODES if c != "namespace_over_scan_ceiling")
 
     def measured(self, step: str, population: int) -> int | None:
         """`population` when the summary read it comes from ran; None when it was never
@@ -634,7 +703,7 @@ class _Audit:
                            AND created_at < now() - INTERVAL {{lag:UInt32}} SECOND
                            AND cross_promoted_from_namespace = '')
                        AS written_in_window
-            {_LIVE}
+            {self.live}
             """
         )
         self.summary.written_in_window = int(r.get("written_in_window") or 0)
@@ -648,8 +717,7 @@ class _Audit:
             f"""
             SELECT sum(length(content_excerpt)) AS excerpt_bytes,
                    countIf({_UNEMBEDDED_ROW}) AS unembedded_rows
-            FROM loom.memory_embeddings FINAL
-            WHERE {_SCOPE} AND tombstoned_at IS NULL
+            {self.vectors}
             """
         )
         self.summary.excerpt_bytes = int(r.get("excerpt_bytes") or 0)
@@ -665,7 +733,7 @@ class _Audit:
                                 OR operation IN {{state_changes:Array(String)}})) AS ledger_calls,
                    countIf({_GET} AND {_AGENT_CALL}) AS gets,
                    countIf({_GET} AND {_AGENT_CALL}
-                           AND {_READ_KEY} IN ({_TYPED_KEYS})) AS typed_gets,
+                           AND {_READ_KEY} IN ({self.typed_keys})) AS typed_gets,
                    countIf(operation IN {_LEDGER_SEARCHES} AND {_AGENT_CALL}) AS searches,
                    -- a write from the dashboard is a person using the namespace
                    countIf(operation IN {_LEDGER_SETS}) AS sets,
@@ -739,13 +807,12 @@ class _Audit:
             FROM (SELECT a.memory_key AS memory_key, toString(a.memory_id) AS memory_id,
                          dateDiff('second', a.updated_at, now()) AS age_seconds
                   FROM (SELECT agent, user_id, session_id, memory_key, memory_id, updated_at
-                        {_LIVE} AND {_SEARCHABLE} AND sensitivity != 'high'
+                        {self.live} AND {_SEARCHABLE} AND sensitivity != 'high'
                           AND value_len > 0) AS a
                   -- reached: a vector, or an error of its own the worker gave up on (a held,
                   -- unbilled or still-retrying model call is the deployment's, and waiting)
                   LEFT ANTI JOIN (SELECT agent, user_id, session_id, memory_key
-                                  FROM loom.memory_embeddings FINAL
-                                  WHERE {_SCOPE} AND tombstoned_at IS NULL
+                                  {self.vectors}
                                     AND (embedding_dim > 0 OR ({_GIVEN_UP}))
                                  ) AS b
                     ON a.agent = b.agent AND a.user_id = b.user_id
@@ -777,7 +844,7 @@ class _Audit:
             FROM (SELECT {_READ_KEY} AS read_key, count() AS reads,
                          sum(count()) OVER () AS window_gets
                   {_LEDGER} AND {_GET}
-                    AND {_READ_KEY} NOT IN ({_TYPED_KEYS})
+                    AND {_READ_KEY} NOT IN ({self.typed_keys})
                   GROUP BY read_key)
             WHERE {_HOT_KEY}
             ORDER BY reads DESC, memory_key LIMIT {{lim_past:UInt32}}
@@ -815,7 +882,7 @@ class _Audit:
             return
         rows = await self.rows(
             "SELECT memory_key, toString(memory_id) AS memory_id, "
-            f"substring(value, 1, {{index_clip:UInt32}}) AS value {_LIVE}"
+            f"substring(value, 1, {{index_clip:UInt32}}) AS value {self.live}"
         )
         samples = index_rows(rows)
         share = _share(len(samples), live)
@@ -844,7 +911,7 @@ class _Audit:
             f"""
             SELECT count() OVER () AS total, sum(length(value)) OVER () AS total_bytes,
                    memory_key, toString(memory_id) AS memory_id, length(value) AS value_chars
-            {_LIVE} AND {predicate}
+            {self.live} AND {predicate}
             ORDER BY value_chars DESC, memory_key
             LIMIT {{lim:UInt32}}
             """
@@ -873,7 +940,7 @@ class _Audit:
     async def json_prefix_excerpts(self) -> None:
         await self._value_check(
             "json_prefix_excerpts",
-            f"{_SEARCHABLE} AND {_NOT_STRUCTURED} AND length(value) > {{clip:UInt32}} "
+            f"{_SEARCHABLE} AND {_NOT_STRUCTURED} AND {clipped_sql('value', '{clip:UInt32}')} "
             f"AND ({_IS_JSON_CONTAINER} OR ({_IS_JSON_STRING_OF_JSON}))",
             self.searchable_rows,
             warning_share=JSON_PREFIX_WARNING_SHARE,
@@ -908,8 +975,7 @@ class _Audit:
             f"""
             SELECT count() OVER () AS total, memory_key, agent, user_id, session_id,
                    substring(splitByChar(':', embed_last_error)[1], 1, 80) AS error_class
-            FROM loom.memory_embeddings FINAL
-            WHERE {_SCOPE} AND tombstoned_at IS NULL AND {_UNEMBEDDED_ROW}
+            {self.vectors} AND {_UNEMBEDDED_ROW}
             ORDER BY memory_key
             LIMIT {{lim:UInt32}}
             """
@@ -944,7 +1010,7 @@ class _Audit:
                    m.memory_key AS memory_key, m.memory_id AS memory_id,
                    length(m.value) AS value_chars, {reads} AS reads
             FROM (SELECT memory_key, toString(memory_id) AS memory_id, value, memory_type
-                  {_LIVE}) AS m
+                  {self.live}) AS m
             {hot_join}
             WHERE {read_arm}
                OR hasAny(splitByChar('/', lower(m.memory_key)), {{coord_segs:Array(String)}})
@@ -985,7 +1051,7 @@ class _Audit:
                                -- a delete, and a set after one, are the writer's
                                OR isNull(tombstoned_at)
                                    != lagInFrame(isNull(tombstoned_at)) OVER w AS rewrote
-                        FROM loom.memory_versions FINAL WHERE {_SCOPE}
+                        FROM loom.memory_versions FINAL WHERE {self.scope}
                         -- the table's whole sort key, so the window reads in its order
                         WINDOW w AS (PARTITION BY org, namespace, agent, user_id, session_id,
                                                   memory_key
@@ -1020,16 +1086,67 @@ class _Audit:
             samples_complete=self.listed_all(rows),
         )
 
+    async def namespace_over_scan_ceiling(self) -> None:
+        # `codes` runs this check only while the ceiling is above 0. The count is the one
+        # the write's flag takes: what the exact vector scan reads.
+        rows = await scan_ceiling.vector_rows(self.inp.org, self.inp.namespace, ch=self.ch)
+        past = max(0, rows - self.ceiling_rows)
+        self.add(
+            "namespace_over_scan_ceiling",
+            "warning" if past else "info",
+            past,
+            _share(past, rows),
+            [],
+            population=rows,
+            samples_complete=True,  # a count with no rows to list: nothing is left out
+        )
+
 
 # Rules of the report too: most findings' share and population come from one of these
 # reads; a skipped one leaves the population null.
 _SUMMARY_STEPS: tuple[str, ...] = ("summary_live", "summary_embeddings", "summary_ledger")
 
 
-def new_audit(inp: NamespaceAuditInput, ch: Any = None) -> _Audit:
-    """One report in progress over `ch` (the per-call client when omitted);
-    `run_checks` fills it."""
-    return _Audit(ch if ch is not None else get_client(), inp)
+# The sample read's name in the report's skipped lines.
+SAMPLES = "samples"
+# The checks whose samples are the keys callers read, taken from the call ledger: such a
+# sample names no stored row, so the authority does not judge it.
+_LEDGER_SAMPLED = frozenset({"exact_key_store"})
+
+
+async def drop_unheld_samples(audit: _Audit) -> None:
+    """Under the Postgres authority, leave out each sample read from the memory tables
+    whose key the authority holds no head under, live or deleted: one statement judges
+    the samples of every finding. A finding that loses a sample keeps its count, which is
+    ClickHouse's, and says its samples do not list every match. A judgement that cannot
+    be read leaves out every such sample and is recorded as skipped."""
+    judged = [f for f in audit.findings if f.code not in _LEDGER_SAMPLED]
+    keys = {str(s["memory_key"]) for f in judged for s in f.samples if "memory_key" in s}
+    if not keys:
+        return
+    try:
+        held = await keys_held(audit.inp.org, audit.inp.namespace, keys)
+    except Exception as exc:  # noqa: BLE001 — advisory report; a finding with no samples is still a finding
+        log.warning("namespace.audit samples skipped: %s", type(exc).__name__)
+        audit.rules.skip(SAMPLES, type(exc).__name__)
+        held = set()
+    if held is None:
+        return
+    for f in judged:
+        kept = [s for s in f.samples if "memory_key" not in s or str(s["memory_key"]) in held]
+        if len(kept) < len(f.samples):
+            f.samples, f.samples_complete = kept, False
+
+
+async def new_audit(inp: NamespaceAuditInput, ch: Any = None) -> _Audit:
+    """One report in progress over `ch` (the per-call client when omitted), under the
+    request's label scope of the namespace; `run_checks` fills it. The scope loads
+    unguarded: a report that cannot know what the caller may read fails."""
+    # The ceiling is read once: the setting is live, and the code list and the check judge
+    # one value.
+    ceiling = int(settings.namespace_scan_ceiling_rows)
+    label = await label_scope.scope(inp.org, [inp.namespace])
+    return _Audit(ch if ch is not None else get_client(), inp, ceiling, label)
 
 
 async def run_checks(
@@ -1038,11 +1155,10 @@ async def run_checks(
     *,
     summary_steps: Iterable[str] = _SUMMARY_STEPS,
 ) -> None:
-    """Fill `audit` with the summary steps then the named checks, each one
-    guarded. Summary first: the checks' populations come from it. Checks
-    run sequentially on the per-call client, like namespace.validate. The
-    full op runs every code; the health summary runs the five cheap, decisive
-    ones over the two summary reads they need."""
+    """Fill `audit` with the summary steps then the named checks, each one guarded. Summary
+    first: the checks' populations come from it. Checks run sequentially on the per-call
+    client, like namespace.validate. The full op runs `_Audit.codes`; the health summary
+    runs the four cheap, decisive ones over the two summary reads they need."""
     for name in summary_steps:
         await audit.guarded(name, getattr(audit, name))
     for code in codes:
@@ -1053,14 +1169,15 @@ async def handle_namespace_audit(input: NamespaceAuditInput) -> NamespaceAuditOu
     # Taken before the reads, to the second as updated_at is: a cited row updated at or
     # after it may have been revised mid-report.
     computed_at = naive_utc_now_seconds()
-    audit = new_audit(input)
+    audit = await new_audit(input)
     published = pg_validation.published_reads(
         input.org,
         [input.namespace],
         lambda reason: audit.rules.skip(pg_validation.PROJECTION, reason),
     )
     async with published:
-        await run_checks(audit, FINDING_CODES)
+        await run_checks(audit, audit.codes())
+        await drop_unheld_samples(audit)
         await attach_evidence(input.org, input.namespace, audit.findings, audit.rules, ch=audit.ch)
 
     criticals = sum(1 for f in audit.findings if f.severity == "critical")

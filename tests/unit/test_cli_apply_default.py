@@ -23,6 +23,8 @@ GATED: list[list[str]] = [
     ["sensitivity-sweep", "--org", "o"],
     ["demote-activity-narration", "--org", "o", "--namespace", "n"],
     ["namespaces-adopt", "--org", "o", "--owner", "u"],
+    ["instance", "import", "--bundle", "b"],
+    ["restore-cleanup"],
 ]
 
 
@@ -124,8 +126,8 @@ class _DescribeResetEmbedder:
     model_name = "fake-ngram-8"
     dim = 8
 
-    async def embed(self, text: str) -> list[float]:
-        return self._real._embed_raw(text)
+    async def embed_many(self, texts: list[str]) -> list[list[float]]:
+        return [self._real._embed_raw(text) for text in texts]
 
 
 def _describe_reset_row(
@@ -346,10 +348,10 @@ def test_describe_reset_tombstone_during_embedding_stays_absent(
     store = _DescribeResetStore([live])
 
     class _TombstoningEmbedder(_DescribeResetEmbedder):
-        async def embed(self, text: str) -> list[float]:
+        async def embed_many(self, texts: list[str]) -> list[list[float]]:
             tombstone = CodeRepoBase.tombstone_of("code_chunks", live)
             await store.insert_rows("code_chunks", [tombstone])
-            return await super().embed(text)
+            return await super().embed_many(texts)
 
     assert (
         _run_describe_reset(

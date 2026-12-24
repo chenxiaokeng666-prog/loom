@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from typing import Any
 
 import pytest
@@ -41,7 +42,11 @@ class _Ch:
 
 @pytest.fixture
 def deployment(monkeypatch: pytest.MonkeyPatch) -> None:
+    from server.insights.app import provider_runtime
+
     monkeypatch.setattr(settings, "deployment", True)
+    # No environment an earlier test captured: this process's env is its live settings.
+    monkeypatch.setattr(provider_runtime, "_environment_settings", None)
     monkeypatch.setitem(dc.STATE, "drift", [])
     monkeypatch.setitem(dc.STATE, "checked", False)
     monkeypatch.setitem(dc.STATE, "error", "")
@@ -91,6 +96,41 @@ def test_compare_names_a_different_secret_and_a_different_embedding_space() -> N
 
 
 @pytest.mark.usefixtures("deployment")
+def test_drift_names_the_embedding_endpoint_only_with_hosts() -> None:
+    """The endpoint's URL names a host: `drift()`, which the readiness reason and the
+    workers lease show without a token, names the setting alone, as many lines as
+    `drift(hosts=True)`. The other MUST_MATCH values name no host and stay."""
+    url = "https://embed.example/v1"
+    theirs = {**dc.snapshot(settings), "embedding_base_url": url, "embedding_dim": 7}
+    asyncio.run(dc.check(_Ch(theirs)))
+    named, hostless = dc.drift(hosts=True), dc.drift()
+    assert len(named) == len(hostless) == 2
+    assert any(repr(url) in line for line in named)
+    assert "embed.example" not in "; ".join(hostless)
+    assert any(
+        line.startswith("LOOM_EMBEDDING_BASE_URL differs from the deployment's:")
+        for line in hostless
+    )
+    assert any(line.startswith("LOOM_EMBEDDING_DIM=") and "7" in line for line in hostless)
+    assert dc.readiness_check().reason == "; ".join(hostless)
+
+
+@pytest.mark.usefixtures("deployment")
+def test_the_log_names_the_drifted_values(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lines a reader without a platform admin's token reads name no host
+    (`test_drift_names_the_embedding_endpoint_only_with_hosts`); the operator's log names
+    both values, this process's and the deployment's."""
+    mine, url = "https://mine.example/v1", "https://embed.example/v1"
+    monkeypatch.setattr(settings, "embedding_base_url", mine)
+    caplog.set_level(logging.ERROR, logger=dc.log.name)
+    asyncio.run(dc.check(_Ch({**dc.snapshot(settings), "embedding_base_url": url})))
+    (line,) = [r.getMessage() for r in caplog.records if r.name == dc.log.name]
+    assert repr(mine) in line and repr(url) in line
+
+
+@pytest.mark.usefixtures("deployment")
 def test_a_row_without_the_root_fingerprint_is_drift_and_the_leader_keeps_it() -> None:
     """It proves nothing about the root secret: no process is ready against it,
     and only `loom deployment publish` replaces it."""
@@ -133,7 +173,7 @@ def test_not_ready_until_the_first_read_of_the_snapshot_succeeds() -> None:
 
 def test_a_process_outside_the_deployment_has_no_drift(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "deployment", False)
-    monkeypatch.setitem(dc.STATE, "drift", ["stale"])
+    monkeypatch.setitem(dc.STATE, "drift", [dc.Drift(finding="stale")])
     asyncio.run(dc.check(_Ch(dc.snapshot(_settings(jwt_secret="x" * 40)))))
     assert dc.drift() == []
 
@@ -145,6 +185,56 @@ def test_drift_is_a_health_problem() -> None:
     [p] = [p for p in problems if p.code == "config_drift"]
     assert p.severity == "error" and "keys differ" in p.message
     assert not [p for p in collect_problems(settings, HealthState()) if p.code == "config_drift"]
+
+
+def test_drift_recovery_distinguishes_one_server_from_replicas() -> None:
+    from server.observability.problems import HealthState, collect_problems
+
+    change = ("LOOM_EMBEDDING_MODEL differs",)
+    problems = collect_problems(settings, HealthState(config_drift=change))
+    [problem] = [p for p in problems if p.code == "config_drift"]
+    assert "one server" in problem.fix and "replicas" in problem.fix
+    assert "loom deployment publish --yes" in problem.fix
+    assert "loom reembed" in problem.fix
+    assert "distinct model ID" in problem.fix
+    assert "recreate the container" in problem.fix
+
+    mismatch = HealthState(config_drift=change, width_mismatches={"embedding": (384, 3072)})
+    [problem] = [p for p in collect_problems(settings, mismatch) if p.code == "config_drift"]
+    assert "stored width" in problem.fix
+    assert "local MergeTree" in problem.fix
+    assert "Models & keys" in problem.fix
+    assert "publish --yes" not in problem.fix
+
+
+def test_a_routed_code_width_does_not_block_the_main_embedding_change() -> None:
+    from server.observability.problems import HealthState, collect_problems
+
+    configured = _settings(code_vector_tables='{"small":{"table":"code_chunks_small","dim":256}}')
+    state = HealthState(
+        config_drift=("LOOM_EMBEDDING_MODEL differs",),
+        width_mismatches={"loom.code_chunks_small.embedding": (384, 256)},
+    )
+    problems = {p.code: p for p in collect_problems(configured, state)}
+    assert "LOOM_CODE_VECTOR_TABLES" in problems["coded_width_mismatch"].fix
+    assert "loom deployment publish --yes" in problems["config_drift"].fix
+    assert "loom reembed" in problems["config_drift"].fix
+
+
+def test_drift_recovery_uses_the_write_width_when_labels_share_a_code_table() -> None:
+    from server.observability.problems import HealthState, collect_problems
+
+    # The first label leaves the table at the served model's width.
+    configured = _settings(
+        code_vector_tables='{"main":"code_chunks","small":{"table":"code_chunks","dim":384}}'
+    )
+    state = HealthState(
+        config_drift=("LOOM_EMBEDDING_MODEL differs",),
+        width_mismatches={"loom.code_chunks.embedding": (384, 3072)},
+    )
+    [drift] = [p for p in collect_problems(configured, state) if p.code == "config_drift"]
+    assert "stored width" in drift.fix
+    assert "publish --yes" not in drift.fix
 
 
 # ---- publish --------------------------------------------------------------

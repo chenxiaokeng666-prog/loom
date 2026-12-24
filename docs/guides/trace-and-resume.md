@@ -172,8 +172,8 @@ state to its plane.
 ## Trace what the run did
 
 - `run.begin` / `run.complete` record the run itself: its goal, status, the memories it
-  relied on (`memories_used`) and a reflection. `run.get` returns the run with the keys it
-  recalled, the memories it wrote, its turns and cost ([runs](../features/runs.md)).
+  used (`memories_used`) and a reflection. `run.get` returns the run with the keys it
+  was served, the memories it wrote, its turns and cost ([runs](../features/runs.md)).
 - Memories the run wrote carry its `run_id`; `memory.search(run_id=...)` narrows to them.
 - `conversation.create` and `conversation.append` take a `run_id`, so the run's transcript
   is bound to it ([conversations and sessions](../features/conversations-and-sessions.md)).
@@ -193,10 +193,10 @@ and tool observations are not unrestricted recordings of every tool input and ou
    [connect the coding-agent plugin](../getting-started/connect-a-coding-agent.md) to
    the intended namespace with a writer token. For Codex, approve the plugin's hooks;
    an MCP connection alone does not capture the transcript.
-2. The namespace owner enables **Record conversations** on the dashboard's
-   Conversations page. Recording is off by default; changing it with
-   `conversation.set_logging` needs admin access. Capture hooks send new transcript
-   turns when recording is enabled. Do not append the same turns manually.
+2. Turn on **Record conversations** on the dashboard's Conversations page. Recording is
+   off by default; an admin of the namespace, or a writer in a namespace that is their
+   own, turns it on there or with `conversation.set_logging`. Capture hooks send new
+   transcript turns when recording is enabled. Do not append the same turns manually.
 3. Run an ordinary task in that coding-agent session. The run hooks record its goal
    and final response; they do not determine whether the task succeeded. Claude Code's tool hooks submit bounded, redacted observations,
    skipping Loom and harness meta tools and deduplicating repeated file reads. See

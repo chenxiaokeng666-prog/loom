@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from server.core import label_scope
 from server.core.ch import own_write_reads
 from server.core.datetimes import naive_utc_now
 from server.core.errors import NotFoundError, ValidationError
@@ -32,10 +33,17 @@ from server.memory.api.models_procedure import (
     _ProcedureSummary,
 )
 from server.memory.api.models_search import MemorySearchInput
+from server.memory.app.serve_line import OUT_OF_LINE_SLACK, UNSETTLED_SLACK
+from server.memory.app.stack import recall_guidance_for_rows
+from server.memory.domain import fact_scope
+from server.memory.domain.pack_rule import PackRule, rule_of
+from server.memory.domain.procedural_contract import PROCEDURAL_TYPE
 from server.memory.domain.procedure_evidence import two_axis_score
 from server.memory.domain.procedure_graph import utility_from_stats
 from server.memory.domain.sensitivity import ATTRIBUTE_TAG_PREFIX, SENSITIVITY_TAG_PREFIX
+from server.memory.domain.trust import row_content_sha256
 from server.observability import degradations
+from server.observability.metrics import record_memory_drop
 
 log = logging.getLogger(__name__)
 _REJECTED_PUBLIC_KEYS = ("revision", "digest", "reason", "before", "after", "steps")
@@ -121,7 +129,7 @@ async def handle_procedure_add(input: ProcedureAddInput) -> ProcedureAddOutput:
         session_id=input.session_id,
         memory_key=memory_key,
         value=value,
-        memory_type="procedural",
+        memory_type=PROCEDURAL_TYPE,
         tags=[_PROCEDURE_TAG, *input.tags],
     )
     result = await handle_memory_set(set_in)
@@ -137,26 +145,31 @@ async def _load_key_embeddings(
 ) -> dict[tuple[str, str], list[float]]:
     """Key-axis vectors of the candidate procedure rows (memory.set writes
     them). One read, bounded by top_k; rows whose key
-    vector is absent are simply missing from the result."""
+    vector is absent are simply missing from the result. The candidates are rows the
+    match already read under the label condition, and a key's vector is read by the
+    namespaces' names."""
     from server.core.ch import get_client
 
-    namespaces = sorted(keys_by_ns)
     keys = sorted({k for ks in keys_by_ns.values() for k in ks})
-    rows = await get_client().query_all(
+    params: dict[str, Any] = {"org": org, "keys": keys}
+    sql = await label_scope.filled(
         """
         SELECT namespace, memory_key,
                argMax(memory_key_embedding, version)     AS key_embedding,
                argMax(memory_key_embedding_dim, version) AS key_dim
         FROM loom.memory_embeddings
         WHERE org = {org:String}
-          AND namespace IN {nss:Array(String)}
+          AND /*key*/
           AND memory_key IN {keys:Array(String)}
           AND memory_type = 'procedural'
           AND tombstoned_at IS NULL
         GROUP BY namespace, memory_key
         """,
-        {"org": org, "nss": namespaces, "keys": keys},
+        params,
+        org=org,
+        targets=keys_by_ns.keys(),
     )
+    rows = await get_client().query_all(sql, params)
     out: dict[tuple[str, str], list[float]] = {}
     for r in rows:
         emb = list(r.get("key_embedding") or [])
@@ -171,11 +184,13 @@ async def _goal_similarities(
     """Cosine of the goal against each candidate's key axis. A failure to
     read vectors or embed the goal degrades to single-axis matching rather
     than failing the match."""
+    from server.embedding.bound import fit_search_query
     from server.embedding.embedder import get_embedder
     from server.memory.domain.procedure_evidence import cosine
 
     try:
-        goal_vec = await get_embedder().embed(goal)
+        embedder = get_embedder()
+        goal_vec = await embedder.embed(await fit_search_query(embedder, goal))
         key_vecs = await _load_key_embeddings(org, keys_by_ns)
     except Exception as err:  # the match runs on the situation axis alone
         degradations.partial("procedure.match", "goal_axis_dropped", err)
@@ -224,21 +239,49 @@ async def _procedure_rows(
     return rows
 
 
+def _served(rows: dict[tuple[str, str], Any], rule: PackRule) -> dict[tuple[str, str], Any]:
+    """`rows` less the ones a pack or the stack would not serve. The search left out another
+    repository's rows, but under the wildcard agent the row read for the body can be another
+    writer's of the same key."""
+    kept = {k: r for k, r in rows.items() if rule.serves(r)}
+    if dropped := len(rows) - len(kept):
+        record_memory_drop(stage=fact_scope.DROP_STAGE, reason="procedures", n=dropped)
+    return kept
+
+
 async def handle_procedure_match(input: ProcedureMatchInput) -> ProcedureMatchOutput:
     """Top-K procedures by situation similarity (and goal similarity when a
-    goal is given), each with its full body."""
+    goal is given), each with its full body. Called for an automatic surface
+    (`_serve_line`), it leaves out a procedure nobody decided and one its row keeps for
+    another session, branch, person or repository, judged on the row read for its body, and
+    reads a few more so that the next one takes the place. A `page` serves the procedures a
+    reply budget cut from an earlier answer, with no search (`_procedures_page`)."""
     from server.memory.app import search as _search
     from server.memory.app.search.scoring import one_per_key, per_key_fetch
 
-    search_in = MemorySearchInput(
+    if input.page:
+        return await _procedures_page(input)
+    want = input.top_k + (UNSETTLED_SLACK + OUT_OF_LINE_SLACK if rule_of(input) else 0)
+    search_out = await _search.handle_memory_search(_procedure_search(input, per_key_fetch(want)))
+    hits = one_per_key(search_out.results, input.namespace, want)
+    goal_sims: dict[tuple[str, str], float] = {}
+    keys_by_ns = _keys_by_namespace(input, hits)
+    if input.goal and keys_by_ns:
+        goal_sims = await _goal_similarities(input.org, input.goal, keys_by_ns)
+    return await _matched(input, hits, goal_sims)
+
+
+def _procedure_search(input: ProcedureMatchInput, top_k: int) -> MemorySearchInput:
+    """The search for the procedures whose situation is nearest the input's."""
+    search = MemorySearchInput(
         org=input.org,
         namespace=input.namespace,
         agent=input.agent,
         user_id=input.user_id,
         query=input.situation,
-        memory_type="procedural",
+        memory_type=PROCEDURAL_TYPE,
         tags=list(input.tags),
-        top_k=per_key_fetch(input.top_k),
+        top_k=top_k,
         namespace_scope=input.namespace_scope,
         search_mode="semantic",
         recipe="fast",
@@ -248,22 +291,75 @@ async def handle_procedure_match(input: ProcedureMatchInput) -> ProcedureMatchOu
         # alone — the key axis carries the name and is scored by the goal.
         key_axis=False if input.goal else None,
     )
-    search_out = await _search.handle_memory_search(search_in)
-    hits = one_per_key(search_out.results, input.namespace, input.top_k)
+    search._repo_tags = input._repo_tags
+    return search
 
-    u_weight = float(input.utility_weight or 0.0)
 
+def _keys_by_namespace(input: ProcedureMatchInput, hits: list[Any]) -> dict[str, list[str]]:
     keys_by_ns: dict[str, list[str]] = {}
     for hit in hits:
         keys_by_ns.setdefault(hit.namespace or input.namespace, []).append(hit.memory_key)
+    return keys_by_ns
 
-    goal_sims: dict[tuple[str, str], float] = {}
-    if input.goal and keys_by_ns:
-        goal_sims = await _goal_similarities(input.org, input.goal, keys_by_ns)
 
-    rows_by_key = await _procedure_rows(input, keys_by_ns)
+async def _procedures_page(input: ProcedureMatchInput) -> ProcedureMatchOutput:
+    """The procedures of the page `input.page` names, which a reply budget's cut parked:
+    each parked hit the caller reads now (`search_pages.read_op_page`) matched again from
+    its procedure's row read by key, with the goal similarity the cut parked beside it,
+    and no search. An unknown or expired page answers none, and says so in `degraded`."""
+    from server.memory.app import search_pages
+
+    page = await search_pages.read_op_page(
+        "procedure.match",
+        input.org,
+        input.namespace,
+        input.page,
+        _procedure_search(input, input.top_k),
+    )
+    if page is None:
+        search_pages.note_page_expired("procedure.match")
+        return ProcedureMatchOutput(matches=[])
+    goal_sims = {
+        (str(ns), str(key)): float(sim) for ns, key, sim in page.page.get(GOAL_SIMILARITY) or []
+    }
+    out = await _matched(input, page.hits, goal_sims)
+    out._page_notes = page.notes
+    return out
+
+
+# The page key under which a cut of a match with a goal parks each left-out procedure's
+# goal similarity, `[namespace, memory_key, similarity]`: a page reads the procedure again
+# by key but embeds no goal.
+GOAL_SIMILARITY = "goal_similarity"
+
+
+def parked_goal_similarity(result: Any, kept: int) -> dict[str, Any]:
+    """The goal similarity of each match a cut of `result` leaves out after the first
+    `kept`, as a page keeps it (`GOAL_SIMILARITY`); nothing for a match with no goal."""
+    sims = [
+        [m.namespace, m.memory_key, m.goal_similarity]
+        for m in result.matches[kept:]
+        if m.goal_similarity is not None
+    ]
+    return {GOAL_SIMILARITY: sims} if sims else {}
+
+
+async def _matched(
+    input: ProcedureMatchInput, hits: list[Any], goal_sims: dict[tuple[str, str], float]
+) -> ProcedureMatchOutput:
+    """The matches of the search `hits`, each built from its procedure's row read by key,
+    by status tier and then fused score, with the hit each was read from (`_hits`). For an
+    automatic surface, of the best `top_k` hits whose row it serves."""
+    u_weight = float(input.utility_weight or 0.0)
+    rows_by_key = await _procedure_rows(input, _keys_by_namespace(input, hits))
+    if rule := rule_of(input):
+        rows_by_key = _served(rows_by_key, rule)
+        served = [h for h in hits if (h.namespace or input.namespace, h.memory_key) in rows_by_key]
+        hits = served[: input.top_k]
 
     matches: list[_ProcedureMatch] = []
+    matched: list[Any] = []
+    guidance_rows: list[dict[str, Any]] = []
     for hit in hits:
         row = rows_by_key.get((hit.namespace or input.namespace, hit.memory_key))
         value = row.value if row is not None else {}
@@ -313,6 +409,7 @@ async def handle_procedure_match(input: ProcedureMatchInput) -> ProcedureMatchOu
             if isinstance(by_agent_raw, dict)
             else {}
         )
+        matched.append(hit)
         matches.append(
             _ProcedureMatch(
                 name=str(value.get("name", hit.memory_key.replace(_PROCEDURE_KEY_PREFIX, ""))),
@@ -346,18 +443,33 @@ async def handle_procedure_match(input: ProcedureMatchInput) -> ProcedureMatchOu
                 ],
             )
         )
+        guidance_rows.append(
+            dict(row.model_dump(), content_sha256=row_content_sha256(row))
+            if hasattr(row, "model_dump")
+            else {}
+        )
+    guidance = await recall_guidance_for_rows(
+        input.org, guidance_rows, procedure_statuses=[match.status for match in matches]
+    )
+    for match, use_guidance in zip(matches, guidance, strict=True):
+        match.use_guidance = use_guidance
     # Fused score within a tier (situation×goal axes + tool overlap boost +
     # weighted ledger utility; equals similarity when no goal and no
     # recent_tools were given and the utility weight is 0); candidates
     # after everything else.
-    matches.sort(key=lambda m: (_STATUS_RANK.get(m.status, 1), -m.score))
-    _top = matches[0] if matches else None
-    return ProcedureMatchOutput(
-        matches=matches,
-        matched=len(matches),
+    ranked = sorted(
+        zip(matches, matched, strict=True),
+        key=lambda pair: (_STATUS_RANK.get(pair[0].status, 1), -pair[0].score),
+    )
+    _top = ranked[0][0] if ranked else None
+    out = ProcedureMatchOutput(
+        matches=[match for match, _ in ranked],
+        matched=len(ranked),
         procedure_key=str(_top.memory_key) if _top else "",
         score=float(_top.score) if _top else 0.0,
     )
+    out._hits = [hit for _, hit in ranked]
+    return out
 
 
 def _procedure_owner(m: _ProcedureMatch) -> str:
@@ -392,7 +504,7 @@ async def handle_procedure_list(input: ProcedureListInput) -> ProcedureListOutpu
         user_id=input.user_id,
         session_id=input.session_id,
         prefix=_PROCEDURE_KEY_PREFIX + input.prefix,
-        memory_type="procedural",
+        memory_type=PROCEDURAL_TYPE,
         limit=input.limit,
     )
     list_out = await handle_memory_list(list_in)
@@ -430,9 +542,11 @@ async def handle_procedure_list(input: ProcedureListInput) -> ProcedureListOutpu
 
 async def _load_procedure_value(
     org: str, namespace: str, agent: str, user_id: str, session_id: str, memory_key: str
-) -> tuple[dict[str, Any], str]:
-    """Return (value, content_sha256) for a procedure row. The hash is the
-    optimistic-concurrency token for the write-back."""
+) -> tuple[dict[str, Any], str, dict[str, str]]:
+    """Return (value, content_sha256, stored) for a procedure row. The hash is the
+    optimistic-concurrency token for the write-back, and `stored` the agent, user and
+    session the row is held under, as the answer names them: `memory.get` finds the same
+    user's row under another agent or session, and the hash is of that row."""
     from server.memory.app.handlers import handle_memory_get
 
     get_input = MemoryGetInput(
@@ -442,6 +556,7 @@ async def _load_procedure_value(
         user_id=user_id,
         session_id=session_id,
         memory_key=memory_key,
+        fields=["value", "content_sha256"],  # none of the reads only a reader is served
     )
     # This read feeds a write-back under if_match_sha256. A lagging replica
     # can return the PREVIOUS version as a hit; folding against it would
@@ -454,7 +569,12 @@ async def _load_procedure_value(
         # A read for a key that holds no procedure is 404
         # RESOURCE_NOT_FOUND on the wire, never an INTERNAL_ERROR 500.
         raise NotFoundError(f"no procedure at memory_key {memory_key!r}")
-    return value, get_out.content_sha256
+    stored = {
+        "agent": get_out.agent,
+        "user_id": get_out.user_id,
+        "session_id": get_out.session_id,
+    }
+    return value, get_out.content_sha256, stored
 
 
 async def handle_procedure_record_run(
@@ -471,7 +591,7 @@ async def handle_procedure_record_run(
     from server.memory.app import procedure_ledger
 
     steps_taken = int(input.steps_taken) if input.steps_taken is not None else len(input.path)
-    value, _ = await _load_procedure_value(
+    value, _, _ = await _load_procedure_value(
         input.org,
         input.namespace,
         input.agent,
@@ -505,7 +625,7 @@ async def handle_procedure_record_run(
     try:
         from server.observability.metrics import record_procedure_run
 
-        record_procedure_run(namespace=input.namespace, ok=input.ok)
+        record_procedure_run(ok=input.ok)
     except Exception:  # noqa: BLE001 — telemetry never fails the op
         pass
     return ProcedureRecordRunOutput(
@@ -531,7 +651,7 @@ async def handle_procedure_locate(input: ProcedureLocateInput) -> ProcedureLocat
         steps_to_graph,
     )
 
-    value, _ = await _load_procedure_value(
+    value, _, _ = await _load_procedure_value(
         input.org,
         input.namespace,
         input.agent,

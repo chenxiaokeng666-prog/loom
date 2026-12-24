@@ -13,6 +13,7 @@ from collections.abc import Callable
 import httpx
 import pytest
 from loom.errors import (
+    AnswerAlreadyStarted,
     AuthInsufficient,
     AuthInvalid,
     BackendTimeout,
@@ -20,19 +21,21 @@ from loom.errors import (
     CodedWidthMismatch,
     IdempotentConflict,
     IdempotentInProgress,
+    Locked,
     LoomError,
     NotFound,
     Overloaded,
     PreconditionFailed,
     RateLimited,
     SchemaPending,
+    SecretRefused,
     ValidationError,
     WrongCell,
     from_response,
 )
 from loom.transport import Transport, unreachable_error
 
-from server.core.errors import LoomServerError, WrongCellError
+from server.core.errors import AnswerAlreadyStartedError, LoomServerError, WrongCellError
 
 
 def test_code_in_detail_wins_over_status() -> None:
@@ -87,8 +90,49 @@ def test_unregistered_code_falls_back_to_status_class_and_keeps_code() -> None:
 
 
 def test_unregistered_code_on_unmapped_status_stays_generic() -> None:
-    e = from_response({"detail": {"code": "LOCKED", "message": "held"}}, 423)
-    assert type(e) is LoomError and e.code == "LOCKED" and e.status == 423
+    e = from_response({"detail": {"code": "GONE", "message": "gone"}}, 410)
+    assert type(e) is LoomError and e.code == "GONE" and e.status == 410
+
+
+def test_a_locked_refusal_names_what_holds_it() -> None:
+    """Fails when a 423 is not a `Locked` a caller can catch, or drops an extra the server
+    sent: a mirrored document names the file to edit, a memory lock the refused act."""
+    detail = {
+        "code": "LOCKED",
+        "message": "m",
+        "reason": "mirrored_from_repository",
+        "repo": "github.com/acme/billing",
+        "repo_path": "docs/billing.md",
+    }
+    e = from_response({"detail": detail}, 423)
+    assert type(e) is Locked and (e.code, e.status) == ("LOCKED", 423)
+    assert (e.reason, e.repo, e.repo_path) == (
+        "mirrored_from_repository",
+        "github.com/acme/billing",
+        "docs/billing.md",
+    )
+    assert (e.protected_by, e.protected_at, e.prefix, e.refused_action) == ("", "", "", "")
+    held = from_response({"detail": {"code": "LOCKED", "refused_action": "update"}}, 423)
+    assert isinstance(held, Locked) and (held.refused_action, held.repo) == ("update", "")
+    bare = from_response({"detail": "Locked"}, 423)
+    assert type(bare) is Locked and bare.code == "LOCKED" and bare.reason == ""
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "cls"),
+    [(409, "PINNED_CONFLICT", PreconditionFailed), (423, "LOCKED", Locked)],
+)
+def test_a_refused_memory_change_names_the_request_to_send(
+    status: int, code: str, cls: type[PreconditionFailed] | type[Locked]
+) -> None:
+    """Fails when the call that asks a person for the change, or the day they rejected it,
+    is an attribute of one refusal and not of the other."""
+    call = {"op": "memory.suggest_change", "arguments": {"memory_id": "m1"}}
+    offered = from_response({"detail": {"code": code, "next": call}}, status)
+    assert isinstance(offered, cls) and (offered.next, offered.rejected_on) == (call, "")
+    rejected = from_response({"detail": {"code": code, "rejected_on": "2026-12-03"}}, status)
+    assert isinstance(rejected, cls)
+    assert (rejected.next, rejected.rejected_on) == (None, "2026-12-03")
 
 
 def test_detail_carries_what_the_server_said() -> None:
@@ -120,14 +164,54 @@ def test_a_5xx_is_backend_unavailable_and_a_429_rate_limited_whatever_the_code()
 _SERVER_CODE_CLASSES: dict[str, type[LoomError]] = {
     "VALIDATION_FAILED": ValidationError,
     "VECTOR_INPUT_TOO_LARGE": ValidationError,
+    "SCOPE_TOO_LARGE": ValidationError,  # a 422 a whole-namespace search is refused with
+    "SCOPE_UNKNOWN": ValidationError,  # a 422 a save kept to a session or branch it does not name
     "BAD_CONFIG": ValidationError,  # a 422 a document source's config or item is refused with
+    "RULE_UNCHECKABLE": ValidationError,
+    "SELF_LINK": ValidationError,  # a 422 memory.link answers for an edge from a key to itself
+    "KNOWN_AS_OF_IN_FUTURE": ValidationError,  # a 422 a read of the past is refused with
+    "AS_OF_AMBIGUOUS": ValidationError,  # a 422 a read of the past is refused with
+    "DATE_RANGE_EMPTY": ValidationError,  # a 422 a range with `until` before `since` gets
+    "PAST_TIME_UNSUPPORTED": ValidationError,  # a 422: the op has no such time field
+    # a 422 namespace.register answers for clean_up_auto beside a retention
+    "RETENTION_APPLIES": ValidationError,
+    # the 422 a search with no word to order by is refused with
+    "ORDER_RECENT_NEEDS_A_WORD": ValidationError,
+    "GLOSSARY_NEEDS_LEXICAL": ValidationError,
+    "GLOSSARY_ORDER_RECENT": ValidationError,
+    "TOO_MANY_TOKENS": ValidationError,  # a 422 a knowledge.search with `match: "all"` gets
+    # the 422s the cursor of a knowledge.search ordered by date is refused with
+    "CURSOR_INVALID": ValidationError,
+    "CURSOR_VERSION_UNKNOWN": ValidationError,
+    "CURSOR_FILTERS_CHANGED": ValidationError,
+    "CURSOR_NEEDS_ORDER_RECENT": ValidationError,
+    # the 422 a knowledge.list cursor of the other order is refused with
+    "CURSOR_ORDER_CHANGED": ValidationError,
     "AUTH_INSUFFICIENT": AuthInsufficient,
     "IDENTITY_INCOMPLETE": ValidationError,
     "RESOURCE_NOT_FOUND": NotFound,
     "UNKNOWN_BRANCH": NotFound,  # a 404 with no SDK class: mapped by status
+    "NAMESPACE_NOT_FOUND": NotFound,  # a 404 with no SDK class: mapped by status
     "PRECONDITION_FAILED": PreconditionFailed,
+    # a keyed memory update resent with another body, refused from the revision it wrote
+    "IDEMPOTENT_CONFLICT": IdempotentConflict,
+    "LOCKED": Locked,
+    # Document drafts: two 409s the SDK maps by code, told apart by `.code`.
+    "DRAFT_LIMIT": PreconditionFailed,
+    "DRAFT_OUTDATED": PreconditionFailed,
+    # A private note that was not saved or not moved: the SDK maps each by code.
+    "PRIVATE_UNAVAILABLE": AuthInsufficient,
+    "KEY_IN_USE": PreconditionFailed,
+    "KEY_TAKEN": PreconditionFailed,
+    # A change an agent asks a person for: mapped by code.
+    "NOT_PROTECTED": PreconditionFailed,
+    "CHANGE_REQUEST_LIMIT": RateLimited,
+    "MEMORY_MOVED": PreconditionFailed,
+    "LEGAL_HOLD": Locked,  # a 423 with no SDK class: mapped by status
+    "HOLDS_UNREADABLE": BackendUnavailable,  # a 503 with no SDK class: mapped by status
     "GRANT_WOULD_DOWNGRADE": PreconditionFailed,
     "READS_LLM_FREE": PreconditionFailed,
+    "LLM_DISABLED": PreconditionFailed,
     "SESSION_PROTECTION_REQUIRED": PreconditionFailed,
     "OVERLOADED": Overloaded,
     "RATE_LIMITED": RateLimited,
@@ -138,26 +222,67 @@ _SERVER_CODE_CLASSES: dict[str, type[LoomError]] = {
     "POLICY_FORBIDDEN": AuthInsufficient,
     "ASSISTANT_SELF_CALL": AuthInsufficient,
     "EMBED_TIMEOUT": BackendUnavailable,  # a 503 with no SDK class: mapped by status
+    "PROVIDER_UNAVAILABLE": BackendUnavailable,  # a 503 with no SDK class: mapped by status
+    "RETRY_BUDGET_EXHAUSTED": BackendUnavailable,  # a 503 with no SDK class: mapped by status
+    "REQUEST_DEADLINE": BackendUnavailable,  # a 504 with no SDK class: mapped by status
     "GRANT_BUSY": BackendUnavailable,
     "NO_SIGNING_KEY": BackendUnavailable,  # a 503 with no SDK class: mapped by status
     "GATEWAY_REQUIRED": BackendUnavailable,  # a 503 with no SDK class, never retried
+    "MODEL_ENDPOINT_INSECURE": BackendUnavailable,  # a 503 with no SDK class, never retried
+    "EGRESS_REFUSED": BackendUnavailable,  # a 503 with no SDK class, never retried
+    "PROVIDER_REFUSED": BackendUnavailable,  # a 503 with no SDK class, never retried
     "OVERRIDE_NOT_STORED": LoomError,  # a 409 refusal by ClickHouse: no precondition, not retried
     "ENTRY_LEASE_NOT_HELD": PreconditionFailed,  # the uploading pass no longer holds its entry
     "SOURCE_REPLACED": PreconditionFailed,  # a 409 with no SDK class: mapped by status
+    "IMPORT_IN_PROGRESS": PreconditionFailed,  # a 409 with no SDK class: mapped by status
     # An assignment and an agent's share refuse each other: 409s mapped by status.
     "SOURCE_WORKER_NAMESPACE_SHARED": PreconditionFailed,
     "NAMESPACE_HOLDS_ASSIGNED_SOURCE": PreconditionFailed,
     # A removed assignment's copies are still queued for retirement: mapped by status.
     "SOURCE_RETIRING": PreconditionFailed,
+    # A paused worker source takes no refresh request: mapped by status.
+    "SOURCE_PAUSED": PreconditionFailed,
     "CLAIM_LOST": PreconditionFailed,  # a 409 with no SDK class: mapped by status
     "SOURCE_ADDRESS_TAKEN": PreconditionFailed,  # a 409 with no SDK class: mapped by status
     "COLLECTION_NAME_TAKEN": PreconditionFailed,  # a 409 with no SDK class: mapped by status
+    "CHECKS_REQUIRED": PreconditionFailed,  # a 409 with no SDK class: mapped by status
+    "RUN_CHECKS_LIMIT": PreconditionFailed,  # a 409 with no SDK class: mapped by status
+    "RUN_NOT_YOURS": PreconditionFailed,  # a 409 with no SDK class: mapped by status
+    "RUN_REQUIRED": ValidationError,  # a 422 with no SDK class: mapped by status
+    "ONE_REPO_REQUIRED": ValidationError,  # a 422 with no SDK class: mapped by status
+    "WRONG_REPOSITORY": AuthInsufficient,  # a 403 with no SDK class: mapped by status
+    # question.ask's and question.answer's refusals, with no SDK class: mapped by status.
+    "RUN_NOT_ACTIVE": PreconditionFailed,
+    "QUESTION_LIMIT": PreconditionFailed,
+    "QUESTION_INBOX_TAKEN": PreconditionFailed,
+    "NOT_A_QUESTION_INBOX": ValidationError,
+    "QUESTION_ANSWERED": PreconditionFailed,
+    "QUESTION_DISMISSED": PreconditionFailed,
     "DEFINITION_CEILING": PreconditionFailed,  # a 409 with no SDK class: mapped by status
     "DEFINITION_NAME_TAKEN": PreconditionFailed,  # a 409 with no SDK class: mapped by status
     "DEFINITION_PROMOTION_REFUSED": ValidationError,  # a 422 with no SDK class
     "SENSITIVE_DEFINITION_REFUSED": ValidationError,  # a 422 with no SDK class
+    "SECRET_REFUSED": SecretRefused,
+    "NO_ROOT_SECRET": ValidationError,  # a 422: the deployment has no sealing root
     "ERASURE_RUNNING": PreconditionFailed,  # a 409 the server names retryable
     "WRONG_CELL": WrongCell,
+    "ANSWER_ALREADY_STARTED": AnswerAlreadyStarted,
+    "ORG_SUSPENDED": AuthInsufficient,  # a 403 with no SDK class: mapped by status
+    "ORG_NOT_FOUND": NotFound,  # a 404 with no SDK class: mapped by status
+    # The org directory's refusals, with no SDK class of their own: mapped by status.
+    "ORG_EXISTS": PreconditionFailed,
+    "CELL_FULL": PreconditionFailed,
+    "OWNER_CLAIM_SPENT": PreconditionFailed,
+    "DOMAIN_CLAIMED": PreconditionFailed,  # another org verified the mail domain
+    # An org at its limit on what it holds: 409s with no SDK class, mapped by status.
+    "QUOTA_EXCEEDED": PreconditionFailed,
+    "REPO_QUOTA": PreconditionFailed,
+    "DIRECTORY_RECONCILING": PreconditionFailed,  # its Retry-After says when to ask again
+    "ORG_NAME_RETIRED": PreconditionFailed,  # a deleted org's name is never reused
+    "ORG_NOT_SUSPENDED": PreconditionFailed,
+    "ORG_DELETE_GRACE": PreconditionFailed,  # its deletable_at says when to delete it
+    "ORG_REGISTRY_REQUIRED": PreconditionFailed,
+    "ORG_REGISTRY_UNAVAILABLE": BackendUnavailable,  # no directory here: never retried
     "TENANCY_REFUSED": BackendUnavailable,  # a 503 with no SDK class, never retried
     "MODEL_CALL_UNATTRIBUTED": BackendUnavailable,  # a 500 with no SDK class: mapped by status
     "MODEL_CALLS_DISABLED": AuthInsufficient,  # a 403 with no SDK class: mapped by status
@@ -168,6 +293,10 @@ _SERVER_CODE_CLASSES: dict[str, type[LoomError]] = {
     "ADMISSION_CONTENDED": BackendUnavailable,
     "PROJECTION_BEHIND": BackendUnavailable,
     "PUBLICATION_PENDING": BackendUnavailable,
+    # A security mirror's barrier: a 503 with no SDK class, retryable.
+    "MIRROR_BEHIND": BackendUnavailable,
+    # decision.record's edges to its depends_on keys were not written: a 5xx
+    "DEPENDS_ON_NOT_LINKED": BackendUnavailable,
     # A retry took over the request's key: a 503 with no SDK class, mapped by status.
     "IDEMPOTENT_TAKEN_OVER": BackendUnavailable,
     # Postgres refused a statement: a 500 with no SDK class, mapped by status.
@@ -175,12 +304,16 @@ _SERVER_CODE_CLASSES: dict[str, type[LoomError]] = {
     "ANALYSIS_UNAVAILABLE": BackendUnavailable,  # a 503 with no SDK class, never retried
     "ASSISTANT_UNAVAILABLE": BackendUnavailable,  # a 503 with no SDK class, never retried
     "ASSISTANT_UPSTREAM_FAILED": BackendUnavailable,  # a 503 with no SDK class
+    # The process admission's refusals: a 429 is always RateLimited, a 413 has no class.
+    "SERVER_BUSY": RateLimited,
+    "PAYLOAD_TOO_LARGE": LoomError,
 }
 
 
 def test_every_server_error_maps_to_its_documented_sdk_class() -> None:
     import server.auth.keyring  # defines NO_SIGNING_KEY
     import server.code.app.ingest  # defines ENTRY_LEASE_NOT_HELD
+    import server.core.admission  # defines SERVER_BUSY and PAYLOAD_TOO_LARGE
     import server.core.runtime_overrides  # defines OVERRIDE_NOT_STORED
     import server.identity.app.policy_gate  # defines POLICY_FORBIDDEN
     import server.memory.app.pg_admission  # noqa: F401 — defines ADMISSION_CONTENDED
@@ -197,7 +330,7 @@ def test_every_server_error_maps_to_its_documented_sdk_class() -> None:
 
 
 def test_a_key_still_running_is_retryable_after_its_retry_after() -> None:
-    """The transport's answers, which no server error class raises."""
+    """The transport's answers for a key still running or sent with another body."""
     e = from_response(
         {"detail": {"code": "IDEMPOTENT_IN_PROGRESS", "message": "m", "in_progress": True}},
         503,
@@ -212,7 +345,7 @@ def test_a_key_still_running_is_retryable_after_its_retry_after() -> None:
 def test_category_and_retryable_come_from_the_detail() -> None:
     body = {"detail": {"code": "LOCKED", "message": "m", "category": "input", "retryable": True}}
     e = from_response(body, 423)
-    assert (e.category, e.retryable) == ("input", True)
+    assert isinstance(e, Locked) and (e.category, e.retryable) == ("input", True)
 
 
 def test_category_and_retryable_without_a_named_class() -> None:
@@ -227,7 +360,7 @@ def test_category_and_retryable_without_a_named_class() -> None:
     assert (misuse.category, misuse.retryable) == ("input", False)
 
 
-@pytest.mark.parametrize("code", ["GATEWAY_REQUIRED", "TENANCY_REFUSED"])
+@pytest.mark.parametrize("code", ["GATEWAY_REQUIRED", "MODEL_ENDPOINT_INSECURE", "TENANCY_REFUSED"])
 def test_a_configuration_code_without_the_fields_is_not_retryable(code: str) -> None:
     e = from_response({"detail": {"code": code, "message": "m"}}, 503)
     assert (e.category, e.retryable) == ("configuration", False)
@@ -276,6 +409,7 @@ def test_a_request_that_could_not_be_sent_is_not_retryable_on_any_op(
         "http://[::1",
         "http://",
         "https:///v1",
+        "http://u:p@loom.test",
     ],
 )
 def test_a_base_url_that_cannot_be_sent_is_refused_when_the_transport_is_built(
@@ -287,9 +421,12 @@ def test_a_base_url_that_cannot_be_sent_is_refused_when_the_transport_is_built(
     assert "u:p" not in str(info.value)
 
 
-def test_a_base_url_with_credentials_is_accepted() -> None:
-    # Unlike the TypeScript SDK, whose fetch cannot send to one: httpx sends them.
-    assert Transport("http://u:p@loom.test").base_url == "http://u:p@loom.test"
+def test_a_redirect_status_is_an_input_error_that_is_not_retryable() -> None:
+    """Fails when the error built for a redirect status is retryable or of another
+    category: the transport raises it for an answer it does not follow."""
+    e = from_response({"detail": "x"}, 302)
+    assert type(e) is LoomError
+    assert (e.status, e.code, e.category, e.retryable) == (302, "INTERNAL_ERROR", "input", False)
 
 
 def test_a_fieldless_model_call_with_no_customer_is_internal() -> None:
@@ -453,3 +590,18 @@ def test_a_wrong_cell_error_names_the_org_and_its_cell() -> None:
     assert (err.org, err.cell) == ("acme", "eu-2")
     unnamed = from_response({"detail": WrongCellError("acme").to_detail()}, 409)
     assert isinstance(unnamed, WrongCell) and (unnamed.org, unnamed.cell) == ("acme", "")
+
+
+@pytest.mark.parametrize("reason", ["running", "completed"])
+def test_an_answer_already_started_names_its_reason_and_run(reason: str) -> None:
+    """A caller uses the answer the run id names rather than asking again."""
+    run_id = "assistant-" + "a" * 32
+    detail = AnswerAlreadyStartedError(reason=reason, run_id=run_id).to_detail()  # type: ignore[arg-type]
+    err = from_response({"detail": detail}, 409, request_id="r-1")
+    assert isinstance(err, AnswerAlreadyStarted) and isinstance(err, PreconditionFailed)
+    assert (err.code, err.reason, err.run_id, err.request_id) == (
+        "ANSWER_ALREADY_STARTED",
+        reason,
+        run_id,
+        "r-1",
+    )

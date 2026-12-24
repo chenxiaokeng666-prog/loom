@@ -31,6 +31,7 @@ from server.code.app.spans import code_span, span_attrs
 from server.code.domain import deadline as code_deadline
 from server.code.domain.anchor import local_name
 from server.code.domain.index.repos import derived_once
+from server.code.domain.lesson import code_lessons
 from server.core.ch import caller_shaped
 from server.identity.app import request_scope
 from server.memory.app import code_plane_reads, path_lessons
@@ -77,7 +78,7 @@ async def _scoped_lesson_paths(
     return sorted(paths, key=lambda path: path not in linked)[:limit]
 
 
-def _searched_namespace(input: Any) -> str:
+def searched_namespace(input: Any) -> str:
     """The code namespace the answer was read from: a one-entry `namespaces` list is
     searched in place of `namespace` (code.search's fan-out normalisation)."""
     names = list(getattr(input, "namespaces", None) or [])
@@ -127,7 +128,7 @@ async def lessons_for(
         return path_lessons.Lessons([])
 
     async def scope() -> tuple[str, list[str], str, bool]:
-        org, ns = common.resolve_code_identity(input.org, _searched_namespace(input))
+        org, ns = common.resolve_code_identity(input.org, searched_namespace(input))
         trunk = memory_links.trunk_namespace(org, ns) or ns
         nss = await code_plane_reads.lesson_namespaces(org, ns, input.lesson_namespaces)
         # another repository's code namespace would bring its links to a same-named file
@@ -174,6 +175,7 @@ async def lessons_for(
                 matched_symbols=matched_symbols if on_trunk else None,
                 source=source,
                 query=query,
+                unchecked=not on_trunk,  # the links were checked against trunk, not this branch
             )
         except Exception as e:  # noqa: BLE001 — lesson enrichment must not fail the code answer
             logger.debug("code lessons skipped: %s", e)
@@ -213,7 +215,7 @@ class WithLessons:
             matched_symbols=symbols,
             source=source,
         )
-        out.lessons, out.lessons_left_out = found.rows, found.left_out
+        out.lessons, out.lessons_left_out = code_lessons.validate_python(found.rows), found.left_out
         return out
 
 
@@ -303,8 +305,9 @@ def grep_paths(input: CodeGrepInput, out: CodeGrepOutput) -> list[str]:
 
 def search_paths(input: Any, out: Any) -> list[str]:
     # An abstained search's results are not stood behind, and a search over several
-    # repositories has no one team namespace: no lessons on either.
-    if out.abstain or len(input.namespaces) > 1:
+    # repositories, or over a repository group of any size, has no one team namespace:
+    # no lessons on any of them.
+    if out.abstain or len(input.namespaces) > 1 or input.repo_group.strip():
         return []
     return [u.path for u in out.results]
 

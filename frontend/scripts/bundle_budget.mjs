@@ -10,12 +10,12 @@ import { TraceMap, originalPositionFor } from "@jridgewell/trace-mapping";
 import { build } from "vite";
 
 const INDEX_BUDGET_BYTES = 120 * 1024;
-// The stylesheets block first paint on every route; gzipped, as served: Click UI's light
+// The stylesheets block first paint on every route; gzipped, as served: Click UI's dark
 // tokens and the shell's components (~23 kB) and Loom's (~14 kB).
 const CSS_BUDGET_GZIP_BYTES = 50 * 1024;
 // Every script the first paint waits on (the entry and its preloads), gzipped: React and
-// Radix (~88 kB), the Click UI the shell uses (~64 kB, its flag, logo and payment maps
-// aliased away in vite.config.ts) and the app (~34 kB).
+// Radix (~88 kB), the Click UI the shell uses (~64 kB, its flag and payment maps aliased
+// away, and its logo maps cut to the ClickHouse logo, in vite.config.ts) and the app (~34 kB).
 const BOOT_JS_BUDGET_GZIP_BYTES = 198 * 1024;
 // Sources that must not evaluate on every boot (relative to frontend/src).
 const FORBIDDEN_IN_INDEX = [/^flows\/.*Dialog\.tsx$/, /^components\/HeaderSearch\.tsx$/, /^views\/(?!registry\.ts$).+/];
@@ -39,13 +39,18 @@ const code = fs.readFileSync(path.join(assets, index), "utf8");
 const map = new TraceMap(JSON.parse(fs.readFileSync(path.join(assets, `${index}.map`), "utf8")));
 const by = new Map();
 const lines = code.split("\n");
+// The chunk ends with its export list, which has no source map segment: a lookup there
+// answers the module the minifier put last, so the list is counted as a row of its own.
+const exportLine = lines.findLastIndex((L) => /export\{[^{}]*\};?\s*$/.test(L));
+const exportCol = exportLine < 0 ? -1 : lines[exportLine].lastIndexOf("export{");
 for (let li = 0; li < lines.length; li++) {
   const L = lines[li];
   let prevCol = 0;
   for (let c = 16; c <= L.length + 16; c += 16) {
     const col = Math.min(c, L.length);
-    const p = originalPositionFor(map, { line: li + 1, column: Math.max(0, col - 16) });
-    let src = p.source || "(unmapped)";
+    const start = Math.max(0, col - 16);
+    const p = originalPositionFor(map, { line: li + 1, column: start });
+    let src = li === exportLine && start >= exportCol ? "(exports)" : p.source || "(unmapped)";
     const i = src.lastIndexOf("/src/");
     if (i >= 0) src = src.slice(i + 5);
     else if (src.includes("node_modules/")) src = "node_modules";

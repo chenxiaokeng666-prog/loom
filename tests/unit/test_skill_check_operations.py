@@ -50,7 +50,7 @@ def _op(name: str, role: Role = Role.VIEWER) -> Operation:
 REGISTRY = index_by_name(
     [
         OPERATIONS_BY_NAME["memory.set"],
-        OPERATIONS_BY_NAME["conflicts.resolve"],
+        OPERATIONS_BY_NAME["conflicts.allowlist_remove"],
         _op("notes.read"),
         _op("notes.write", Role.WRITER),
     ]
@@ -58,7 +58,7 @@ REGISTRY = index_by_name(
 GROUPS = frozenset(name.split(".")[0] for name in REGISTRY)
 
 BODY = """
-Save with `memory.set`, or the tool `loom_memory_set`. An admin runs `conflicts.resolve`.
+Save with `memory.set`, or the tool `loom_memory_set`. An admin runs `conflicts.allowlist_remove`.
 
 ```bash
 loom call notes.read            # reached by name
@@ -66,7 +66,7 @@ loom call notes.gone            # no build holds it
 ```
 
 Not code: notes.write and loom_notes_write stay out of the report.
-Tools: `loom_op`, `loom_activate`, `loom_notes_read`, `loom_conflicts_resolve`, `loom_nope`.
+Tools: `loom_op`, `loom_activate`, `loom_notes_read`, `loom_conflicts_allowlist_remove`, `loom_nope`.
 A path is not an op: `docs/notes.read`, `other.read`.
 """
 
@@ -83,13 +83,13 @@ def test_known_and_unknown_names_are_each_reported_once_at_their_first_mention()
     assert set(report) == {
         "memory.set",
         "loom_memory_set",
-        "conflicts.resolve",
+        "conflicts.allowlist_remove",
         "notes.read",
         "notes.gone",
         "loom_op",
         "loom_activate",
         "loom_notes_read",
-        "loom_conflicts_resolve",
+        "loom_conflicts_allowlist_remove",
         "loom_nope",
     }
     assert report["memory.set"] == {
@@ -119,7 +119,7 @@ def test_known_and_unknown_names_are_each_reported_once_at_their_first_mention()
 def test_how_mcp_serves_a_known_name_is_one_of_three() -> None:
     report = _report([("SKILL.md", FRONT + BODY)])
     # An op MCP hides is `none`, whatever role it needs.
-    hidden = report["conflicts.resolve"]
+    hidden = report["conflicts.allowlist_remove"]
     assert (hidden["known"], hidden["mcp"], hidden["required_role"]) == (True, "none", "ADMIN")
     # An op on no roster is called by name through `loom_op`.
     by_name = report["notes.read"]
@@ -143,7 +143,7 @@ def test_a_tool_name_carries_the_facts_of_the_op_it_derives_from() -> None:
             "",
         )
     # The tool name of a hidden op is not a tool the build lists.
-    assert report["loom_conflicts_resolve"]["known"] is False
+    assert report["loom_conflicts_allowlist_remove"]["known"] is False
 
 
 def test_an_upload_op_is_served_over_mcp_only_where_the_deployment_serves_it() -> None:
@@ -155,9 +155,10 @@ def test_an_upload_op_is_served_over_mcp_only_where_the_deployment_serves_it() -
     assert [(e.known, e.mcp) for e in on] == [(True, "loom_op"), (True, "loom_op")]
 
 
-def test_a_plane_search_only_the_assistant_toolset_lists_is_a_tool() -> None:
+def test_a_plane_search_is_a_tool_on_the_toolsets_that_list_it() -> None:
     """The other listings hide `memory.search` in favour of `loom_search`; the assistant
-    toolset lists it, so `mcp` and `toolsets` say the same thing."""
+    toolset lists it, so `mcp` and `toolsets` say the same thing. `knowledge.search` is
+    listed there and on `all`."""
     registry = index_by_name(
         [OPERATIONS_BY_NAME["memory.search"], OPERATIONS_BY_NAME["knowledge.search"]]
     )
@@ -165,8 +166,8 @@ def test_a_plane_search_only_the_assistant_toolset_lists_is_a_tool() -> None:
     mentions = sf.operation_mentions(text, {"memory", "knowledge"})
     report = skills.operations_report(mentions, registry, code_upload_tools=False)
     assert sorted((e.name, e.known, e.mcp, e.toolsets) for e in report) == [
-        ("knowledge.search", True, "tool", ["assistant"]),
-        ("loom_knowledge_search", True, "tool", ["assistant"]),
+        ("knowledge.search", True, "tool", ["all", "assistant"]),
+        ("loom_knowledge_search", True, "tool", ["all", "assistant"]),
         ("loom_memory_search", True, "tool", ["assistant"]),
         ("memory.search", True, "tool", ["assistant"]),
     ]
@@ -253,19 +254,20 @@ def test_the_op_is_a_read_a_token_bounded_below_the_namespace_cannot_call() -> N
     assert not honours_read_scope("skill.check")
 
 
-def test_the_ledger_keeps_the_name_and_hash_and_no_file() -> None:
+def test_the_ledger_keeps_the_name_and_no_hash_or_file() -> None:
     from server.observability.event_args import project_args, project_result
 
     body = {"org": "o", "namespace": "n", "files": [{"path": "SKILL.md", "text": FRONT}]}
-    args = project_args(body)
+    args = project_args(body, None)
     assert set(args) == {"_sha256"} and "deploy-notes" not in str(args)
     answer = _check(body["files"])  # type: ignore[arg-type]
     kept = project_result(answer, op_name="skill.check")
-    assert kept == {"out_name": "deploy-notes", "out_content_sha256": answer["content_sha256"]}
+    # The answer's hash is kept on a `skill.get` row alone (`event_args.project_result`).
+    assert kept == {"out_name": "deploy-notes"}
     # A name the rules refuse is not answered, so the ledger keeps none of its text.
     front = "---\nname: Deploy notes password=hunter2xyz\ndescription: Use when deploying.\n---\n"
     refused = _check([{"path": "SKILL.md", "text": front}])
     assert {r["code"] for r in refused["refusals"]} == {"name_invalid", "secret"}
     assert refused["name"] == "" and refused["description"] == "Use when deploying."
     kept = project_result(refused, op_name="skill.check")
-    assert kept == {"out_name": "", "out_content_sha256": refused["content_sha256"]}
+    assert kept == {"out_name": ""}

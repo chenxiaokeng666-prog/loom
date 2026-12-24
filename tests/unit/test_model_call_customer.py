@@ -17,6 +17,7 @@ from server.observability import genai
 from server.settings import settings
 from tests.unit.code_fixtures import repo_config
 from tests.unit.model_client import through_the_model_client
+from tests.unit.not_public import NOT_PUBLIC, NotPublic, not_public, unfiltered_lines
 from tests.unit.test_conflict_resolver import row_env  # noqa: F401
 
 
@@ -225,7 +226,7 @@ def test_the_embedding_worker_makes_one_call_per_org(metered) -> None:
     assert [v[0] for v, _ in out] == [1.0, 2.0, 3.0]  # in the rows' order
 
 
-def test_with_no_customer_header_a_mixed_org_pass_is_one_call(monkeypatch) -> None:
+def test_with_no_customer_header_a_mixed_org_pass_is_one_call_per_org(monkeypatch) -> None:
     from server.memory.workers import embedding
 
     monkeypatch.setattr(settings, "inference_customer_header", "")
@@ -236,7 +237,8 @@ def test_with_no_customer_header_a_mixed_org_pass_is_one_call(monkeypatch) -> No
     ]
     emb = _ByOrg()
     out = asyncio.run(embedding._embed_rows(emb, rows))
-    assert emb.calls == [("", 2)]
+    # Each call names its org, which the usage meter bills its spend to.
+    assert emb.calls == [("acme", 1), ("beta", 1)]
     assert [v[0] for v, _ in out] == [1.0, 2.0]
 
 
@@ -321,6 +323,26 @@ def test_a_refusal_is_logged_once_a_minute_by_its_code(metered, monkeypatch, cap
     assert len(logged) == 2
 
 
+@pytest.mark.parametrize("kind", NOT_PUBLIC)
+def test_a_refusal_while_diagnostics_are_not_public_leaves_the_minutes_line_to_a_public_one(
+    metered, monkeypatch, caplog, kind: NotPublic
+) -> None:
+    from server.core.diagnostics import public_log
+
+    caplog.handler.addFilter(public_log)  # as the server's logging config installs it
+    lines = unfiltered_lines(monkeypatch, customer.log)  # what caplog's filter would hide
+    monkeypatch.setattr(customer.time, "monotonic", lambda: 1000.0)
+    _request("*")  # names no single org, whatever the diagnostics
+    with not_public(kind), pytest.raises(customer.Unattributed):
+        asyncio.run(customer.require())
+    assert lines == []
+    with pytest.raises(customer.Unattributed):  # the same path, diagnostics public
+        asyncio.run(customer.require())
+    assert lines == ["MODEL_CALL_UNATTRIBUTED: a model call (memory.search) names no customer"]
+    logged = [r for r in caplog.records if "MODEL_CALL_UNATTRIBUTED" in r.getMessage()]
+    assert [r.getMessage() for r in logged] == lines
+
+
 def test_a_refusal_comes_before_the_gateway_and_provider_health(metered, monkeypatch) -> None:
     from server.embedding import openai as embed_mod
     from server.llm import gateway
@@ -345,7 +367,6 @@ def test_a_refused_call_gets_no_cached_vector(monkeypatch) -> None:
 
     monkeypatch.setattr(settings, "inference_customer_header", "")
     monkeypatch.setattr(settings, "inference_customer_required", True)
-    monkeypatch.setattr(_cache, "_cache", _cache._LRU(max_size=8, ttl_s=60.0))
     embedder = embed_mod.OpenAIEmbedder(model="text-embedding-3-small", dim=8, api_key="k")
     _request("acme")
     try:
@@ -404,7 +425,7 @@ def test_a_reflection_is_written_for_the_org_of_its_pair(
 
     cfg = so.DistillConfig()
     result = so.DistillResult()
-    asyncio.run(so.distil_contrasts(_CH(), _LLM(), cfg, result, writer=writer))
+    asyncio.run(so.distil_contrasts(_CH(), _LLM(), cfg, result, writer=writer, refused=()))
     assert seen == [("llm", "acme"), ("write", "acme")] and result.reflections_written == 1
 
 
@@ -421,7 +442,7 @@ def test_the_tracker_refit_embeds_for_the_namespaces_org(metered, monkeypatch) -
     monkeypatch.setattr(
         namespaces,
         "configured_namespaces",
-        lambda: {"t": TrackerNamespace(org="acme", namespace="t")},
+        lambda: [TrackerNamespace(org="acme", namespace="t")],
     )
     monkeypatch.setattr(links, "score_namespace", score)
     monkeypatch.setattr(links, "refit_dupcheck", score)
@@ -435,10 +456,8 @@ def test_an_operator_reranker_carries_the_customer_and_refuses_outside_its_fail_
     from server.memory.app import rerank as rerank_mod
 
     sent = _sent_headers(monkeypatch, {"ranked": []})
-    monkeypatch.setattr(
-        type(settings), "rerank_endpoint_map", lambda self: {"ops": "https://rerank.example"}
-    )
-    candidates = [rerank_mod.RerankCandidate("k", "ns", "v", "fact", 1.0)]
+    monkeypatch.setattr(settings, "rerank_endpoints_json", '{"ops": "https://rerank.example"}')
+    candidates = [rerank_mod.RerankCandidate(k, "ns", "v", "fact", 1.0) for k in ("k1", "k2")]
 
     def call() -> Any:
         return asyncio.run(
@@ -447,10 +466,11 @@ def test_an_operator_reranker_carries_the_customer_and_refuses_outside_its_fail_
                 prompt_template="",
                 query="q",
                 candidates=candidates,
+                org="o",
             )
         )
 
-    with customer.for_org("acme"):
+    with customer.for_org("acme", namespace="ns"):
         call()
     assert sent[0]["X-Customer"] == "acme"
     with pytest.raises(customer.Unattributed):  # a missed path is an error, not "kept the order"
@@ -546,9 +566,9 @@ def test_code_search_rerank_lets_a_refusal_through(metered, monkeypatch, held: s
         raise AssertionError("not reached")
 
     error = customer.SwitchUnread if held == "stale" else customer.Unattributed
-    monkeypatch.setattr(rerank_mod, "rerank", refusing)
+    monkeypatch.setattr(rerank_mod, "rerank_outcome", refusing)
     with pytest.raises(error):  # not "fused order kept"
-        asyncio.run(code_rerank._rerank_units("ops", "q", []))
+        asyncio.run(code_rerank._rerank_units("ops", "q", [], org="o"))
 
 
 def test_inline_classify_lets_an_unread_switch_through(metered, monkeypatch) -> None:
@@ -624,16 +644,16 @@ def test_the_llm_reranker_lets_a_refusal_through_and_records_no_outage(
         """A real-looking client: the reranker skips the fake one."""
 
         async def complete(self, *a: Any, **k: Any) -> Any:
-            if held == "stale":
-                raise customer.SwitchUnread("stale")
-            await customer.require()
-            raise AssertionError("not reached")
+            raise customer.SwitchUnread("stale")
 
     error = customer.SwitchUnread if held == "stale" else customer.Unattributed
     monkeypatch.setattr("server.llm.client.get_llm_client", lambda: _Metered())
     provider_health.reset()
     candidates = [rerank_mod.RerankCandidate("k", "ns", "v", "fact", 1.0)]
-    with pytest.raises(error):
+    # The reranker refuses a call naming no org before the client; a stale switch is the
+    # client's answer to a named one.
+    named = customer.for_org("acme") if held == "stale" else contextlib.nullcontext()
+    with named, pytest.raises(error):
         asyncio.run(rerank_mod._rerank_with_builtin_openai("builtin:openai", "q", candidates))
     assert not provider_health.status()["providers"].get("rerank:openai", {}).get("failing")
 
@@ -776,7 +796,7 @@ def test_code_ingest_names_each_repos_org_in_its_commits_bootstrap_and_walk(
 
     async def run_repo(cfg: Any, result: Any, budget: Any) -> Any:
         await _model_call(seen)
-        return SimpleNamespace(cfg=cfg, bootstrap=True, walk=True)
+        return SimpleNamespace(cfg=cfg, bootstrap=True, walk=True, documents=False)
 
     async def leg(plan: Any, result: Any, budget: Any) -> None:
         await _model_call(seen)
@@ -865,7 +885,7 @@ def test_code_embed_recovery_embeds_each_group_for_its_org(metered, caplog) -> N
         {"org": "beta", "namespace": "code-b", "text": "class A: ...", "embed_attempts": 0},
     ]
     result = embed_recovery.CodeEmbedRecoveryResult()
-    embedded = asyncio.run(
+    embedded, _ = asyncio.run(
         embed_recovery._embed_rows(
             _Repo(),
             "code_chunks",
@@ -874,6 +894,8 @@ def test_code_embed_recovery_embeds_each_group_for_its_org(metered, caplog) -> N
             text_of=lambda r: r["text"],
             max_attempts=5,
             result=result,
+            calls=embed_recovery.OrgCalls(),
+            refused=[],
         )
     )
     assert embedded == 2 and seen == ["acme", "beta"]
@@ -907,7 +929,7 @@ def test_code_embed_recovery_gives_up_on_a_row_naming_no_customer_without_a_call
         {"org": "acme", "namespace": "code-a", "text": "def g(): pass", "embed_attempts": 0},
     ]
     result = embed_recovery.CodeEmbedRecoveryResult()
-    embedded = asyncio.run(
+    embedded, _ = asyncio.run(
         embed_recovery._embed_rows(
             repo,
             "code_chunks",
@@ -916,6 +938,8 @@ def test_code_embed_recovery_gives_up_on_a_row_naming_no_customer_without_a_call
             text_of=lambda r: r["text"],
             max_attempts=5,
             result=result,
+            calls=embed_recovery.OrgCalls(),
+            refused=[],
         )
     )
     assert embedded == 1 and result.poisoned == 1 and seen == ["acme"]
@@ -959,7 +983,7 @@ def test_the_entity_extractor_names_each_rows_org(metered, monkeypatch, caplog) 
         return ["alice"]
 
     monkeypatch.setattr(ee, "namespaces_over_cap", under_cap)
-    monkeypatch.setattr(ee, "emit_worker_cost_event_for", lambda **kw: None)
+    monkeypatch.setattr(ee, "emit_split_cost_events", lambda *a, **kw: None)
     monkeypatch.setattr(ee, "_extract", extract)
     result = asyncio.run(ee.run_pass(ee.EntityExtractorConfig()))
     assert seen == [_row()["org"]] and not result.failures
@@ -974,13 +998,18 @@ def test_observe_extract_names_each_sessions_org(metered, monkeypatch, caplog) -
     seen: list[str] = []
     session = {"org": "acme", "namespace": "ns", "agent": "a", "session_id": "s1"}
 
-    async def sessions(cfg: Any, ch: Any) -> list[dict[str, Any]]:
+    async def sessions(cfg: Any, ch: Any, **_: object) -> list[dict[str, Any]]:
         return [session]
 
     async def observations(session: Any, cfg: Any, ch: Any) -> list[Any]:
         return [
             SimpleNamespace(
-                memory_key="obs:1", actor="", version=1, sensitivity="", value="prefers tea"
+                memory_key="obs:1",
+                actor="",
+                version=1,
+                sensitivity="",
+                value="prefers tea",
+                run_id="-",
             )
         ]
 
@@ -1080,7 +1109,7 @@ def test_the_code_link_judge_names_the_links_org(metered, monkeypatch, caplog) -
         "server.llm.client.get_llm_client_for_model",
         lambda model: _MeteredLLM('{"verdict": "unsure"}'),
     )
-    link: Any = {"org": "acme"}
+    link: Any = {"org": "acme", "code_namespace": "code-acme"}
     out = asyncio.run(
         code_link_judge.judge("f adds", link, "old", "new", Definition("a.py", "a.f", "f"), "h")
     )
@@ -1190,6 +1219,7 @@ def test_the_retrieval_judge_names_the_judged_org(metered, monkeypatch, caplog) 
         "namespace": "ns",
         "query": "q",
         "excerpts": ["e"],
+        "carried": [],
     }
     asyncio.run(retrieval_judge._judge_one(item))
     # The prompt is the org's content, so the call is the org's, named as the judge.

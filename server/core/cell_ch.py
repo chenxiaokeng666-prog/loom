@@ -1,6 +1,8 @@
 """What the first attach's org scan (`cell_scan`) and ClickHouse writer check
 (`cell_writers`) share: refusals as data, the cluster as `system.clusters` lists it, the
-per-host reads through `clusterAllReplicas`, and the settings every read carries."""
+per-host reads through `clusterAllReplicas`, the settings every read carries, which the
+authority mover's reads and the records it checks carry too (`WHOLE`), and the log tables
+whose orgs never count."""
 
 from __future__ import annotations
 
@@ -13,6 +15,32 @@ from server.core import ch_names
 from server.core.ch import query_tag
 from server.settings import settings
 
+# Tables whose orgs are never placed: rows written before any check (a refused or
+# unauthenticated request's log row keeps the org it named), and tables a view fills from
+# one of them. `tests/unit/test_cell_scan_tables.py` holds every other table with an `org`
+# column, so each new one is judged here deliberately. With no router, a sign-up's name
+# probe leaves them out too (`namespace_census.org_in_use`).
+LOG_TABLES = frozenset(
+    {
+        "loom.agent_events",
+        "loom.agent_events_private",
+        # A request refused at validation writes its row with the org it named.
+        "loom.code_search_trace",
+        # Names, not this deployment's orgs: an uploaded bundle's are the source
+        # deployment's, which no check here placed, and an import's are those its map
+        # names (the target orgs, and the orgs of its subjects' keys).
+        "loom.instance_transfer_orgs",
+        # A model call's spend is metered under the org a `loom` command's --org names,
+        # which no check may have placed: a typo would pin its name to this cell.
+        "loom.usage_meter",
+        # Refreshable views reading loom.agent_events.
+        "loom.agent_cost_rollup_daily",
+        "loom.agent_spend_hourly",
+        "loom.subject_last_seen",
+        "loom_telemetry.sli_minute",
+    }
+)
+
 # system.query_log's log_comment: the scan's, and the writer check's. Attach's own grant
 # reads carry the tag of the check that runs them; the host names always carry the scan's.
 TAG = "cell.scan"
@@ -24,9 +52,12 @@ WRITERS_TAG = "cell.writers"
 _CLUSTER = "skip_unavailable_shards = 0, prefer_localhost_replica = 1"
 # Every read the scan and the checks make returns its whole result, whatever a profile sets:
 # it throws past a limit rather than return what it has read so far (a `break` would shorten
-# a list or a scan silently), and no setting cuts, filters or samples its rows (`limit`,
+# a list or a scan silently), no setting cuts, filters or samples its rows (`limit`,
 # `offset`, the additional filters, `final` on a collapsing table, a parallel replica's
-# share of the parts, a cached result older than the rows).
+# share of the parts, a cached result older than the rows), no setting brings back a row a
+# lightweight delete removed or an update's old value (the deleted mask, the patch parts),
+# and an aggregate over no rows answers its one row. `WHOLE_SETTINGS` is the list a SETTINGS
+# clause with others takes.
 WHOLE = {
     "timeout_overflow_mode": "throw",
     "timeout_overflow_mode_leaf": "throw",
@@ -36,6 +67,9 @@ WHOLE = {
     "distinct_overflow_mode": "throw",
     "set_overflow_mode": "throw",
     "group_by_overflow_mode": "throw",
+    "sort_overflow_mode": "throw",
+    "join_overflow_mode": "throw",
+    "transfer_overflow_mode": "throw",
     "limit": "0",
     "offset": "0",
     "additional_table_filters": "{}",
@@ -45,10 +79,13 @@ WHOLE = {
     "parallel_replicas_count": "0",
     "parallel_replica_offset": "0",
     "use_query_cache": "0",
+    "apply_deleted_mask": "1",
+    "apply_patch_parts": "1",
+    "empty_result_for_aggregation_by_empty_set": "0",
 }
-_WHOLE = ", ".join(f"{k} = '{v}'" for k, v in WHOLE.items())
-WHOLE_SQL = f"SETTINGS {_WHOLE}"
-CLUSTER_SQL = f"SETTINGS {_CLUSTER}, {_WHOLE}"
+WHOLE_SETTINGS = ", ".join(f"{k} = '{v}'" for k, v in WHOLE.items())
+WHOLE_SQL = f"SETTINGS {WHOLE_SETTINGS}"
+CLUSTER_SQL = f"SETTINGS {_CLUSTER}, {WHOLE_SETTINGS}"
 
 
 @dataclass(frozen=True)

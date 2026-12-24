@@ -1,6 +1,12 @@
 """``task.*`` writes: the task state machine. Create, accept, pull and claim
 (the compare-and-swap), the owner's fenced writes, the reason ops, update
-and reassign."""
+and reassign.
+
+Under the Postgres authority a claim is one guarded UPDATE of the task's row and a pull
+one UPDATE of up to its limit, each committed with its events' outbox rows; a create is
+one insert whose key conflict answers the task stored first; a reassign's cancel and
+replacement commit together. ClickHouse-only arbitrates a claim in Keeper
+(`repo.KeeperLeases`) and runs one create per key under a lease."""
 
 from __future__ import annotations
 
@@ -13,10 +19,13 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any, cast
 
-from server.core import leases, readiness
+from server.core import leases, pg, readiness
 from server.core.datetimes import utc_now as _now
 from server.core.errors import PreconditionFailedError
+from server.core.nesting import ANSWER_CUT, cut_copy
+from server.observability.metrics import record_question_event
 from server.tasks.api.models_task import (
+    TASK_OBJECT_MAX_BYTES,
     TaskAcceptInput,
     TaskBlockInput,
     TaskClaimInput,
@@ -37,22 +46,27 @@ from server.tasks.api.models_task import (
     TaskUnblockInput,
     TaskUpdateInput,
     TaskUpdateOutput,
+    task_object_bytes,
 )
 from server.tasks.app import wakeups as task_wakeups
 from server.tasks.app.common import (
     EDITABLE,
-    TERMINAL,
+    TaskMoved,
     _actor,
     _caller_subject,
     _conflict,
+    _create_pg,
     _drop_lease,
     _err,
+    _event_row,
+    _hidden_kinds,
     _invalid,
     _is_poster,
     _load_inbox,
     _load_inbox_or_none,
     _load_owned,
     _load_readable_inbox,
+    _load_task,
     _load_task_owner_side,
     _loads,
     _log_transition,
@@ -63,10 +77,14 @@ from server.tasks.app.common import (
     _owner_refusal,
     _payload,
     _record,
+    _refuse_wildcard_owner,
     _release_lease,
     _require_owner_side,
     _state_conflict,
     _triage_next,
+    _wake,
+    _with_reason,
+    task_write,
 )
 from server.tasks.app.trust import (
     _decide_mode,
@@ -75,25 +93,38 @@ from server.tasks.app.trust import (
     _triage_note,
 )
 from server.tasks.domain.cursors import BACKFILLED
-from server.tasks.domain.states import TaskStatus
+from server.tasks.domain.questions import QUESTION_KIND, is_question
+from server.tasks.domain.reminders import REMINDER_KIND, is_reminder
+from server.tasks.domain.states import TERMINAL, TaskStatus
+from server.tasks.store import pg_task_outbox, pg_tasks
 from server.tasks.store import repo as repo
-from server.tasks.store.rows import InboxRow, TaskRow
+from server.tasks.store.rows import InboxRow, TaskEventRow, TaskRow, is_uuid
+
+# What `task.pull` and a claimed event name as the claim's arbiter under the Postgres
+# authority; ClickHouse-only names `repo.KeeperLeases.name`.
+BACKEND_PG = "postgres"
 
 
+@task_write
 async def handle_task_create(input: TaskCreateInput) -> TaskCreateOutput:
     """Poster side. ``namespace`` is the poster's own; ``inbox`` the target."""
 
+    if input.kind == REMINDER_KIND:
+        raise _invalid(f"the kind {REMINDER_KIND!r} is reserved for the reminder Loom posts")
+    if input.kind == QUESTION_KIND:
+        raise _invalid(f"the kind {QUESTION_KIND!r} is reserved for question.ask")
     inbox = await _load_inbox(input.org, input.inbox)
     subject = _caller_subject(input.from_subject)
     await _require_poster(inbox, subject, input.agent)
+    _refuse_wildcard_owner(inbox)
     if input.disclosure not in set(inbox.get("accept_disclosure") or []):
         raise _invalid(
             f"inbox {input.inbox!r} does not accept disclosure {input.disclosure!r}",
             accept_disclosure=list(inbox.get("accept_disclosure") or []),
         )
-    if input.parent_task_id and not repo.is_uuid(input.parent_task_id):
+    if input.parent_task_id and not is_uuid(input.parent_task_id):
         raise _invalid("parent_task_id is not a task id")
-    async with _one_create_per_key(input, subject):
+    async with _one_create_per_key(input.org, input.inbox, subject, input.idempotency_key):
         if input.idempotency_key:
             prior = await repo.fetch_task_by_idempotency_key(
                 input.org, input.inbox, subject, input.idempotency_key
@@ -107,18 +138,27 @@ async def _prior_task(prior: TaskRow, *, backfill: bool = True) -> TaskCreateOut
     """The answer to a create whose key already holds `prior`: a never-claimed task a
     cut-off create left without its created event gets it here (`backfill=False`: the
     first create is still running and writes its own event). A lease row it left out
-    is the lease reconcile's to write, after its grace."""
+    is the lease reconcile's to write, after its grace. Under the Postgres authority a
+    create commits its event with its row, so none is left out."""
+    if pg.enabled():
+        backfill = False
     if backfill and prior["status"] in ("todo", "triage") and int(prior["fence"]) == 0:
         await _backfill_created_event(prior)
     return TaskCreateOutput(task=_payload(prior), created=False, seq=int(prior["version"]))
 
 
-async def _backfill_created_event(prior: TaskRow) -> None:
-    """Log the created event a cut-off create left out; a late first create's event
-    shares its dedup token, and readers keep only the first."""
-    events = await repo.task_history(prior["org"], str(prior["task_id"]), consistent=True)
+async def _backfill_created_event(
+    prior: TaskRow, *, patch: dict[str, Any] | None = None, source_class: str = ""
+) -> bool:
+    """Log the created event a cut-off create left out, and say whether one was logged;
+    a late first create's event shares its dedup token, and readers keep only the
+    first. `patch` and `source_class` are those of a task Loom itself posts; a caller's
+    task names the mode it landed in."""
+    events = await repo.task_history(
+        prior["org"], str(prior["task_id"]), inbox=prior["inbox"], consistent=True
+    )
     if any(e["event"] == "created" for e in events):
-        return
+        return False
     if events:
         # The task was accepted or edited since: it landed in the status the first of
         # those events left, and its created event goes just before that one. A cursor
@@ -139,22 +179,26 @@ async def _backfill_created_event(prior: TaskRow) -> None:
         # The mode follows from where it landed; whether a policy decided is not kept.
         patch={
             "kind": prior["kind"],
-            "mode": "auto" if landed == "todo" else "triage",
+            **(patch or {"mode": "auto" if landed == "todo" else "triage"}),
             BACKFILLED: True,
         },
+        source_class=source_class,
     )
+    return True
 
 
 @asynccontextmanager
-async def _one_create_per_key(input: TaskCreateInput, subject: str) -> AsyncIterator[None]:
+async def _one_create_per_key(org: str, inbox: str, subject: str, key: str) -> AsyncIterator[None]:
     """Creates with one poster's idempotency key run one at a time across replicas, from
     the lookup to the insert, so a retry that waited finds the task the first one
     stored. 409 while another create keeps the key past the wait, 503 when the
-    lease store does not answer (as for a memory key's write lock)."""
-    if not input.idempotency_key:
+    lease store does not answer (as for a memory key's write lock). A create with no
+    key takes no lease, nor does one under the Postgres authority, where the insert's
+    key conflict keeps a second task out."""
+    if not key or pg.enabled():
         yield
         return
-    digest = repo.create_key_digest(input.org, input.inbox, subject, input.idempotency_key)
+    digest = repo.create_key_digest(org, inbox, subject, key)
     name = "task.create/" + digest[:40]
     async with leases.holding(name, ttl_s=60, wait_s=10) as held:
         if not held:
@@ -210,10 +254,27 @@ async def _create(input: TaskCreateInput, inbox: InboxRow, subject: str) -> Task
         "version": 0,
         "is_deleted": 0,
     }
+    actor = _actor(f"process:{input.agent}")
+    patch = {"kind": input.kind, "mode": mode, "policy": bool(policy)}
+    nxt = _triage_note(inbox, input.agent, policy) if status == "triage" else ""
+    if pg.enabled():
+        # The row and its created event's outbox row in one commit. A key another create
+        # stored first answers with that task, whose own commit holds its event.
+        created = await _create_pg(task, actor=actor, agent=input.agent, patch=patch)
+        if created is None:
+            stored = await repo.fetch_task_by_idempotency_key(
+                input.org, input.inbox, subject, input.idempotency_key
+            )
+            if stored is None:
+                raise TaskMoved  # the task under the key went between the insert and the read
+            return await _prior_task(stored)
+        _wake(created)
+        return TaskCreateOutput(
+            task=_payload(created), created=True, seq=int(created["version"]), next=nxt
+        )
     # The transition starts from a "previous" row with no status yet, so the
     # event's from_status is empty and to_status is the landing state.
     start = cast(TaskRow, {**task, "status": ""})
-    actor = _actor(f"process:{input.agent}")
     row, seq = await _next_row(start, actor=actor, status=status)
     if input.idempotency_key:
         stored = await repo.insert_created_task(row)
@@ -229,14 +290,14 @@ async def _create(input: TaskCreateInput, inbox: InboxRow, subject: str) -> Task
         event="created",
         actor=actor,
         agent=input.agent,
-        patch={"kind": input.kind, "mode": mode, "policy": bool(policy)},
+        patch=patch,
     )
     backend = await repo.lease_backend()
     await backend.ensure_row(task_id, input.org, input.inbox, 0)
-    nxt = _triage_note(inbox, input.agent, policy) if status == "triage" else ""
     return TaskCreateOutput(task=_payload(row), created=True, seq=seq, next=nxt)
 
 
+@task_write
 async def handle_task_accept(input: TaskAcceptInput) -> TaskOutput:
     """Accept a triaged task into the inbox's backlog (owner side), optionally setting priority and
     constraints."""
@@ -265,6 +326,26 @@ async def handle_task_accept(input: TaskAcceptInput) -> TaskOutput:
     if input.constraints is not None:
         brief = _loads(task.get("brief"), {})
         brief["constraints"] = input.constraints
+        # Held to the bound a create and an update hold a brief to, so an edit may send
+        # the stored brief back whole.
+        size = task_object_bytes(brief)
+        if size > TASK_OBJECT_MAX_BYTES:
+            # No constraints fit when even empty ones take the brief past the bound (stored
+            # past it, or a few bytes under it).
+            empty = task_object_bytes({**brief, "constraints": ""})
+            if empty > TASK_OBJECT_MAX_BYTES:
+                raise _invalid(
+                    f"even empty constraints take the brief to {empty} bytes of compact JSON"
+                    f" in UTF-8, past the {TASK_OBJECT_MAX_BYTES} a brief is held to, so no"
+                    " constraints fit: accept without constraints, or shorten the brief with"
+                    " task.update first",
+                    field="constraints",
+                )
+            raise _invalid(
+                f"with these constraints the brief is {size} bytes of compact JSON in UTF-8; "
+                f"a brief is at most {TASK_OBJECT_MAX_BYTES}",
+                field="constraints",
+            )
         changes["brief"] = json.dumps(brief, sort_keys=True, default=str)
         patch["constraints"] = input.constraints
     row, seq = await _record(
@@ -287,6 +368,8 @@ async def handle_task_accept(input: TaskAcceptInput) -> TaskOutput:
 async def _claim_one(
     task: TaskRow, *, claimant: str, actor: str, lease_seconds: int
 ) -> tuple[TaskRow, int] | None:
+    if pg.enabled():
+        return await _claim_pg(task, claimant=claimant, actor=actor, lease_seconds=lease_seconds)
     backend = await repo.lease_backend()
     lease_until = _naive(_now() + timedelta(seconds=lease_seconds))
     assert lease_until is not None
@@ -320,6 +403,43 @@ async def _claim_one(
     )
 
 
+async def _claim_pg(
+    task: TaskRow, *, claimant: str, actor: str, lease_seconds: int
+) -> tuple[TaskRow, int] | None:
+    """The claim under the Postgres authority: one UPDATE of the todo task at the fence
+    its handler read, committed with its event; None when another claimant or a
+    transition came first."""
+    async with pg_tasks.writing() as w:
+        row = await pg_tasks.claim(
+            w,
+            task["org"],
+            str(task["task_id"]),
+            fence=int(task.get("fence") or 0),
+            owner=claimant,
+            lease_seconds=lease_seconds,
+            actor=actor,
+        )
+        if row is None:
+            return None
+        await pg_task_outbox.insert(w.conn, [_claimed(row, claimant, actor, lease_seconds)])
+    _wake(row)
+    return row, int(row["version"])
+
+
+def _claimed(row: TaskRow, claimant: str, actor: str, lease_seconds: int) -> TaskEventRow:
+    """The claimed event of a Postgres claim, which names its arbiter as a Keeper claim's
+    does."""
+    return _event_row(
+        row,
+        int(row["version"]),
+        from_status="todo",
+        event="claimed",
+        actor=actor,
+        agent=claimant,
+        patch={"lease_seconds": lease_seconds, "backend": BACKEND_PG},
+    )
+
+
 async def handle_task_pull(input: TaskPullInput) -> TaskPullOutput:
     """Owner side. ``status = todo`` claims up to ``limit`` tasks; ``triage``
     returns review items unclaimed. With ``wait_seconds`` the call blocks
@@ -328,15 +448,15 @@ async def handle_task_pull(input: TaskPullInput) -> TaskPullOutput:
     process starts draining. A pull cancelled before it answers puts the
     tasks it claimed back, so none stays leased to a caller that never got it."""
 
-    inbox = await _load_readable_inbox(input.org, input.inbox)
+    inbox = await _load_readable_inbox(input.org, input.inbox, cached=True)
     await _require_owner_side(input.org, inbox["owner_namespace"])
     lease_seconds = input.lease_seconds or int(inbox["default_lease_seconds"])
     claimant = input.agent if input.agent != "-" else inbox["owner_agent"]
     actor = _actor(f"process:{claimant}")
-    backend = await repo.lease_backend()
+    backend = BACKEND_PG if pg.enabled() else (await repo.lease_backend()).name
     claimed: list[TaskRow] = []
     try:
-        return await _pull(input, inbox, claimed, claimant, actor, lease_seconds, backend.name)
+        return await _pull(input, inbox, claimed, claimant, actor, lease_seconds, backend)
     except asyncio.CancelledError:
         if input.status != "triage":
             await asyncio.shield(_return_claims(claimed, actor=actor, agent=claimant))
@@ -346,16 +466,20 @@ async def handle_task_pull(input: TaskPullInput) -> TaskPullOutput:
 async def _return_claims(rows: list[TaskRow], *, actor: str, agent: str) -> None:
     for row in rows:
         await _release_lease(row, status="todo")
-        await _record(
-            row,
-            event="claim_returned",
-            actor=actor,
-            agent=agent,
-            reason="the pull was cancelled before it answered",
-            status="todo",
-            owner="",
-            lease_until=None,
-        )
+        try:
+            await _record(
+                row,
+                event="claim_returned",
+                actor=actor,
+                agent=agent,
+                reason="the pull was cancelled before it answered",
+                owned=(agent, int(row.get("fence") or 0)),
+                status="todo",
+                owner="",
+                lease_until=None,
+            )
+        except TaskMoved:
+            continue  # the pull's commit did not land, or the task moved on since
 
 
 async def _pull(
@@ -370,6 +494,7 @@ async def _pull(
     started = time.monotonic()
     deadline = started + input.wait_seconds
     key = task_wakeups.inbox_key(input.org, input.inbox)
+    hidden_kinds = _hidden_kinds()
     while True:
         if input.status == "triage":
             rows = await repo.list_tasks(
@@ -377,14 +502,18 @@ async def _pull(
                 inbox=input.inbox,
                 statuses=["triage"],
                 kinds=input.kinds or None,
+                exclude_kinds=hidden_kinds,
                 limit=input.limit,
             )
             claimed = rows
+        elif pg.enabled():
+            await _pull_pg(input, claimed, claimant, actor, lease_seconds, hidden_kinds)
         else:
             cands = await repo.claimable_candidates(
                 input.org,
                 input.inbox,
                 kinds=input.kinds or None,
+                exclude_kinds=hidden_kinds,
                 now=_naive(_now()) or _now(),
                 limit=max(input.limit * 2, input.limit),
             )
@@ -418,14 +547,48 @@ async def _pull(
     )
 
 
+async def _pull_pg(
+    input: TaskPullInput,
+    claimed: list[TaskRow],
+    claimant: str,
+    actor: str,
+    lease_seconds: int,
+    hidden_kinds: list[str] | None,
+) -> None:
+    """The pull under the Postgres authority: one UPDATE claims up to the limit, skipping
+    the rows other pulls hold, committed with the claimed events. The claimed rows are in
+    `claimed` before the commit, so a pull cancelled from then on returns them."""
+    async with pg_tasks.writing() as w:
+        rows = await pg_tasks.pull(
+            w,
+            input.org,
+            input.inbox,
+            limit=input.limit,
+            owner=claimant,
+            lease_seconds=lease_seconds,
+            actor=actor,
+            kinds=input.kinds or None,
+            exclude_kinds=hidden_kinds,
+        )
+        claimed += rows
+        await pg_task_outbox.insert(
+            w.conn, [_claimed(r, claimant, actor, lease_seconds) for r in rows]
+        )
+    for row in rows:
+        _wake(row)
+
+
 async def _triage_waiting_note(org: str, inbox: str) -> str:
     """An empty pull that leaves triaged tasks behind says so: pull only takes todo, so a
     bare "no tasks" would hide the one just posted."""
     try:
-        rows = await repo.inbox_counts(org, inbox=inbox)
+        if pg.enabled():
+            waiting = await pg_tasks.triage_waiting(org, inbox)
+        else:
+            rows = await repo.inbox_counts(org, inbox=inbox)
+            waiting = sum(int(r.get("n") or 0) for r in rows if r.get("status") == "triage")
     except Exception:  # noqa: BLE001 — a hint, never a failure
         return ""
-    waiting = sum(int(r.get("n") or 0) for r in rows if r.get("status") == "triage")
     if not waiting:
         return ""
     return (
@@ -434,6 +597,7 @@ async def _triage_waiting_note(org: str, inbox: str) -> str:
     )
 
 
+@task_write
 async def handle_task_claim(input: TaskClaimInput) -> TaskOutput:
     """Claim a todo task under a lease; the returned fence guards every later progress, block or
     finish."""
@@ -446,7 +610,7 @@ async def handle_task_claim(input: TaskClaimInput) -> TaskOutput:
         raise _conflict(
             "TASK_NOT_YET", "task is scheduled for later", not_before=task["not_before"]
         )
-    inbox = await _load_inbox(input.org, task["inbox"])
+    inbox = await _load_inbox(input.org, task["inbox"], cached=True)
     claimant = input.agent if input.agent != "-" else inbox["owner_agent"]
     got = await _claim_one(
         task,
@@ -459,12 +623,15 @@ async def handle_task_claim(input: TaskClaimInput) -> TaskOutput:
     return TaskOutput(task=_payload(got[0]), seq=got[1])
 
 
+@task_write
 async def handle_task_heartbeat(input: TaskHeartbeatInput) -> TaskOutput:
     task = await _load_owned(input.org, input.task_id, agent=input.agent, fence=input.fence)
-    inbox = await _load_inbox(input.org, task["inbox"])
-    lease_until = _naive(
-        _now() + timedelta(seconds=input.lease_seconds or int(inbox["default_lease_seconds"]))
-    )
+    inbox = await _load_inbox(input.org, task["inbox"], cached=True)
+    lease_seconds = input.lease_seconds or int(inbox["default_lease_seconds"])
+    if pg.enabled():
+        row, seq = await _heartbeat_pg(task, input, lease_seconds)
+        return TaskOutput(task=_payload(row), seq=seq)
+    lease_until = _naive(_now() + timedelta(seconds=lease_seconds))
     assert lease_until is not None
     backend = await repo.lease_backend()
     ok = await backend.set_owner(
@@ -486,6 +653,36 @@ async def handle_task_heartbeat(input: TaskHeartbeatInput) -> TaskOutput:
     return TaskOutput(task=_payload(row), seq=seq)
 
 
+async def _heartbeat_pg(
+    task: TaskRow, input: TaskHeartbeatInput, lease_seconds: int
+) -> tuple[TaskRow, int]:
+    """The heartbeat under the Postgres authority: one UPDATE of the lease's end, guarded
+    as `_load_owned` checks the row, and a HOT one, since no index holds a column it
+    sets. Its event is sent after the commit with no outbox row: the next heartbeat or
+    the lease's end supersedes it (`repo.send_heartbeat_event`)."""
+    actor = _actor(f"process:{input.agent}")
+    async with pg_tasks.writing() as w:
+        row = await pg_tasks.heartbeat(
+            w,
+            input.org,
+            str(task["task_id"]),
+            fence=int(task["fence"]),
+            agent=input.agent,
+            lease_seconds=lease_seconds,
+            actor=actor,
+        )
+    if row is None:
+        raise TaskMoved
+    seq = int(row["version"])
+    event = _event_row(
+        row, seq, from_status="in_progress", event="heartbeat", actor=actor, agent=input.agent
+    )
+    await repo.send_heartbeat_event(event)
+    _wake(row)
+    return row, seq
+
+
+@task_write
 async def handle_task_progress(input: TaskProgressInput) -> TaskOutput:
     """Record a progress note on a claimed task without extending its lease."""
 
@@ -496,6 +693,7 @@ async def handle_task_progress(input: TaskProgressInput) -> TaskOutput:
         actor=_actor(f"process:{input.agent}"),
         agent=input.agent,
         note=input.note,
+        owned=(input.agent, input.fence),
     )
     return TaskOutput(task=_payload(row), seq=seq)
 
@@ -515,6 +713,13 @@ async def _load_for_park(
     return task
 
 
+def _owned_by(task: TaskRow, input: TaskDeferInput | TaskBlockInput) -> tuple[str, int] | None:
+    """The owner's guard of a park that releases the caller's lease; a todo task's is
+    guarded on its version."""
+    return (input.agent, int(input.fence)) if task["status"] == "in_progress" else None
+
+
+@task_write
 async def handle_task_defer(input: TaskDeferInput) -> TaskOutput:
     """Owner side. Releases the lease and parks the task; after the inbox's
     ``max_defers`` it is blocked on a human instead of parked again."""
@@ -526,7 +731,8 @@ async def handle_task_defer(input: TaskDeferInput) -> TaskOutput:
         want="only a todo or in_progress task is deferred",
     )
     actor = _actor(f"process:{input.agent}")
-    inbox = await _load_inbox(input.org, task["inbox"])
+    owned = _owned_by(task, input)
+    inbox = await _load_inbox(input.org, task["inbox"], cached=True)
     defers = int(task.get("defer_count") or 0) + 1
     if defers > int(inbox["max_defers"]):
         row, seq = await _record(
@@ -535,6 +741,7 @@ async def handle_task_defer(input: TaskDeferInput) -> TaskOutput:
             actor=actor,
             agent=input.agent,
             reason=f"deferred {defers} times; last reason: {input.reason}",
+            owned=owned,
             status="blocked",
             blocked_on="human",
             owner="",
@@ -550,6 +757,7 @@ async def handle_task_defer(input: TaskDeferInput) -> TaskOutput:
             agent=input.agent,
             reason=input.reason,
             patch={"resume_at": input.resume_at},
+            owned=owned,
             status="deferred",
             owner="",
             lease_until=None,
@@ -559,6 +767,7 @@ async def handle_task_defer(input: TaskDeferInput) -> TaskOutput:
     return TaskOutput(task=_payload(row), seq=seq)
 
 
+@task_write
 async def handle_task_block(input: TaskBlockInput) -> TaskOutput:
     """Mark a task blocked, releasing its lease, with the reason and what it is blocked on."""
 
@@ -570,6 +779,7 @@ async def handle_task_block(input: TaskBlockInput) -> TaskOutput:
         agent=input.agent,
         reason=input.reason,
         patch={"blocked_on": input.blocked_on},
+        owned=_owned_by(task, input),
         status="blocked",
         blocked_on=input.blocked_on,
         owner="",
@@ -578,18 +788,25 @@ async def handle_task_block(input: TaskBlockInput) -> TaskOutput:
     return TaskOutput(task=_payload(row), seq=seq)
 
 
+# A question waits for a person without a lease, so only question.answer or task.cancel
+# moves it; its brief, poster and inbox stay as question.ask wrote them, because the
+# erasure predicate and the answer's status read them.
+_QUESTION_ONLY = "a question is answered with question.answer or dismissed with task.cancel"
+
+
+@task_write
 async def handle_task_unblock(input: TaskUnblockInput) -> TaskOutput:
     """Owner side, or the poster when the task is blocked on the sender."""
 
-    task = await repo.fetch_task(input.org, input.task_id)
-    if task is None:
-        raise _not_found()
+    task = await _load_task(input.org, input.task_id)
     subject = _caller_subject()
     poster = task.get("blocked_on") == "sender" and _is_poster(task, subject)
     owner_side, unverified = await _owner_check(input.org, task["namespace"])
     if not owner_side and not poster:
         _owner_refusal(unverified)
         raise _not_found()
+    if is_question(task):
+        raise _invalid(_QUESTION_ONLY)
     if task["status"] != "blocked":
         raise await _state_conflict("TASK_NOT_BLOCKED", task)
     row, seq = await _record(
@@ -605,6 +822,7 @@ async def handle_task_unblock(input: TaskUnblockInput) -> TaskOutput:
     return TaskOutput(task=_payload(row), seq=seq)
 
 
+@task_write
 async def handle_task_resume(input: TaskResumeInput) -> TaskOutput:
     """Owner side: a deferred task back to ``todo`` now (a person or the bot
     decided not to wait for ``resume_at``)."""
@@ -638,6 +856,7 @@ async def _finish(
         reason=reason,
         note=note,
         patch={"outcome_keys": sorted(outcome.keys())},
+        owned=(input.agent, int(input.fence)),
         status=status,
         owner="",
         lease_until=None,
@@ -646,12 +865,14 @@ async def _finish(
     return TaskOutput(task=_payload(row), seq=seq)
 
 
+@task_write
 async def handle_task_complete(input: TaskCompleteInput) -> TaskOutput:
     return await _finish(
         input, status="done", event="done", reason="", outcome=input.outcome, note=input.note
     )
 
 
+@task_write
 async def handle_task_fail(input: TaskFailInput) -> TaskOutput:
     return await _finish(
         input, status="failed", event="failed", reason=input.reason, outcome=input.outcome
@@ -666,9 +887,7 @@ async def handle_task_fail(input: TaskFailInput) -> TaskOutput:
 async def _load_for_reason_op(input: TaskReasonInput) -> tuple[TaskRow, bool, bool]:
     """The row, whether the caller is on the owner side (else the poster), and
     whether an owner-side refusal was unverified (see `_owner_check`)."""
-    task = await repo.fetch_task(input.org, input.task_id)
-    if task is None:
-        raise _not_found()
+    task = await _load_task(input.org, input.task_id)
     poster = _is_poster(task, _caller_subject())
     owner_side, unverified = await _owner_check(input.org, task["namespace"])
     if not owner_side and not poster:
@@ -685,6 +904,7 @@ async def _load_for_reason_op(input: TaskReasonInput) -> tuple[TaskRow, bool, bo
     return task, owner_side, unverified
 
 
+@task_write
 async def handle_task_wont_do(input: TaskReasonInput) -> TaskOutput:
     """Owner side (an approver from triage, the owner from anywhere)."""
 
@@ -707,6 +927,7 @@ async def handle_task_wont_do(input: TaskReasonInput) -> TaskOutput:
     return TaskOutput(task=_payload(row), seq=seq)
 
 
+@task_write
 async def handle_task_cancel(input: TaskReasonInput) -> TaskOutput:
     """Owner side, or the poster while nobody owns the task."""
 
@@ -723,19 +944,25 @@ async def handle_task_cancel(input: TaskReasonInput) -> TaskOutput:
         owner="",
         lease_until=None,
     )
+    if is_question(task):
+        record_question_event("dismissed")
     return TaskOutput(task=_payload(row), seq=seq)
 
 
+@task_write
 async def handle_task_reopen(input: TaskReasonInput) -> TaskOutput:
     """Owner side, a person: ``failed`` or ``wont_do`` back to ``todo``."""
 
     task = await _load_task_owner_side(input.org, input.task_id)
+    if is_question(task):
+        raise _invalid(_QUESTION_ONLY)
     if task["status"] not in ("failed", "wont_do", "cancelled"):
         raise await _state_conflict("TASK_NOT_REOPENABLE", task)
-    backend = await repo.lease_backend()
-    await backend.ensure_row(
-        str(task["task_id"]), task["org"], task["inbox"], int(task["fence"]), reset_idle=True
-    )
+    if not pg.enabled():
+        backend = await repo.lease_backend()
+        await backend.ensure_row(
+            str(task["task_id"]), task["org"], task["inbox"], int(task["fence"]), reset_idle=True
+        )
     row, seq = await _record(
         task,
         event="reopened",
@@ -755,19 +982,24 @@ async def handle_task_reopen(input: TaskReasonInput) -> TaskOutput:
 # ============================================================
 
 
+@task_write
 async def handle_task_update(input: TaskUpdateInput) -> TaskUpdateOutput:
     """Owner side or poster. Allowed while the task is editable (triage,
     todo, blocked, deferred); an ``if_match_version`` behind the row answers
     409 with the current row so the editor can merge."""
 
-    task = await repo.fetch_task(input.org, input.task_id)
-    if task is None:
-        raise _not_found()
+    task = await _load_task(input.org, input.task_id)
     poster = _is_poster(task, _caller_subject())
     owner_side, unverified = await _owner_check(input.org, task["namespace"])
     if not owner_side and not poster:
         _owner_refusal(unverified)
         raise _not_found()
+    if is_reminder(task):
+        # Its brief is the one place a reminder names an account, which user erasure
+        # deletes it by; an edit could write a name anywhere else on the row.
+        raise _invalid("a reminder is not edited; cancel it or mark it wont_do")
+    if is_question(task):
+        raise _invalid(_QUESTION_ONLY)
     if task["status"] not in EDITABLE:
         raise _conflict("TASK_NOT_EDITABLE", f"task is {task['status']!r}; add a note instead")
     if int(task["version"]) != int(input.if_match_version):
@@ -775,7 +1007,8 @@ async def handle_task_update(input: TaskUpdateInput) -> TaskUpdateOutput:
             "PRECONDITION_FAILED",
             "task changed since it was read",
             current_version=int(task["version"]),
-            current=_payload(task).model_dump(mode="json"),
+            # Cut as an answer is: a brief the encoder cannot write still answers the 409.
+            current=cut_copy(_payload(task), ANSWER_CUT)[0].model_dump(mode="json"),
         )
     changes: dict[str, Any] = {}
     patch: dict[str, Any] = {}
@@ -814,11 +1047,17 @@ async def handle_task_update(input: TaskUpdateInput) -> TaskUpdateOutput:
     return TaskUpdateOutput(task=_payload(row), seq=seq)
 
 
+@task_write
 async def handle_task_reassign(input: TaskReassignInput) -> TaskReassignOutput:
     """Owner side: cancel here, re-post into another inbox as a child task
     (the destination's trust policy applies to the original poster)."""
 
     task = await _load_task_owner_side(input.org, input.task_id)
+    if is_reminder(task):
+        # A copy in another inbox would show the brief to that inbox's readers.
+        raise _invalid("a reminder is not moved to another inbox")
+    if is_question(task):
+        raise _invalid(_QUESTION_ONLY)
     if task["status"] in TERMINAL:
         raise await _state_conflict("TASK_TERMINAL", task, want="it is already finished")
     dest = await _load_inbox(input.org, input.to_inbox)
@@ -844,6 +1083,10 @@ async def handle_task_reassign(input: TaskReassignInput) -> TaskReassignOutput:
     if mode == "deny":
         raise _err(403, "TASK_POSTER_DENIED", "the destination denies this poster and kind")
     actor = _actor(f"process:{input.agent}")
+    created = {"kind": task["kind"], "mode": mode, "reassigned_from": str(task["task_id"])}
+    if pg.enabled():
+        old, new = await _reassign_pg(input, task, _replacement(task, dest, mode), created, actor)
+        return TaskReassignOutput(task=_payload(old), replacement=_payload(new))
     # The lease goes before the status row, so a claim racing this one finds none.
     await _drop_lease(task)
     old, _seq = await _record(
@@ -857,12 +1100,28 @@ async def handle_task_reassign(input: TaskReassignInput) -> TaskReassignOutput:
         owner="",
         lease_until=None,
     )
-    now = _naive(_now())
-    new_id = str(uuid.uuid4())
+    child = _replacement(task, dest, mode)
+    new, seq = await _record(
+        cast(TaskRow, {**child, "status": ""}),
+        event="created",
+        actor=actor,
+        agent=input.agent,
+        reason=input.reason,
+        patch=created,
+        status=child["status"],
+    )
+    backend = await repo.lease_backend()
+    await backend.ensure_row(str(child["task_id"]), input.org, dest["inbox"], 0)
+    return TaskReassignOutput(task=_payload(old), replacement=_payload(new))
+
+
+def _replacement(task: TaskRow, dest: InboxRow, mode: str) -> TaskRow:
+    """The child a reassign posts into `dest`: the task's brief and poster, a new id, in
+    the status the destination's mode gives it, unclaimed."""
     child = TaskRow(**task)
     child.update(
         {
-            "task_id": new_id,
+            "task_id": str(uuid.uuid4()),
             "inbox": dest["inbox"],
             "namespace": dest["owner_namespace"],
             "status": "todo" if mode == "auto" else "triage",
@@ -877,18 +1136,54 @@ async def handle_task_reassign(input: TaskReassignInput) -> TaskReassignOutput:
             "fence": 0,
             "lease_until": None,
             "outcome": "{}",
-            "created_at": now,
+            "created_at": _naive(_now()),
         }
     )
-    new, seq = await _record(
-        cast(TaskRow, {**child, "status": ""}),
-        event="created",
-        actor=actor,
-        agent=input.agent,
-        reason=input.reason,
-        patch={"kind": task["kind"], "mode": mode, "reassigned_from": str(task["task_id"])},
-        status=child["status"],
+    return child
+
+
+async def _reassign_pg(
+    input: TaskReassignInput,
+    task: TaskRow,
+    child: TaskRow,
+    created: dict[str, Any],
+    actor: str,
+) -> tuple[TaskRow, TaskRow]:
+    """The reassign under the Postgres authority: the cancel, guarded on the version the
+    handler read, the replacement's insert and both events in one transaction, so a cut
+    leaves neither."""
+    cancel = _with_reason(
+        task, input.reason, {"status": "cancelled", "owner": "", "lease_until": None}
     )
-    backend = await repo.lease_backend()
-    await backend.ensure_row(new_id, input.org, dest["inbox"], 0)
-    return TaskReassignOutput(task=_payload(old), replacement=_payload(new))
+    # The replacement carries the reason, as a status change from none does.
+    child = cast(TaskRow, {**child, "reason": input.reason, "last_actor": actor})
+
+    async def events(w: pg_tasks.Write, old: TaskRow, new: TaskRow) -> None:
+        cancelled = _event_row(
+            old,
+            int(old["version"]),
+            from_status=str(task["status"]),
+            event="reassigned",
+            actor=actor,
+            agent=input.agent,
+            reason=input.reason,
+            patch={"to_inbox": input.to_inbox},
+        )
+        posted = _event_row(
+            new,
+            int(new["version"]),
+            from_status="",
+            event="created",
+            actor=actor,
+            agent=input.agent,
+            reason=input.reason,
+            patch=created,
+        )
+        await pg_task_outbox.insert(w.conn, [cancelled, posted])
+
+    done = await pg_tasks.reassign(task, cancel=cancel, child=child, actor=actor, on_written=events)
+    if done is None:
+        raise TaskMoved
+    for row in done:
+        _wake(row)
+    return done

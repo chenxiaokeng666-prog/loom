@@ -4,8 +4,9 @@ which rows of a key memory.get counts, and the window memory.health reads."""
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -74,9 +75,19 @@ def test_the_key_counts_every_live_row_and_a_narrowed_reader_its_own(ch: KeptCH)
     assert _by_agent(ch, OWN_U1) == [("mine", 1)]
 
 
-def test_health_counts_served_rows_inside_the_silent_window_only(ch: KeptCH) -> None:
+def _health_rows(db: KeptCH, since: date, monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """memory.health's live rows of namespace `n`, served since `since`, read by its scan
+    (`health._live_rows`) from `db`."""
+    from server.memory.api.models_admin import MemoryHealthInput
     from server.memory.app import health
 
+    monkeypatch.setattr(health, "get_client", lambda: db)
+    return asyncio.run(health._live_rows(MemoryHealthInput(org="o", namespace="n"), since))
+
+
+def test_health_counts_served_rows_inside_the_silent_window_only(
+    ch: KeptCH, monkeypatch: pytest.MonkeyPatch
+) -> None:
     day = (naive_utc_now().date() - timedelta(days=40)).isoformat()
     ch.create(
         "INSERT INTO loom.memory_served_daily (org, namespace, memory_id, agent, day, served, "
@@ -84,15 +95,16 @@ def test_health_counts_served_rows_inside_the_silent_window_only(ch: KeptCH) -> 
     )
 
     def served_count(days: int) -> int:
-        since = naive_utc_now().date() - timedelta(days=days)
-        rows = asyncio.run(ch.query_all(health._LIVE, {"org": "o", "ns": "n", "since": since}))
+        rows = _health_rows(ch, naive_utc_now().date() - timedelta(days=days), monkeypatch)
         return {r["memory_id"]: int(r["served_count"]) for r in rows}[M1]
 
     assert served_count(30) == 0
     assert served_count(60) == 3
 
 
-def test_health_counts_a_read_that_landed_on_a_copy_it_does_not_list(tmp_path: Path) -> None:
+def test_health_counts_a_read_that_landed_on_a_copy_it_does_not_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A read lands on the newest live copy of the key, which may be one the health rows
     leave out (a rejected copy written after the active one): the key is still read."""
     from server.memory.app import health
@@ -105,7 +117,44 @@ def test_health_counts_a_read_that_landed_on_a_copy_it_does_not_list(tmp_path: P
         f"('o', 'n', 'w', 'u1', 's2', 'k', '{M2}', 'v', 1, '2026-02-01 00:00:00', 'rejected')",
     )
     _record(db, "codex")  # lands on M2, the newest copy
-    since = naive_utc_now().date() - timedelta(days=30)
-    rows = asyncio.run(db.query_all(health._LIVE, {"org": "o", "ns": "n", "since": since}))
+    rows = _health_rows(db, naive_utc_now().date() - timedelta(days=30), monkeypatch)
     assert [(r["memory_id"], int(r["served_count"])) for r in rows] == [(M1, 1)]
     assert health.summarise([dict(r) for r in rows], silent_after_days=30, top_k=1)["silent"] == 0
+
+
+def test_the_grouped_read_and_the_single_read_agree(tmp_path: Path) -> None:
+    """Fails when the grouped sum differs from the single one for a namespace, when rows
+    of one `(memory, agent, day)` that no merge has folded yet are not all counted, when
+    a namespace with no row in the window is in the map, or when a row dated on `since`
+    is counted."""
+    db = KeptCH(tmp_path, ddl("memory_served_daily"))
+    today = naive_utc_now().date()
+    since = today - timedelta(days=7)
+
+    def row(namespace: str, memory_id: str, agent: str, days_ago: int, n: int, at: int = 12) -> str:
+        day = (today - timedelta(days=days_ago)).isoformat()
+        return (
+            "INSERT INTO loom.memory_served_daily (org, namespace, memory_id, agent, day,"
+            f" served, last_at) VALUES ('o', '{namespace}', '{memory_id}', '{agent}',"
+            f" '{day}', {n}, '{day} {at}:00:00')"
+        )
+
+    db.create(
+        row("team", M1, "claude-code", 0, 1),
+        # Three reads of one (memory, agent, day): three parts until a merge folds them.
+        row("team", M1, "claude-code", 0, 1, at=13),
+        row("team", M1, "claude-code", 0, 1, at=14),
+        row("team", M1, "codex", 3, 2),
+        row("team", M2, "codex", 6, 4),
+        row("team", M2, "codex", 7, 100),  # dated on `since`: outside the window
+        row("home", M1, "claude-code", 1, 5),
+        row("old", M1, "claude-code", 30, 9),
+        "INSERT INTO loom.memory_served_daily (org, namespace, memory_id, agent, day, served,"
+        f" last_at) VALUES ('other', 'team', '{M1}', 'a', today(), 1000, now())",
+    )
+    names = ["team", "home", "old", "never"]
+    sums = asyncio.run(served.served_sums("o", names, since, ch=db))  # type: ignore[arg-type]
+    assert sums == {"team": 9, "home": 5}
+    for namespace in names:
+        single = asyncio.run(served.served_sum("o", namespace, since, ch=db))  # type: ignore[arg-type]
+        assert single == sums.get(namespace, 0), namespace

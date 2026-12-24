@@ -6,10 +6,12 @@ import {
   claudeMcpAddCommand,
   claudePluginEndpoint,
   codexMcpAddCommand,
+  codexToolTables,
   configPreviewText,
   formatMcpConfig,
   isClientId,
   pluginInstallLines,
+  setToolset,
   withToolset,
   type ClientId,
 } from "./clients";
@@ -29,6 +31,25 @@ describe("withToolset", () => {
   });
   it("leaves a URL that already names a toolset alone", () => {
     expect(withToolset(`${URL}?toolset=core`, "coding")).toBe(`${URL}?toolset=core`);
+  });
+});
+
+describe("setToolset", () => {
+  it("names the toolset on a bare URL and after a query", () => {
+    expect(setToolset(URL, "context")).toBe(`${URL}?toolset=context`);
+    expect(setToolset(`${URL}?a=1`, "coding+context")).toBe(`${URL}?a=1&toolset=coding+context`);
+  });
+  it("replaces every toolset the URL names where the first stood, keeping the rest", () => {
+    expect(setToolset(`${URL}?toolset=core&schema_profile=plugin`, "context")).toBe(
+      `${URL}?toolset=context&schema_profile=plugin`,
+    );
+    expect(setToolset(`${URL}?a=1&toolset=core&toolset=tracker`, "context")).toBe(`${URL}?a=1&toolset=context`);
+    expect(setToolset(`${URL}?mytoolset=x`, "context")).toBe(`${URL}?mytoolset=x&toolset=context`);
+  });
+  it("names none for the client default", () => {
+    expect(setToolset(`${URL}?toolset=core&schema_profile=plugin`, "")).toBe(`${URL}?schema_profile=plugin`);
+    expect(setToolset(`${URL}?toolset=core`, "")).toBe(URL);
+    expect(setToolset(URL, "")).toBe(URL);
   });
 });
 
@@ -109,18 +130,38 @@ describe("formatMcpConfig — Codex", () => {
     expect(codexMcpAddCommand({ mcpUrl: URL, name: "mem" })).toContain("codex mcp add mem ");
   });
 
-  it("the block is the [mcp_servers.loom] table and the preview is its TOML", () => {
+  it("the block is the [mcp_servers.loom] table with the long-reply tools' output limits, and the preview is its TOML", () => {
     expect(cfg.configKey).toBe("mcp_servers");
+    const limit = { output_token_limit: 25000 };
     expect(cfg.block).toEqual({
-      mcp_servers: { loom: { url: `${URL}?toolset=coding`, bearer_token_env_var: "LOOM_API_KEY" } },
+      mcp_servers: {
+        loom: {
+          url: `${URL}?toolset=coding`,
+          bearer_token_env_var: "LOOM_API_KEY",
+          tools: { loom_code_read: limit, loom_code_rename_plan: limit, loom_op: limit },
+        },
+      },
     });
     expect(cfg.fileText).toBe(
-      `[mcp_servers.loom]\nurl = "${URL}?toolset=coding"\nbearer_token_env_var = "LOOM_API_KEY"\n`,
+      `[mcp_servers.loom]\nurl = "${URL}?toolset=coding"\nbearer_token_env_var = "LOOM_API_KEY"\n` +
+        "\n[mcp_servers.loom.tools.loom_code_read]\noutput_token_limit = 25000\n" +
+        "\n[mcp_servers.loom.tools.loom_code_rename_plan]\noutput_token_limit = 25000\n" +
+        "\n[mcp_servers.loom.tools.loom_op]\noutput_token_limit = 25000\n",
     );
     expect(configPreviewText(cfg)).toBe(cfg.fileText);
     // the token never appears in the file Codex keeps; it rides the env line
     expect(cfg.fileText).not.toContain(T);
     expect(cfg.envLines).toBe(`export LOOM_API_KEY="${T}"`);
+  });
+
+  it("the tables to append after codex mcp add are the output limits the TOML ends with", () => {
+    expect(codexToolTables()).toBe(
+      "\n[mcp_servers.loom.tools.loom_code_read]\noutput_token_limit = 25000\n" +
+        "\n[mcp_servers.loom.tools.loom_code_rename_plan]\noutput_token_limit = 25000\n" +
+        "\n[mcp_servers.loom.tools.loom_op]\noutput_token_limit = 25000\n",
+    );
+    expect(cfg.fileText?.endsWith(codexToolTables())).toBe(true);
+    expect(codexToolTables("mem")).toContain("[mcp_servers.mem.tools.loom_op]\n");
   });
 
   it("JSON clients preview as JSON", () => {
@@ -132,7 +173,9 @@ describe("formatMcpConfig — Codex", () => {
     expect(pluginInstallLines("codex")).toBe(
       "codex plugin marketplace add ClickHouse/loom\ncodex plugin add loom@loom",
     );
-    expect(pluginInstallLines("claude-code")).toContain("claude plugin install loom@loom");
+    expect(pluginInstallLines("claude-code")).toBe(
+      "claude plugin marketplace add ClickHouse/loom\nclaude plugin marketplace update loom\nclaude plugin install clickhouse-loom@loom",
+    );
     expect(pluginInstallLines("cursor")).toBeNull();
   });
 });

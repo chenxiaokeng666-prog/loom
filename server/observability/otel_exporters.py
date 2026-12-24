@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 from datetime import UTC
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, Never, TypedDict
 
 from server.core.ch_names import NamedClient, otel_database, otel_table
 from server.core.hashing import as_valid_unicode
@@ -35,22 +35,26 @@ def _make_ch_client_for_otel() -> Any:
 
     from server.core.ch_target import connection_kwargs
 
+    # async_insert=0: rows visible immediately in HyperDX.
+    # insert_deduplicate=0: identical events aren't dropped.
+    client_settings = {
+        "async_insert": 0,
+        "wait_for_async_insert": 1,
+        "insert_deduplicate": 0,
+        # This client bypasses server.core.ch, so it carries its own tag: every
+        # exporter insert is attributed in system.query_log. Gauge probes
+        # override it per query (`otel_probe_client._ProbeClient._call`).
+        "log_comment": OTEL_EXPORTER_QUERY_TAG,
+    }
     # The OTel tables are named in full (`otel_table`); a probe through this client
     # that reads Loom's tables names the `loom` alias, which the wrapper maps.
+    if settings.storage == "chdb":
+        from server.core.chdb import sync_client
+
+        return NamedClient(sync_client(database=otel_database(), client_settings=client_settings))
     return NamedClient(
         clickhouse_connect.get_client(
-            **connection_kwargs(database=otel_database()),
-            # async_insert=0: rows visible immediately in HyperDX.
-            # insert_deduplicate=0: identical events aren't dropped.
-            settings={
-                "async_insert": 0,
-                "wait_for_async_insert": 1,
-                "insert_deduplicate": 0,
-                # This client bypasses server.core.ch, so it carries its own tag: every
-                # exporter insert is attributed in system.query_log. Gauge probes
-                # override it per query (`otel_probe_client._ProbeClient._call`).
-                "log_comment": OTEL_EXPORTER_QUERY_TAG,
-            },
+            **connection_kwargs(database=otel_database()), settings=client_settings
         )
     )
 
@@ -454,8 +458,8 @@ def _make_clickhouse_log_exporter(service_name: str) -> Any:
     active span's trace_id + span_id, so HyperDX can click-through from
     a trace to its emitted logs.
     """
-    from opentelemetry.sdk._logs import ReadableLogRecord
-    from opentelemetry.sdk._logs.export import LogRecordExporter, LogRecordExportResult
+    from opentelemetry.sdk.logs import ReadableLogRecord
+    from opentelemetry.sdk.logs.export import LogRecordExporter, LogRecordExportResult
 
     class ClickHouseLogExporter(LogRecordExporter):
         def __init__(self) -> None:
@@ -486,7 +490,7 @@ def _make_clickhouse_log_exporter(service_name: str) -> Any:
                 log.exception("ClickHouseLogExporter.export failed (%d logs dropped)", len(batch))
                 return LogRecordExportResult.FAILURE
 
-        def shutdown(self) -> None:
+        def shutdown(self, timeout_millis: float = 30_000, **_kwargs: Never) -> None:
             try:
                 self._client.close()
             except Exception:  # noqa: BLE001 — close at shutdown is best-effort

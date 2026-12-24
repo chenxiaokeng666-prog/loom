@@ -76,7 +76,9 @@ fn status(id: &str, state: &str) -> Value {
         },
         "cancel_requested": state == "cancelled",
         "created_at": "2030-01-01T00:00:00Z",
-        "updated_at": "2030-01-01T00:01:00Z"
+        "updated_at": "2030-01-01T00:01:00Z",
+        "media": null,
+        "next_attempt_at": null
     })
 }
 
@@ -87,7 +89,8 @@ fn missing(id: &str) -> Value {
         "attempts": 0, "error_code": "", "error_message": "", "format": "",
         "coverage": null, "warnings": [], "chunks": 0, "revision": 0,
         "expected_revision": null, "filename": "", "retrieval": "",
-        "cancel_requested": false, "created_at": null, "updated_at": null
+        "cancel_requested": false, "created_at": null, "updated_at": null,
+        "media": null, "next_attempt_at": null
     })
 }
 
@@ -265,6 +268,9 @@ fn configured_content() -> FileIngestOptions {
             ("nested".into(), json!({"null": null, "array": [1, true]})),
             ("private_marker".into(), json!("do-not-display")),
         ]))
+        .source_link("https://example.com/rfc.pdf")
+        .source_modified_at("2030-01-01T09:00:00+00:00")
+        .source_class("imported")
         .expected_revision(6)
         .allow_partial(true)
         .options(
@@ -290,6 +296,9 @@ fn assert_defaults(request: &Request, source_uri: &str, title: &str) {
     for key in ["format", "encoding", "sql_dialect"] {
         assert_eq!(options.get(key).cloned().unwrap_or(json!("")), "");
     }
+    for key in ["source_link", "source_modified_at", "source_class"] {
+        assert!(request.body.get(key).is_none(), "{key}");
+    }
 }
 
 fn assert_configured(request: &Request, source_uri: &str, title: &str) {
@@ -303,6 +312,12 @@ fn assert_configured(request: &Request, source_uri: &str, title: &str) {
         request.body["metadata"],
         json!({"nested": {"null": null, "array": [1, true]}, "private_marker": "do-not-display"})
     );
+    assert_eq!(request.body["source_link"], "https://example.com/rfc.pdf");
+    assert_eq!(
+        request.body["source_modified_at"],
+        "2030-01-01T09:00:00+00:00"
+    );
+    assert_eq!(request.body["source_class"], "imported");
     assert_eq!(request.body["expected_revision"], 6);
     assert_eq!(request.body["allow_partial"], true);
     assert_eq!(

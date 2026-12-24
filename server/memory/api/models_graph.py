@@ -6,21 +6,29 @@ dedup_list, dedup_resolve, related, lineage, link, assign_category.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, model_serializer
 
+from server.core.content_tag import CONTENT
+from server.core.read_envelope import AudienceEcho, AudienceInput
 from server.memory.api.models_common import MemoryType, _Identity
-from server.operations.base import MCP_HIDDEN
+from server.memory.api.models_identity import IdentityEntry, OmitsEmptyIdentity
+from server.memory.api.models_kinds import StatusSet
+from server.memory.api.models_trust import DecisionTrustOptional
+from server.memory.api.models_upstream import NotLive, SettledNote
+from server.operations.arguments import PerItemInput
+from server.operations.base import LEDGER_WITHHELD, MCP_HIDDEN
+from server.operations.reply_shape import ReplyResume
 
 
-class MemoryLineageInput(_Identity):
+class MemoryLineageInput(_Identity, ReplyResume, PerItemInput, AudienceInput):
     """Assemble the provenance chain for a SHARED memory.
 
     Walks back-pointers loom.shared → loom.audit_log (on promotion_event UUID)
     → loom.learnings_queue (best-effort match on memory_key + decided_at near
-    promoted_at). `scope='shared'` is the only supported value; private memories
-    carry their own source_trace and need no walk.
+    promoted_at). `scope='shared'` is the only supported value; the namespace's own
+    rows carry their own source_trace and need no walk.
     """
 
     # The shared memory to trace; a key with no live shared row is read from `loom.memory` tags.
@@ -49,7 +57,7 @@ class _LineageCandidate(BaseModel):
     candidate_id: str
     source_kind: str
     supporter_count: int
-    rationale: str
+    rationale: Annotated[str, CONTENT]
     decided_at: datetime
     decided_by: str
     match_confidence: Literal["exact", "inferred"]
@@ -66,7 +74,7 @@ class _LineageAuditEvent(BaseModel):
     request_id: str
 
 
-class MemoryLineageOutput(BaseModel):
+class MemoryLineageOutput(AudienceEcho):
     # False when the key has no live row in `loom.shared` or `loom.memory`.
     found: bool
     # The requested key, echoed.
@@ -79,7 +87,7 @@ class MemoryLineageOutput(BaseModel):
     # When it was promoted; for a memory-only row, the row's `created_at`.
     promoted_at: datetime | None = None
     # The promotion's rationale; for a memory-only import, `Imported via <source kind>`.
-    rationale: str = ""
+    rationale: Annotated[str, CONTENT] = ""
     # Direct source pointers when the row came from a conversation/document/import
     # resource rather than a shared-memory promotion.
     source_trace: str = ""
@@ -116,10 +124,19 @@ class _DedupDuplicate(BaseModel):
     created_at: datetime | None = None
 
 
+# The longest key `confirm_canonical_key` takes; bulk review offers no group whose original's
+# key is longer, as no call could confirm it.
+MAX_DEDUP_CONFIRM_KEY = 256  # not a setting: the wire bound of confirm_canonical_key
+
+
 class _DedupCluster(BaseModel):
     canonical_id: str
     canonical_key: str = ""
     canonical_agent: str = ""
+    # The original memory's first write, absent when the original is unavailable.
+    canonical_created_at: datetime | None = None
+    # Identifies the versions previewed. Empty when bulk review is unavailable.
+    bulk_revision: str = ""
     dup_count: int
     duplicates: list[_DedupDuplicate] = Field(default_factory=list)
 
@@ -155,7 +172,7 @@ class MemoryDedupResolveInput(BaseModel):
     # Which side stays live; see the class docstring for each value.
     decision: Literal["keep_canonical", "keep_duplicate", "keep_both"]
     # Must equal the canonical row's key, else 400 CONFIRM_CANONICAL_KEY_MISMATCH.
-    confirm_canonical_key: str = Field(..., min_length=1, max_length=256)
+    confirm_canonical_key: str = Field(..., min_length=1, max_length=MAX_DEDUP_CONFIRM_KEY)
     # Removed, as a key does not name one row: accepted, unused and named in `ignored_args`.
     canonical_key: str = Field(default="", json_schema_extra=MCP_HIDDEN)
     # Removed, as a key does not name one row: accepted, unused and named in `ignored_args`.
@@ -228,7 +245,7 @@ class MemoryDedupCollapseOutput(BaseModel):
     sample: list[_DedupCollapsePair] = Field(default_factory=list)
 
 
-class MemoryRelatedInput(_Identity):
+class MemoryRelatedInput(_Identity, ReplyResume, PerItemInput, AudienceInput):
     """Find memories sharing entities with the source memory.
 
     Entity-overlap recall for the indirect-connection case vector similarity
@@ -241,26 +258,35 @@ class MemoryRelatedInput(_Identity):
     memory_key: str
     # At most this many related memories (1–100), most shared entities first.
     top_k: int = Field(default=10, ge=1, le=100)
-    # Min overlapping entities to qualify. 1 = any shared entity.
+    # Min shared source entities to qualify (a cluster counts once). 1 = any shared entity.
     min_overlap: int = Field(default=1, ge=1, le=32)
 
 
-class _MemoryRelatedHit(BaseModel):
+class _MemoryRelatedHit(DecisionTrustOptional):
     memory_key: str
     memory_type: MemoryType
-    content_excerpt: str
+    content_excerpt: Annotated[str, CONTENT]
+    # The source entities the row shares, each counted once whichever name of its
+    # cluster in the namespace's identity the row holds.
     overlap_count: int
-    shared_entities: list[str]
+    # The stored names the row shares with the source entities' clusters.
+    shared_entities: Annotated[list[str], CONTENT]
 
 
-class MemoryRelatedOutput(BaseModel):
-    # Live memories sharing entities with the source (the source excluded), by overlap.
+class MemoryRelatedOutput(OmitsEmptyIdentity, AudienceEcho):
+    # Memories sharing entities with the source, by overlap, that a search serves by default
+    # for status and time: active or conflicted, and past neither expires_at nor valid_to.
+    # The source is left out, and so is a match whose listed version was gone before its
+    # excerpt was read: its key was written again, or erased, while the read ran.
     results: list[_MemoryRelatedHit]
     # The entities on the source row; empty when it is missing or has none.
-    source_entities: list[str]
+    source_entities: Annotated[list[str], CONTENT]
     # Reason code when results=[] for a precondition (not an empty result set):
     # "source_not_found" | "source_has_no_entities".
     reason: str = ""
+    # The source entities the namespace's identity widened to more stored names, or
+    # that a person hides (they share nothing); omitted otherwise.
+    identity: list[IdentityEntry] | None = None
 
 
 class MemoryLinkInput(BaseModel):
@@ -268,8 +294,18 @@ class MemoryLinkInput(BaseModel):
 
     Unlike co-occurrence-derived loom.entity_edges, this records a relationship
     the text never makes explicit. Symmetric reads — graph-mode search UNIONs
-    operator_edges with entity_edges. Pass tombstone=True to rescind a prior
+    operator_edges with entity_edges. Pass tombstone=True to rescind your prior
     link (row kept for audit; reads filter tombstoned_at IS NULL).
+
+    A key never links to itself: equal ends answer 422 SELF_LINK. Each author (the
+    calling token's subject) holds its own row of an edge, and the edge is served
+    while any author's row is live; a tombstone retracts only the caller's row.
+
+    A `depends_on` or `derived_from` edge is watched: when the memory at to_key
+    changes after the memory at from_key was written or confirmed, reads of the
+    from_key memory name the change. Writing such an edge again (a re-link or a
+    re-affirm), re-pointing it or removing it settles that note for every row at
+    from_key, and the answer lists what it settled in `notes_settled`.
     """
 
     org: str
@@ -280,27 +316,54 @@ class MemoryLinkInput(BaseModel):
     # The edge's object endpoint (a memory key or an entity string).
     to_key: str
     # Relation verb, canonicalized on write (memory/domain/edge_relations.py):
-    # supports, depends_on, caused, contradicts, refines, implements,
-    # validates, supersedes, blocks, fixes, derived_from, related_to. Other
-    # verbs pass through normalized; an EMPTY relation is stored as related_to
-    # and flagged on the output. Direction matters: from_key
-    # is the subject ("A supersedes B").
+    # supports, refutes, tests, depends_on, caused, influenced, contradicts,
+    # refines, implements, validates, supersedes, blocks, fixes, derived_from,
+    # precedes, related_to.
+    # `refutes` is evidence against to_key and opens no conflict; `contradicts`
+    # opens one. Other verbs pass through normalized (`from` is its own verb,
+    # not derived_from); an EMPTY relation is stored as related_to and flagged
+    # on the output.
+    # Direction matters: from_key is the subject ("A supersedes B", "A
+    # depends_on B"). Lineage nobody should watch is written as related_to
+    # with a label.
     relation: str = ""
     # Free-text label stored on the edge and returned by memory.provenance.
-    label: str = ""
+    label: Annotated[str, LEDGER_WITHHELD] = ""
     # Why this edge exists, in one human-readable sentence, and the concrete
     # observations that support it. Similarity is a discovery hint, not a
     # relationship: an edge should be explainable to the reader who finds it
     # in memory.provenance a month later.
-    explanation: str = Field(default="", max_length=2000)
+    explanation: Annotated[str, LEDGER_WITHHELD] = Field(default="", max_length=2000)
     # Up to 10 supporting observations; each is trimmed to 500 chars, blanks dropped.
-    evidence: list[str] = Field(default_factory=list, max_length=10)
+    evidence: Annotated[list[str], LEDGER_WITHHELD] = Field(default_factory=list, max_length=10)
     # Confidence that the RELATIONSHIP holds — not confidence in either memory.
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     # The run that asserted the edge (run.begin); joins the edge to its ledger.
     run_id: str = "-"
     weight: float = 1.0  # edge strength; higher = stronger preference at graph-mode rank time
-    tombstone: bool = False  # rescind a prior edge (writes a tombstone row)
+    # Rescind the caller's own row of the edge (writes a tombstone row); another
+    # author's row of it stays live (`other_authors`).
+    tombstone: bool = False
+    # Write the live depends_on or derived_from edge (from_key, to_key, relation) again
+    # with every stored field and its declaring author and a new write time, which
+    # settles its note. The call's label, explanation, evidence, confidence, weight and
+    # run_id are not read. 404 when no such live edge exists; not with tombstone.
+    reaffirm: bool = False
+    # With reaffirm: the key of the row that replaced the upstream, from an
+    # `upstream_changes` entry's `successor.key`. Writes the edge to it and removes the
+    # edge to to_key once no live row remains there and every replacement is rested on.
+    successor_key: str | None = None
+
+
+class KeptOldEdge(BaseModel):
+    """Why a re-point kept the edge to the old upstream key, re-affirmed."""
+
+    # live_rows_remain: another row at to_key is still live; other_successors: rows at
+    # to_key were replaced at other keys too.
+    reason: Literal["live_rows_remain", "other_successors"]
+    # The keys of the other replacements the edge does not rest on yet: send the same
+    # call with each as successor_key.
+    other_successors: list[str] = Field(default_factory=list)
 
 
 class MemoryLinkOutput(BaseModel):
@@ -320,6 +383,42 @@ class MemoryLinkOutput(BaseModel):
     # The caller passed no relation; the row was stored as `related_to`.
     # Rides the ledger as out_relation_defaulted.
     relation_defaulted: bool = False
+    # The edge written raises a note when the memory at to_key changes: a depends_on or
+    # derived_from edge, other than a run reflection's.
+    watches_upstream: bool = False
+    # Each upstream change this write cleared, with every row at from_key it cleared it
+    # on; empty when nothing was flagged. A read in the next few seconds may still show a
+    # note listed here: do not send the call again.
+    notes_settled: list[SettledNote] = Field(default_factory=list)
+    # Upstream keys an edge now points at that have memory history and no live row: rest
+    # on the successor_key instead, where there is one.
+    upstream_not_live: list[NotLive] = Field(default_factory=list)
+    # No memory has ever been written at to_key: check it for a typo. The edge raises
+    # nothing until the key is written, and its first write raises nothing.
+    upstream_unknown: bool = False
+    # The key a reaffirm with successor_key moved the edge to.
+    repointed_to: str | None = None
+    # A re-point kept the edge to to_key, re-affirmed; null otherwise.
+    kept_old_edge: KeptOldEdge | None = None
+    # The hypothesis rows whose status this link changed, each with the status it wrote;
+    # left out when none changed.
+    status_set: list[StatusSet] = Field(default_factory=list)
+    # True when the evidence edge was written but not every replica keeps hypothesis status
+    # yet; the next evidence write sets it. Left out when false.
+    status_deferred: bool = False
+    # On a tombstone, how many other authors' live rows still hold the edge, which stays
+    # served while any does; 0 on a link.
+    other_authors: int = 0
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_status(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # A link that writes no evidence edge answers with neither field.
+        data: dict[str, Any] = handler(self)
+        if not self.status_set:
+            data.pop("status_set", None)
+        if not self.status_deferred:
+            data.pop("status_deferred", None)
+        return data
 
 
 class MemoryAssignCategoryInput(BaseModel):

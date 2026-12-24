@@ -10,13 +10,16 @@ from typing import Any
 from server.code.store.index.base import CodeRepoBase
 
 
-def _candidate_sql() -> str:
+def _candidate_sql(k: int) -> str:
     from server.core.vectors.search_settings import vector_search_settings
 
-    # question_embedding carries the same codec as code_chunks.embedding; the settings
-    # fragment turns the scan codes-first. No key filter on purpose: a close entry under
-    # another key is reported as key_mismatch, not as a plain miss.
-    return """
+    # No key filter on purpose: a close entry under another key is reported as
+    # key_mismatch, not as a plain miss.
+    scan_settings = vector_search_settings(
+        limit=k, table="loom.code_answers", column="question_embedding"
+    )
+    return (
+        """
         SELECT org, namespace, question_id, question, embedding_model, answer,
                citations, cited_paths, cited_hashes, llm_model,
                retrieval_confidence, indexed_commit, cache_key, prompt_version,
@@ -31,7 +34,9 @@ def _candidate_sql() -> str:
           AND tombstoned_at IS NULL AND answer != '' AND entry_kind = 'answer'
         ORDER BY distance ASC
         LIMIT {k:UInt32}
-        """ + vector_search_settings(table="loom.code_answers", column="question_embedding")
+        """
+        + scan_settings
+    )
 
 
 class AnswersMixin(CodeRepoBase):
@@ -43,17 +48,18 @@ class AnswersMixin(CodeRepoBase):
         """The `k` live answer entries of (org, ns, model) nearest to `qvec`, nearest
         first, with their `distance` and `age_s`."""
         rows = await self._ch.query_all(
-            _candidate_sql(), {"org": org, "ns": ns, "model": model, "q": qvec, "k": k}
+            _candidate_sql(k), {"org": org, "ns": ns, "model": model, "q": qvec, "k": k}
         )
         return list(rows or [])
 
     async def negative_answer(
         self, org: str, ns: str, model: str, question_id: str
     ) -> dict[str, Any] | None:
-        """The live cached abstain under `question_id` (question, reason, commit, age)."""
+        """The live cached abstain under `question_id` (question, reason, commit, key,
+        age)."""
         row: dict[str, Any] | None = await self._ch.query_one(
             """
-            SELECT question, abstain_reason, indexed_commit,
+            SELECT question, abstain_reason, indexed_commit, cache_key,
                    dateDiff('second', created_at, now()) AS age_s
             FROM loom.code_answers FINAL
             WHERE org = {org:String} AND namespace = {ns:String}

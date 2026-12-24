@@ -11,10 +11,13 @@ import logging
 from datetime import datetime
 from typing import Any
 
+from server.core import label_scope, tenant_slots
+from server.core.tag_sql import TagFilter, tag_where
 from server.core.vectors.search_settings import vector_search_settings
-from server.memory.app.search_llm import expand_verb_synonyms
+from server.memory.domain.pack_rule import PackRule
 from server.memory.domain.search_parsing import _iso_date, expand_predicate_class
 from server.memory.domain.search_types import SearchHit
+from server.memory.domain.temporal_sql import GRAPH_HOLDER_SQL
 from server.observability import degradations
 
 log = logging.getLogger("server.memory.app.retrieval")
@@ -46,6 +49,31 @@ _GENERIC_CATEGORY_TOKENS: frozenset[str] = frozenset(
 )
 
 
+def _add_object_filter(
+    where: list[str],
+    params: dict[str, Any],
+    object_like: str | None,
+    expanded: list[str] | None,
+) -> None:
+    """Keep substring matching when expansion only adds spellings of the object."""
+    from server.memory.domain.graph_quality import entity_spellings
+
+    if expanded and len(expanded) > 1:
+        params["objects_expanded"] = expanded
+        own = set(entity_spellings(object_like)) if object_like else set()
+        if set(expanded) <= own:
+            where.append(
+                "(positionCaseInsensitive(object, {obj:String}) > 0"
+                " OR object IN {objects_expanded:Array(String)})"
+            )
+            params["obj"] = object_like
+        else:
+            where.append("object IN {objects_expanded:Array(String)}")
+    elif object_like:
+        where.append("positionCaseInsensitive(object, {obj:String}) > 0")
+        params["obj"] = object_like
+
+
 async def fetch_derived_aggregate(
     ch: Any,
     *,
@@ -60,13 +88,13 @@ async def fetch_derived_aggregate(
     object_canonical_expanded: list[str] | None = None,
     since: datetime | None = None,
     until: datetime | None = None,
-    expand_synonyms: bool = True,
+    verbs: list[str] | None = None,
     max_items: int = 200,
-    on_llm_call: Any = None,
     agent: str = "*",
     user_id: str | None = None,
     session_id: str | None = None,
     session_ids: list[str] | None = None,
+    rule: PackRule | None = None,
 ) -> dict[str, Any] | None:
     """Compute cross-session numeric/temporal aggregates over loom.derived_facts.
 
@@ -77,16 +105,19 @@ async def fetch_derived_aggregate(
         {count, sum, avg, first_at, last_at, span_days,
          items: [{object, numeric_value, unit, occurred_at}, ...]}
 
-    `predicate` is widened through `expand_verb_synonyms`. The match key is
+    `predicate` matches `verbs` (the caller's synonym set, which includes the
+    canonical verb), else its canonical verb alone; the canonical verb's
+    predicate class is always added. The match key is
     (org, namespace, subject, predicate, category); any of
     subject/predicate/category/object_like/date-window may be omitted.
 
-    `*_canonical_expanded` are the query mention run through
-    `lookup_canonical_entities` (self-canonical floor + namespace-local
-    aliases); when supplied they replace equality with a canonical `IN (...)`
-    so "bike" matches stored "bike gear". The object IN-list fires only when
-    the map contributed a REAL alias (len>1) — the self-form floor alone would
-    silently narrow the substring match to exact and drop multi-token objects.
+    `*_canonical_expanded` are the query mention's names as the search legs bind
+    them (`identity.search_names`: its canonical form first, then its cluster in the
+    namespace's identity); when supplied they replace equality with a canonical `IN (...)`
+    so "bike" matches stored "bike gear". The object IN-list replaces the
+    substring match only when the map contributed a REAL alias — the self-form
+    floor alone would silently narrow the substring match to exact and drop
+    multi-token objects, so the term's own spellings join the substring match.
 
     `agent` / `user_id` / `session_id` / `session_ids` bound the rows the way
     the fact leg's `_build_where` bounds its own: `*` / `-` read across
@@ -94,8 +125,15 @@ async def fetch_derived_aggregate(
     them, or the scalar counts and the items it returns span every user of
     the namespace.
 
+    An operand counts only while the memory at its key may hold facts
+    (`GRAPH_HOLDER_SQL`): a deleted, retired, expired, ended or `high` memory's
+    operands leave the scalars and the items, and a restored memory's return.
+    Nothing is written to loom.derived_facts for either. With a pack's `rule` that memory
+    must also be one the pack would serve.
+
     Returns None on empty match (reader falls back to the vector path); fail-
-    open on any error.
+    open on any error, the liveness test's included: a count that may include
+    deleted memories is never served.
     """
     from server.memory.domain.graph_quality import canonical_entity_text
     from server.memory.domain.search_text import canonicalize_verb
@@ -124,11 +162,8 @@ async def fetch_derived_aggregate(
         params["subject"] = canonical_entity_text(subject) or subject
     if predicate:
         verb = canonicalize_verb(predicate)
-        verbs = (
-            await expand_verb_synonyms(verb, on_llm_call=on_llm_call) if expand_synonyms else [verb]
-        )
         # Deterministic predicate-class floor under the LLM synonym set.
-        verb_set = {v for v in verbs if v} | expand_predicate_class(verb)
+        verb_set = {v for v in (verbs or [verb]) if v} | expand_predicate_class(verb)
         where.append("predicate IN {verbs:Array(String)}")
         params["verbs"] = sorted(verb_set)
     if category_canonical_expanded or category:
@@ -153,19 +188,20 @@ async def fetch_derived_aggregate(
             _cat_clauses.append("hasAny(splitByChar(' ', category), {cat_tokens:Array(String)})")
             params["cat_tokens"] = _cat_tokens
         where.append("(" + " OR ".join(_cat_clauses) + ")")
-    if object_canonical_expanded and len(object_canonical_expanded) > 1:
-        where.append("object IN {objects_expanded:Array(String)}")
-        params["objects_expanded"] = object_canonical_expanded
-    elif object_like:
-        where.append("positionCaseInsensitive(object, {obj:String}) > 0")
-        params["obj"] = object_like
+    _add_object_filter(where, params, object_like, object_canonical_expanded)
     if since is not None:
         where.append("occurred_at IS NOT NULL AND occurred_at >= {since:DateTime}")
         params["since"] = since
     if until is not None:
         where.append("occurred_at IS NOT NULL AND occurred_at <= {until:DateTime}")
         params["until"] = until
-    where_sql = " AND ".join(where)
+    matched_sql = " AND ".join(where)
+    live_sql = await _live_operands(org, namespace, params, matched_sql, rule)
+    where_sql = f"{matched_sql} AND {live_sql}"
+    # Skip indexes off: this is a primary-key read, and the n-gram index on
+    # loom.memory's `memory_key` would test every matched key against each of its
+    # granules.
+    settings_sql = " SETTINGS use_skip_indexes = 0"
 
     agg_sql = (
         "SELECT count() AS cnt, "
@@ -173,13 +209,13 @@ async def fetch_derived_aggregate(
         "avg(numeric_value) AS a, "
         "min(occurred_at) AS first_at, "
         "max(occurred_at) AS last_at "
-        "FROM loom.derived_facts WHERE " + where_sql
+        "FROM loom.derived_facts WHERE " + where_sql + settings_sql
     )
     items_sql = (
         "SELECT object, numeric_value, unit, occurred_at "
         "FROM loom.derived_facts WHERE " + where_sql + " "
         "ORDER BY occurred_at ASC, object "
-        f"LIMIT {int(max_items)}"
+        f"LIMIT {int(max_items)}" + settings_sql
     )
     try:
         agg_rows = await ch.query_all(agg_sql, params=params)
@@ -228,6 +264,30 @@ _TEMPORAL_DIFF_MIN_SIMILARITY = 0.35
 _TEMPORAL_DIFF_ANCHOR_MARGIN = 0.05
 
 
+async def _live_operands(
+    org: str,
+    namespace: str,
+    params: dict[str, Any],
+    matched: str,
+    rule: PackRule | None,
+) -> str:
+    """The liveness test of the operands `matched` selects: the memory at the operand's
+    key, judged at its newest version (FINAL) under the namespace condition the request
+    reads (`label_scope.where`), and with a pack's `rule` one the pack would serve. It
+    reads loom.memory at the matched operands' keys alone, which is a range of its sort
+    key, never the namespace."""
+    names = await label_scope.where(params, org=org, targets=[namespace])
+    served = f" AND {rule.sql(params)}" if rule is not None else ""
+    return (
+        "(agent, user_id, session_id, memory_key) IN ("
+        "SELECT agent, user_id, session_id, memory_key FROM loom.memory FINAL "
+        f"WHERE org = {{org:String}} AND {names} "
+        "AND (agent, user_id, session_id, memory_key) IN ("
+        f"SELECT agent, user_id, session_id, memory_key FROM loom.derived_facts WHERE {matched}) "
+        f"AND {GRAPH_HOLDER_SQL}{served})"
+    )
+
+
 async def _resolve_operand_event_date(
     ch: Any,
     *,
@@ -239,6 +299,7 @@ async def _resolve_operand_event_date(
     embedding_model: str,
     min_similarity: float = _TEMPORAL_DIFF_MIN_SIMILARITY,
     run_id: str = "",
+    tag_filter: TagFilter | None = None,
 ) -> dict[str, Any] | None:
     """Best dated fact for one operand probe, with its resolved EVENT date.
 
@@ -249,8 +310,19 @@ async def _resolve_operand_event_date(
     date precedence. Returns ``{event_date (date), similarity, excerpt}`` or
     ``None`` when nothing dated clears the similarity floor (fail-open).
     """
-    # Under a run, the date seed comes from the run's own facts.
+    params: dict[str, Any] = {
+        "q": operand_vec,
+        "org": org,
+        "agent": agent,
+        **({"run_id": run_id} if run_id else {}),
+        "uid": user_id or "-",
+        "model": embedding_model,
+    }
+    names = await label_scope.where(params, org=org, targets=[namespace])
+    # Under a run, the date seed comes from the run's own facts; under the search's hard
+    # tag filter, from the rows it keeps.
     run_sql = "AND run_id = {run_id:String}" if run_id else ""
+    tag_sql = f"AND {tag_where(tag_filter, params)}" if tag_filter is not None else ""
     sql = f"""
         SELECT toDate(coalesce(temporal_anchor, valid_at)) AS event_date,
                cosineDistance(embedding, {{q:Array(Float32)}}) AS distance,
@@ -259,7 +331,7 @@ async def _resolve_operand_event_date(
                temporal_anchor IS NOT NULL AS anchored
         FROM loom.memory_embeddings FINAL
         WHERE org = {{org:String}}
-          AND namespace = {{ns:String}}
+          AND {names}
           AND agent = {{agent:String}}
           AND user_id = {{uid:String}}
           AND embedding_model = {{model:String}}
@@ -273,23 +345,15 @@ async def _resolve_operand_event_date(
           AND (valid_to IS NULL OR valid_to > now())
           AND coalesce(temporal_anchor, valid_at) IS NOT NULL
           {run_sql}
+          {tag_sql}
         ORDER BY distance ASC
         LIMIT 3
-        {vector_search_settings(table="loom.memory_embeddings")}
+        {vector_search_settings(limit=3, table="loom.memory_embeddings")}
     """
     try:
-        rows = await ch.query_all(
-            sql,
-            params={
-                "q": operand_vec,
-                "org": org,
-                "ns": namespace,
-                "agent": agent,
-                **({"run_id": run_id} if run_id else {}),
-                "uid": user_id or "-",
-                "model": embedding_model,
-            },
-        )
+        # On the request's vector-scan slot; a refusal means no date answer, as any error.
+        with tenant_slots.vector_scan(org):
+            rows = await ch.query_all(sql, params=params)
     except Exception as e:  # noqa: BLE001 — a failed operand read means no date answer
         degradations.partial("memory.search", "temporal_diff_dropped", e)
         log.warning("_resolve_operand_event_date failed (fail-open): %s", e)
@@ -334,8 +398,7 @@ async def fetch_current_state_observation(
     query_vec: list[float],
     embedding_model: str,
     entity_filter: list[str],
-    as_of: Any = None,
-    as_of_basis: str = "valid_time",
+    tag_filter: TagFilter | None = None,
 ) -> list[SearchHit]:
     """The LATEST-dated value of one single-valued attribute.
 
@@ -349,13 +412,21 @@ async def fetch_current_state_observation(
     Fail-open ``[]`` on any error or when no dated, entity-matching row exists.
     The caller gates this on ``parsed_intent.stated_value_update``; an empty
     ``entity_filter`` also yields ``[]`` (no entity to scope the attribute).
+    ``tag_filter`` is the search's hard tag filter: the value comes from a row it keeps.
     """
     ents = [e for e in (entity_filter or []) if e]
     if not ents:
         return []
+    params: dict[str, Any] = {
+        "q": query_vec,
+        "org": org,
+        "uid": user_id or "-",
+        "model": embedding_model,
+        "ents": ents,
+    }
     where = [
         "org = {org:String}",
-        "namespace = {ns:String}",
+        await label_scope.where(params, org=org, targets=[namespace]),
         "user_id = {uid:String}",
         "embedding_model = {model:String}",
         "embedding_dim > 0",
@@ -369,28 +440,11 @@ async def fetch_current_state_observation(
         "coalesce(temporal_anchor, valid_at) IS NOT NULL",
         "hasAny(entities, {ents:Array(String)})",
     ]
-    params: dict[str, Any] = {
-        "q": query_vec,
-        "org": org,
-        "ns": namespace,
-        "uid": user_id or "-",
-        "model": embedding_model,
-        "ents": ents,
-    }
     if agent and agent not in ("*", "-"):
         where.append("agent = {agent:String}")
         params["agent"] = agent
-    # As-of replay: restrict the window's candidates so the "current" state is
-    # the latest one KNOWN/TRUE by the anchor, not the newest overall — else a
-    # point-in-time query reports a future state. Valid-time cuts on the same
-    # event axis the window orders by; knowledge-time cuts on the write time.
-    if as_of is not None:
-        # same two axes, in the same order, as every other leg
-        # (server/temporal_sql)
-        params["as_of"] = as_of
-        from server.memory.domain.temporal_sql import as_of_predicate
-
-        where.append(as_of_predicate(as_of_basis))
+    if tag_filter is not None:
+        where.append(tag_where(tag_filter, params))
     where_sql = " AND ".join(where)
     sql = f"""
         SELECT memory_key, content_excerpt, event_date, distance FROM (
@@ -411,10 +465,12 @@ async def fetch_current_state_observation(
         -- plane, so that trade stands.
         ORDER BY distance ASC
         LIMIT 1
-        {vector_search_settings(table="loom.memory_embeddings")}
+        {vector_search_settings(limit=1, table="loom.memory_embeddings")}
     """
     try:
-        rows = await ch.query_all(sql, params=params)
+        # On the request's vector-scan slot; a refusal fails the leg open, as any error.
+        with tenant_slots.vector_scan(org):
+            rows = await ch.query_all(sql, params=params)
     except Exception as e:  # noqa: BLE001 — the current-state leg is additive; fail open
         degradations.partial("memory.search", "current_state_leg_dropped", e)
         log.warning("fetch_current_state_observation failed (fail-open): %s", e)
@@ -457,6 +513,7 @@ async def fetch_temporal_diff(
     observation_date: str | None = None,
     to_observation: bool = False,
     run_id: str = "",
+    tag_filter: TagFilter | None = None,
 ) -> dict[str, Any] | None:
     """Deterministic interval between two event dates, computed server-side.
 
@@ -501,6 +558,7 @@ async def fetch_temporal_diff(
                 operand_vec=v,
                 embedding_model=embedding_model,
                 run_id=run_id,
+                tag_filter=tag_filter,
             )
             for v in operand_vecs
         ]

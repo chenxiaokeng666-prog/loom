@@ -84,7 +84,7 @@ def test_fetch_branches_sends_refspecs_on_stdin_without_prune(monkeypatch) -> No
         )
     )
     assert n == 2
-    assert _subcommand(seen["argv"]) == ("fetch", "--stdin", "https://github.com/o/r.git")
+    assert _subcommand(seen["argv"]) == ("fetch", "--stdin", "--", "https://github.com/o/r.git")
     assert "--prune" not in seen["argv"]
     assert seen["stdin"] == b"+refs/heads/25.8:refs/heads/25.8\n+refs/heads/26.3:refs/heads/26.3\n"
     assert "tok" not in " ".join(seen["argv"]) and "GIT_CONFIG_KEY_0" in seen["env"]
@@ -154,6 +154,7 @@ def _cfg(**kw: Any) -> Any:
         "namespace": "code-x",
         "label": "o/code-x",
         "repo": "O/R",
+        "source": "config",
         "git_remote": "r",
         "git_branch": "master",
         "github_token": "",
@@ -167,14 +168,14 @@ def _cfg(**kw: Any) -> Any:
 def test_extra_fetch_runs_once_per_mirror_per_pass_and_never_fails_the_pass(monkeypatch) -> None:
     calls: list[str] = []
 
-    async def _remote(git_dir, remote, *, token="", proxy_identity=""):
+    async def _remote(git_dir, remote, *, token="", proxy_identity="", by_path=False):
         calls.append("ls-remote")
         return gitrepo.parse_ls_remote_heads(LS_REMOTE)
 
     async def _local(git_dir):
         return {"master": SHA_A, "25.8": SHA_B}
 
-    async def _fetch(git_dir, remote, branches, *, token="", proxy_identity=""):
+    async def _fetch(git_dir, remote, branches, *, token="", proxy_identity="", by_path=False):
         calls.append(f"fetch:{','.join(branches)}")
         return len(branches)
 
@@ -199,7 +200,7 @@ def test_extra_fetch_runs_once_per_mirror_per_pass_and_never_fails_the_pass(monk
     )
     assert calls == ["ls-remote", "fetch:25.8-broken-test,26.3"] and res.errors == []
 
-    async def _boom(git_dir, remote, *, token="", proxy_identity=""):
+    async def _boom(git_dir, remote, *, token="", proxy_identity="", by_path=False):
         raise gitrepo.GitError("remote down")
 
     monkeypatch.setattr(gitrepo, "remote_branches", _boom)
@@ -226,7 +227,7 @@ def test_missing_merge_sweep_walks_the_ledger_and_wraps(monkeypatch) -> None:
     async def _missing(git_dir, shas):
         return [s for s in shas if s == SHA_B]
 
-    async def _fetch(git_dir, remote, shas, *, token="", proxy_identity=""):
+    async def _fetch(git_dir, remote, shas, *, token="", proxy_identity="", by_path=False):
         fetched.append(list(shas))
         return len(shas)
 
@@ -247,11 +248,17 @@ def test_missing_merge_sweep_walks_the_ledger_and_wraps(monkeypatch) -> None:
 # ------------------------------------------------------------------ the ledger column
 
 
-def test_github_row_carries_base_ref() -> None:
-    from server.clients.github import pr_base_ref
+def test_github_row_carries_base_and_head_refs() -> None:
+    from server.clients.github import pr_base_ref, pr_head_ref
 
     assert pr_base_ref({"base": {"ref": "backport/26.3/118740"}}) == "backport/26.3/118740"
     assert pr_base_ref({"base": None}) == "" and pr_base_ref({}) == ""
+    same = {"repo": {"id": 7}}  # the head branch is in the base repository
+    assert pr_head_ref({"head": {"ref": "feat/auth-tokens", **same}, "base": same}) == (
+        "feat/auth-tokens"
+    )
+    assert pr_head_ref({"head": {"ref": "x" * 300, **same}, "base": same}) == "x" * 200
+    assert pr_head_ref({"head": None}) == "" and pr_head_ref({}) == ""
 
 
 def test_pr_history_row_writes_target_branch_and_defaults_empty() -> None:
@@ -267,8 +274,9 @@ def test_pr_history_row_writes_target_branch_and_defaults_empty() -> None:
         files=["src/a.cpp"],
         merged_at=None,
         target_branch="26.3",
+        head_ref="feat/auth-tokens",
     )
-    assert row["target_branch"] == "26.3"
+    assert row["target_branch"] == "26.3" and row["head_ref"] == "feat/auth-tokens"
     plain = pr_history_row(
         org="o",
         namespace="n",
@@ -280,6 +288,7 @@ def test_pr_history_row_writes_target_branch_and_defaults_empty() -> None:
         merged_at=None,
     )
     assert plain["target_branch"] == "" and "target_branch" in cr.CODE_PR_COLS
+    assert plain["head_ref"] == "" and "head_ref" in cr.CODE_PR_COLS
 
 
 class _CH:

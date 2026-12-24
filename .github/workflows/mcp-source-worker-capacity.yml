@@ -158,7 +158,7 @@ jobs:
         id: python
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: false
@@ -177,12 +177,14 @@ jobs:
             -r "$RUNNER_TEMP/source-worker-locked.txt"
           uv pip install --python "$RUNNER_TEMP/source-worker/bin/python" --no-deps \
             "$RUNNER_TEMP/source-worker-wheel"/*.whl
-      - name: Configure the run's signer and paths
+      - name: Configure the run's signer, sealing root and paths
         run: |
           signer="$(openssl rand -hex 32)"
-          printf '::add-mask::%s\n' "$signer"
+          sealing="$(openssl rand -hex 32)"
+          printf '::add-mask::%s\n' "$signer" "$sealing"
           {
             printf 'LOOM_JWT_SECRET=%s\n' "$signer"
+            printf 'LOOM_SEALING_SECRET=%s\n' "$sealing"
             printf 'FIXTURE=%s\n' "$RUNNER_TEMP/capacity"
             printf 'LOOM_KNOWLEDGE_SOURCE_WORKER_ROUTES_FILE=%s\n' "$RUNNER_TEMP/capacity/loom/routes.json"
           } >> "$GITHUB_ENV"
@@ -194,7 +196,7 @@ jobs:
       - name: Start Postgres with a synchronous standby
         run: bash dev/ci_start_postgres.sh
       - name: Apply migrations
-        run: .venv/bin/python -m server.core.schema.migrate
+        run: .venv/bin/python -m server.cli migrate
       - name: Prepare the worker, its upstreams and the routes file
         run: |
           "$RUNNER_TEMP/source-worker/bin/python" -I bench/source_worker_copies_fixture.py prepare \

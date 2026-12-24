@@ -15,9 +15,14 @@ module ClickHouse
       CODE = "ADMINISTRATION_UNPROVISIONED"
     end
 
-    # `ADMISSION_CONTENDED`: HTTP 503. 503 — commits kept landing in this write's scope faster than it could re-check against them.
+    # `ADMISSION_CONTENDED`: HTTP 503. 503 — commits kept landing in this write's scope faster than it could re-check against them, or a hypothesis's status kept changing while `hypothesis.record` set it.
     class AdmissionContended < Error
       CODE = "ADMISSION_CONTENDED"
+    end
+
+    # `ALREADY_REDIRECTED`: Server code
+    class AlreadyRedirected < Error
+      CODE = "ALREADY_REDIRECTED"
     end
 
     # `AMBIGUOUS_KEY`: Server code
@@ -30,19 +35,39 @@ module ClickHouse
       CODE = "ANALYSIS_UNAVAILABLE"
     end
 
+    # `ANSWER_ALREADY_STARTED`: HTTP 409. An answer with this request's turn key is running (`detail.reason` `running`) or completed within the turn-key window (`completed`), on any replica; `detail.run_id` names that answer ('' when the…
+    class AnswerAlreadyStarted < Error
+      CODE = "ANSWER_ALREADY_STARTED"
+    end
+
+    # `ARCHIVE_KIND_UNSUPPORTED`: Server code
+    class ArchiveKindUnsupported < Error
+      CODE = "ARCHIVE_KIND_UNSUPPORTED"
+    end
+
+    # `ARCHIVE_TOO_LARGE`: Server code
+    class ArchiveTooLarge < Error
+      CODE = "ARCHIVE_TOO_LARGE"
+    end
+
     # `ASSISTANT_SELF_CALL`: HTTP 403. An assistant answer's own token, or a token delegated from one, asked the assistant: the assistant never calls itself (docs/architecture/assistant.md).
     class AssistantSelfCall < Error
       CODE = "ASSISTANT_SELF_CALL"
     end
 
-    # `ASSISTANT_UNAVAILABLE`: HTTP 503. The native assistant cannot answer: it is disabled, authentication is off, or its provider, model price or credentials are missing.
+    # `ASSISTANT_UNAVAILABLE`: HTTP 503. The native assistant cannot answer: it is disabled, lacks a provider, model, price or credentials, has a zero answer ceiling, or uses a route Loom refuses while the inference gateway is required.
     class AssistantUnavailable < Error
       CODE = "ASSISTANT_UNAVAILABLE"
     end
 
-    # `ASSISTANT_UPSTREAM_FAILED`: HTTP 503. The native assistant could not complete its answer: a model or tool failed, a citation was unverified, or an answer budget was exhausted.
+    # `ASSISTANT_UPSTREAM_FAILED`: HTTP 503. The native assistant could not complete its answer, with `detail.reason`: an answer bound ran out (`step_budget`, `tool_budget`, `cost_ceiling`, `token_budget`, `context_bound`, `output_bound`…
     class AssistantUpstreamFailed < Error
       CODE = "ASSISTANT_UPSTREAM_FAILED"
+    end
+
+    # `AS_OF_AMBIGUOUS`: HTTP 422. 422 — a read of the past names its record time twice: `known_as_of` with `as_of_basis="knowledge_time"`, or `version` with `known_as_of` or `as_of`.
+    class AsOfAmbiguous < Error
+      CODE = "AS_OF_AMBIGUOUS"
     end
 
     # `AUTH_INSUFFICIENT`: HTTP 403. A public 403 that remains catchable as ``PermissionError`` internally.
@@ -65,9 +90,14 @@ module ClickHouse
       CODE = "BACKEND_TIMEOUT"
     end
 
-    # `BACKEND_UNAVAILABLE`: HTTP 503. 503 — ClickHouse, the document bucket, a cell's tenancy read or placement, or the router's directory failed, or the git mirror an `at_commit` read needs is not ready yet or git did not answer.
+    # `BACKEND_UNAVAILABLE`: HTTP 503. 503 — ClickHouse, the document bucket, a cell's tenancy read or placement, the router's directory or git failed, an `at_commit` read's mirror is not ready, or a session-protection proof was not read.
     class BackendUnavailable < Error
       CODE = "BACKEND_UNAVAILABLE"
+    end
+
+    # `BAD_AUDIENCE`: Server code
+    class BadAudience < Error
+      CODE = "BAD_AUDIENCE"
     end
 
     # `BAD_BRANCH`: Server code
@@ -150,11 +180,6 @@ module ClickHouse
       CODE = "BAD_NAMESPACE"
     end
 
-    # `BAD_ORG`: Server code
-    class BadOrg < Error
-      CODE = "BAD_ORG"
-    end
-
     # `BAD_PATTERN`: Server code
     class BadPattern < Error
       CODE = "BAD_PATTERN"
@@ -178,6 +203,16 @@ module ClickHouse
     # `BAD_TIME`: Server code
     class BadTime < Error
       CODE = "BAD_TIME"
+    end
+
+    # `BATCH_CONFLICT`: Server code
+    class BatchConflict < Error
+      CODE = "BATCH_CONFLICT"
+    end
+
+    # `BATCH_NOT_STARTED`: Server code
+    class BatchNotStarted < Error
+      CODE = "BATCH_NOT_STARTED"
     end
 
     # `BLACKLISTED`: Server code
@@ -220,9 +255,19 @@ module ClickHouse
       CODE = "CATEGORY_NOT_FOUND"
     end
 
+    # `CELL_FULL`: HTTP 409. 409 — `org.create` found every cell it may place the new org on closed, not attached, or at its placement limit (`loom cell limit`); the message names each cell and why.
+    class CellFull < Error
+      CODE = "CELL_FULL"
+    end
+
     # `CELL_NOT_READY`: Server code
     class CellNotReady < Error
       CODE = "CELL_NOT_READY"
+    end
+
+    # `CHANGE_REQUEST_LIMIT`: HTTP 429. 429 — the namespace holds 200 changes that agents asked for and no person decided yet.
+    class ChangeRequestLimit < Error
+      CODE = "CHANGE_REQUEST_LIMIT"
     end
 
     # `CHAR_LIMIT_EXCEEDED`: Server code
@@ -230,9 +275,24 @@ module ClickHouse
       CODE = "CHAR_LIMIT_EXCEEDED"
     end
 
+    # `CHECKSUM_MISMATCH`: Server code
+    class ChecksumMismatch < Error
+      CODE = "CHECKSUM_MISMATCH"
+    end
+
+    # `CHECKS_REQUIRED`: HTTP 409. 409 — a write holds new served text under a memory key or a document address a required regression suite covers, and the suite holds no satisfied checks for that exact text at its current revision.
+    class ChecksRequired < Error
+      CODE = "CHECKS_REQUIRED"
+    end
+
     # `CLAIM_LOST`: HTTP 409. 409 — the turn a worker subject claimed on a document source is no longer its own: the turn ran past its bound, the source's registration was rewritten (changed, paused or removed), the claim is not…
     class ClaimLost < Error
       CODE = "CLAIM_LOST"
+    end
+
+    # `CLIENT_DISCONNECTED`: Server code
+    class ClientDisconnected < Error
+      CODE = "CLIENT_DISCONNECTED"
     end
 
     # `CODED_WIDTH_MISMATCH`: HTTP 503. 503 — a vector in the write is not the width its `Quantized` column was created at, so ClickHouse would refuse the insert.
@@ -315,6 +375,36 @@ module ClickHouse
       CODE = "CROSS_SITE_REQUEST"
     end
 
+    # `CURSOR_FILTERS_CHANGED`: HTTP 422. 422 — the `cursor` of a paged read (`knowledge.search`, `knowledge.catalog`, `code.agent_sessions`, `code.session_timeline`, `session.receipt`, `session.list`, `entity.history`) was made for another…
+    class CursorFiltersChanged < Error
+      CODE = "CURSOR_FILTERS_CHANGED"
+    end
+
+    # `CURSOR_INVALID`: HTTP 422. 422 — the `cursor` of a paged read cannot be read as one this op issued, such as a `next_cursor` of another op: start again without a cursor.
+    class CursorInvalid < Error
+      CODE = "CURSOR_INVALID"
+    end
+
+    # `CURSOR_NEEDS_ORDER_RECENT`: HTTP 422. 422 — a `knowledge.search` sends a `cursor` without `order: "recent"`: only a search ordered by date is paged.
+    class CursorNeedsOrderRecent < Error
+      CODE = "CURSOR_NEEDS_ORDER_RECENT"
+    end
+
+    # `CURSOR_ORDER_CHANGED`: HTTP 422. 422 — the `cursor` of a `knowledge.list` was issued for another order of the list: under the other `order`, or by a list by time and sent with `delimiter` to list a folder in path order.
+    class CursorOrderChanged < Error
+      CODE = "CURSOR_ORDER_CHANGED"
+    end
+
+    # `CURSOR_VERSION_UNKNOWN`: HTTP 422. 422 — the `cursor` of a paged read (`knowledge.search`, `knowledge.catalog`, `code.agent_sessions`, `code.session_timeline`, `session.receipt`, `session.list`, `entity.history`) was issued in a form…
+    class CursorVersionUnknown < Error
+      CODE = "CURSOR_VERSION_UNKNOWN"
+    end
+
+    # `DATE_RANGE_EMPTY`: HTTP 422. 422 — a read names `until` earlier than `since`, a date range that holds no document or memory row: swap the two bounds.
+    class DateRangeEmpty < Error
+      CODE = "DATE_RANGE_EMPTY"
+    end
+
     # `DEDUP_PAIR_NOT_FOUND`: Server code
     class DedupPairNotFound < Error
       CODE = "DEDUP_PAIR_NOT_FOUND"
@@ -340,14 +430,59 @@ module ClickHouse
       CODE = "DEFINITION_PROMOTION_REFUSED"
     end
 
+    # `DEPENDS_ON_NOT_LINKED`: HTTP 500. 500, or the failed write's own server status (503 when ClickHouse did not answer or timed out) — a record op (`decision.record`, `requirement.record`, `hypothesis.record`, `experiment.record`)…
+    class DependsOnNotLinked < Error
+      CODE = "DEPENDS_ON_NOT_LINKED"
+    end
+
+    # `DESTINATION_NOT_WRITTEN`: Server code
+    class DestinationNotWritten < Error
+      CODE = "DESTINATION_NOT_WRITTEN"
+    end
+
+    # `DIRECTORY_RECONCILING`: HTTP 409. 409 — the cell an org is placed on has not read the router's org directory to its end since its last control claim or a directory restore, so the directory writes no row of its orgs yet; the message…
+    class DirectoryReconciling < Error
+      CODE = "DIRECTORY_RECONCILING"
+    end
+
+    # `DOCUMENTS_PLACED`: Server code
+    class DocumentsPlaced < Error
+      CODE = "DOCUMENTS_PLACED"
+    end
+
+    # `DOMAIN_CLAIMED`: HTTP 409. 409 — another org verified this mail domain (docs/architecture/cells.md, "Platform sign-in"): one org holds a domain.
+    class DomainClaimed < Error
+      CODE = "DOMAIN_CLAIMED"
+    end
+
+    # `DRAFT_LIMIT`: HTTP 409. 409 — an agent's text write under Agent drafts, or a one-path `code.draft_doc` call by anyone under any review policy (a tree's answers `stopped`), that would hold one draft too many: 20 waiting…
+    class DraftLimit < Error
+      CODE = "DRAFT_LIMIT"
+    end
+
+    # `DRAFT_OUTDATED`: HTTP 409. 409 — a person's publish of a document draft that a newer revision overtook, or whose document was deleted, after the draft was made.
+    class DraftOutdated < Error
+      CODE = "DRAFT_OUTDATED"
+    end
+
     # `DUPLICATE_FIELD`: Server code
     class DuplicateField < Error
       CODE = "DUPLICATE_FIELD"
     end
 
+    # `EGRESS_REFUSED`: HTTP 503. 503 — an outbound call named a host the outbound host allowlist does not list while `outbound_hosts_mode` is `enforce`; the message names the host, and nothing was sent to it.
+    class EgressRefused < Error
+      CODE = "EGRESS_REFUSED"
+    end
+
     # `EMAIL_IN_USE`: Server code
     class EmailInUse < Error
       CODE = "EMAIL_IN_USE"
+    end
+
+    # `EMBEDDING_KEY_CONFLICT`: Server code
+    class EmbeddingKeyConflict < Error
+      CODE = "EMBEDDING_KEY_CONFLICT"
     end
 
     # `EMBED_TIMEOUT`: HTTP 503. 503 — the query embedding did not answer within `memory_search_embed_bound_s` on any attempt.
@@ -400,7 +535,17 @@ module ClickHouse
       CODE = "GATEWAY_REQUIRED"
     end
 
-    # `GRANT_BUSY`: HTTP 503. 503 — another change to the same grant held it past the wait.
+    # `GLOSSARY_NEEDS_LEXICAL`: HTTP 422. 422 — a `knowledge.search` sends `glossary` with `search_mode: "semantic"`: send `"hybrid"` or `"lexical"`, or leave `glossary` out.
+    class GlossaryNeedsLexical < Error
+      CODE = "GLOSSARY_NEEDS_LEXICAL"
+    end
+
+    # `GLOSSARY_ORDER_RECENT`: HTTP 422. 422 — a `knowledge.search` sends `glossary` with `order: "recent"`: send `order: "relevance"`, or leave `glossary` out.
+    class GlossaryOrderRecent < Error
+      CODE = "GLOSSARY_ORDER_RECENT"
+    end
+
+    # `GRANT_BUSY`: HTTP 503. 503 — the call lost a race on a grant, account, bot or tracker source: another change held it past the wait, changed it after the call read it, or moved the bot to another org; send it again.
     class GrantBusy < Error
       CODE = "GRANT_BUSY"
     end
@@ -420,12 +565,17 @@ module ClickHouse
       CODE = "HIGH_SENSITIVITY_PROMOTION_REFUSED"
     end
 
+    # `HOLDS_UNREADABLE`: HTTP 503. 503 — the namespace's legal holds could not be read, so every document of it is held: nothing was changed, unless a move met it for one document, under its claims or when the erasures waiting on it…
+    class HoldsUnreadable < Error
+      CODE = "HOLDS_UNREADABLE"
+    end
+
     # `HOST_REFUSED`: Server code
     class HostRefused < Error
       CODE = "HOST_REFUSED"
     end
 
-    # `IDEMPOTENT_CONFLICT`: Server code
+    # `IDEMPOTENT_CONFLICT`: HTTP 409. 409 — the idempotency key was sent before with another body: the write it keyed is already recorded.
     class IdempotentConflict < Error
       CODE = "IDEMPOTENT_CONFLICT"
     end
@@ -440,9 +590,39 @@ module ClickHouse
       CODE = "IDEMPOTENT_TAKEN_OVER"
     end
 
-    # `IDENTITY_INCOMPLETE`: HTTP 400. A scoped token was presented without org+namespace in the request body.
+    # `IDENTITY_INCOMPLETE`: HTTP 400. A scoped token named no org+namespace, a call with no token named a namespace but no org on a server that is not single-user, or an MCP code read named no namespace and cannot read the default.
     class IdentityIncomplete < Error
       CODE = "IDENTITY_INCOMPLETE"
+    end
+
+    # `IDENTITY_INDEX_OFF`: Server code
+    class IdentityIndexOff < Error
+      CODE = "IDENTITY_INDEX_OFF"
+    end
+
+    # `IMPORT_IN_PROGRESS`: HTTP 409. 409 — the document source already has an archive import job previewing, queued, running, cancelling, waiting to undo or undoing (`job_id`, `state`).
+    class ImportInProgress < Error
+      CODE = "IMPORT_IN_PROGRESS"
+    end
+
+    # `INBOX_OWNED_ELSEWHERE`: Server code
+    class InboxOwnedElsewhere < Error
+      CODE = "INBOX_OWNED_ELSEWHERE"
+    end
+
+    # `INDEXED_ELSEWHERE`: Server code
+    class IndexedElsewhere < Error
+      CODE = "INDEXED_ELSEWHERE"
+    end
+
+    # `INDEXED_HERE`: Server code
+    class IndexedHere < Error
+      CODE = "INDEXED_HERE"
+    end
+
+    # `INDEXER_MISMATCH`: Server code
+    class IndexerMismatch < Error
+      CODE = "INDEXER_MISMATCH"
     end
 
     # `INTEGRATION_NOT_CONFIGURED`: Server code
@@ -460,6 +640,11 @@ module ClickHouse
       CODE = "INVALID_AGG"
     end
 
+    # `INVALID_COLLECTION`: Server code
+    class InvalidCollection < Error
+      CODE = "INVALID_COLLECTION"
+    end
+
     # `INVALID_EMAIL`: Server code
     class InvalidEmail < Error
       CODE = "INVALID_EMAIL"
@@ -475,6 +660,11 @@ module ClickHouse
       CODE = "INVALID_IDENTIFIER"
     end
 
+    # `INVALID_LINK_RULES`: Server code
+    class InvalidLinkRules < Error
+      CODE = "INVALID_LINK_RULES"
+    end
+
     # `INVALID_SCOPE`: Server code
     class InvalidScope < Error
       CODE = "INVALID_SCOPE"
@@ -485,14 +675,59 @@ module ClickHouse
       CODE = "KEY_HOLDS_FACT"
     end
 
-    # `LOCKED`: Server code
+    # `KEY_IN_USE`: HTTP 409. 409 — a `memory.set` or `memory.pin` with `private: true` names a key that the person's own namespace already holds for something else: a memory of their own, or a private note about another team.
+    class KeyInUse < Error
+      CODE = "KEY_IN_USE"
+    end
+
+    # `KEY_TAKEN`: HTTP 409. 409 — `memory.move_to_team` moved nothing: the team holds another text under the key, or the same text for another repository, session, branch or person, or in a row no read serves.
+    class KeyTaken < Error
+      CODE = "KEY_TAKEN"
+    end
+
+    # `KNOWN_AS_OF_IN_FUTURE`: HTTP 422. 422 — a read of the past names a record time later than now by more than the clock tolerance; the message names the field.
+    class KnownAsOfInFuture < Error
+      CODE = "KNOWN_AS_OF_IN_FUTURE"
+    end
+
+    # `LEGAL_HOLD`: HTTP 423. 423 — a legal hold preserves a document the call would delete, move or strip of its source:* tags (knowledge.delete, knowledge.bulk_delete, knowledge.move, knowledge.source.exclude…
+    class LegalHold < Error
+      CODE = "LEGAL_HOLD"
+    end
+
+    # `LIVE_CARD_LOCKED`: Server code
+    class LiveCardLocked < Error
+      CODE = "LIVE_CARD_LOCKED"
+    end
+
+    # `LLM_DISABLED`: HTTP 409. 409 — the op needs a server-side LLM, which `LOOM_LLM_PROVIDER=none` turns off.
+    class LlmDisabled < Error
+      CODE = "LLM_DISABLED"
+    end
+
+    # `LOCKED`: HTTP 423. 423 — nothing was stored because what the call changes is locked: a memory under a lock (only its user unlocks it), a document mirrored from a repository file (edit that file and commit), or a…
     class Locked < Error
       CODE = "LOCKED"
+    end
+
+    # `MAIL_UNAVAILABLE`: Server code
+    class MailUnavailable < Error
+      CODE = "MAIL_UNAVAILABLE"
     end
 
     # `MAPPING_FAILED`: Server code
     class MappingFailed < Error
       CODE = "MAPPING_FAILED"
+    end
+
+    # `MEMORY_MOVED`: HTTP 409. 409 — the memory changed after the person read the card they decide on (`memory.change_request_decide`).
+    class MemoryMoved < Error
+      CODE = "MEMORY_MOVED"
+    end
+
+    # `MIRROR_BEHIND`: HTTP 503. 503 — a security mirror in ClickHouse does not yet hold every change its Postgres head committed for an org the read covers, so the read could admit what the change took away.
+    class MirrorBehind < Error
+      CODE = "MIRROR_BEHIND"
     end
 
     # `MISDIRECTED_REQUEST`: Server code
@@ -540,9 +775,24 @@ module ClickHouse
       CODE = "MODEL_CHANGE_IN_PROGRESS"
     end
 
+    # `MODEL_ENDPOINT_INSECURE`: HTTP 503. 503 — a model call for a restricted scope named a plain-HTTP or keyless endpoint whose host is neither loopback nor listed with a reason in `model_endpoint_insecure_allowed`; nothing was sent.
+    class ModelEndpointInsecure < Error
+      CODE = "MODEL_ENDPOINT_INSECURE"
+    end
+
     # `MODEL_VALIDATION_FAILED`: Server code
     class ModelValidationFailed < Error
       CODE = "MODEL_VALIDATION_FAILED"
+    end
+
+    # `MODES_CONFLICT`: Server code
+    class ModesConflict < Error
+      CODE = "MODES_CONFLICT"
+    end
+
+    # `MODE_REQUIRED`: Server code
+    class ModeRequired < Error
+      CODE = "MODE_REQUIRED"
     end
 
     # `NAMESPACE_CLAIMED`: Server code
@@ -570,7 +820,7 @@ module ClickHouse
       CODE = "NAMESPACE_NOT_ACCESSIBLE"
     end
 
-    # `NAMESPACE_NOT_FOUND`: Server code
+    # `NAMESPACE_NOT_FOUND`: HTTP 404. 404 — the namespace is not one the caller may name here: a missing one, or one an org-wide read hides from it, answered alike, with no reason.
     class NamespaceNotFound < Error
       CODE = "NAMESPACE_NOT_FOUND"
     end
@@ -578,6 +828,21 @@ module ClickHouse
     # `NAMESPACE_TAKEN`: Server code
     class NamespaceTaken < Error
       CODE = "NAMESPACE_TAKEN"
+    end
+
+    # `NOTHING_TO_SET`: Server code
+    class NothingToSet < Error
+      CODE = "NOTHING_TO_SET"
+    end
+
+    # `NOT_A_NAMESPACE`: Server code
+    class NotANamespace < Error
+      CODE = "NOT_A_NAMESPACE"
+    end
+
+    # `NOT_A_QUESTION_INBOX`: HTTP 422. 422 — `question.ask`'s `to` names an inbox (`inbox`) whose name does not start with `questions-`.
+    class NotAQuestionInbox < Error
+      CODE = "NOT_A_QUESTION_INBOX"
     end
 
     # `NOT_A_REPO`: Server code
@@ -595,9 +860,24 @@ module ClickHouse
       CODE = "NOT_A_TRACKER_NAMESPACE"
     end
 
+    # `NOT_A_WORKSTREAM`: Server code
+    class NotAWorkstream < Error
+      CODE = "NOT_A_WORKSTREAM"
+    end
+
     # `NOT_FOUND`: Server code
     class NotFound < Error
       CODE = "NOT_FOUND"
+    end
+
+    # `NOT_IN_LEDGER`: Server code
+    class NotInLedger < Error
+      CODE = "NOT_IN_LEDGER"
+    end
+
+    # `NOT_PROTECTED`: HTTP 409. 409 — `memory.suggest_change` on a memory that is neither pinned nor protected: an agent changes it itself.
+    class NotProtected < Error
+      CODE = "NOT_PROTECTED"
     end
 
     # `NO_CELL`: Server code
@@ -615,7 +895,7 @@ module ClickHouse
       CODE = "NO_OPERATOR_CREDENTIAL"
     end
 
-    # `NO_ROOT_SECRET`: Server code
+    # `NO_ROOT_SECRET`: HTTP 422. 422 — this deployment has no sealing root (`LOOM_SEALING_SECRET` or `LOOM_SEALING_KMS_KEY`), so a write that seals a value, such as a credential, stored nothing.
     class NoRootSecret < Error
       CODE = "NO_ROOT_SECRET"
     end
@@ -630,9 +910,29 @@ module ClickHouse
       CODE = "NO_SUCH_CELL"
     end
 
+    # `ONE_REPO_REQUIRED`: HTTP 422. 422 — `run.active` was sent `pr_number` with no entry in `repos`, or with several: name exactly the one repository the pull request belongs to.
+    class OneRepoRequired < Error
+      CODE = "ONE_REPO_REQUIRED"
+    end
+
     # `OP_NOT_ON_MCP`: Server code
     class OpNotOnMcp < Error
       CODE = "OP_NOT_ON_MCP"
+    end
+
+    # `ORDER_RECENT_NEEDS_A_WORD`: HTTP 422. 422 — a search ordered by date (`knowledge.search` with `order: "recent"`, or a `search.query` whose query holds no word) names no word, no `contains` and no filter that says which documents to list.
+    class OrderRecentNeedsAWord < Error
+      CODE = "ORDER_RECENT_NEEDS_A_WORD"
+    end
+
+    # `ORG_DELETE_GRACE`: HTTP 409. 409 — `org.delete` names an org suspended less than `LOOM_ORG_DELETE_GRACE_DAYS` ago, with no `immediate` (docs/architecture/cells.md, "Deleting an org").
+    class OrgDeleteGrace < Error
+      CODE = "ORG_DELETE_GRACE"
+    end
+
+    # `ORG_EXISTS`: HTTP 409. 409 — `org.create` names an org the org directory holds from another create request, an org placed before the directory registered it, or another spelling of a placed org's name; with no router, a…
+    class OrgExists < Error
+      CODE = "ORG_EXISTS"
     end
 
     # `ORG_MISMATCH`: Server code
@@ -640,24 +940,84 @@ module ClickHouse
       CODE = "ORG_MISMATCH"
     end
 
+    # `ORG_NAME_RETIRED`: HTTP 409. 409 — `org.create`, a sign-up or an import names an org that was deleted or is being deleted: a deleted org's name is never used again (docs/architecture/cells.md, "Deleting an org").
+    class OrgNameRetired < Error
+      CODE = "ORG_NAME_RETIRED"
+    end
+
+    # `ORG_NOT_FOUND`: HTTP 404. 404 — the org a call acts in has no row in this cell's org registry, which is required here (docs/architecture/cells.md, "The org registry").
+    class OrgNotFound < Error
+      CODE = "ORG_NOT_FOUND"
+    end
+
+    # `ORG_NOT_PLACED`: Server code
+    class OrgNotPlaced < Error
+      CODE = "ORG_NOT_PLACED"
+    end
+
+    # `ORG_NOT_SUSPENDED`: HTTP 409. 409 — `org.delete` names an org that is not suspended: a platform admin suspends an org with org.update before deleting it (docs/architecture/cells.md, "Deleting an org").
+    class OrgNotSuspended < Error
+      CODE = "ORG_NOT_SUSPENDED"
+    end
+
+    # `ORG_REGISTRY_REQUIRED`: HTTP 409. 409 — `org.delete` on a first cell whose org registry is not required yet: a deleted org has no live row, and only a required registry refuses an org with none (docs/architecture/cells.md, "The org…
+    class OrgRegistryRequired < Error
+      CODE = "ORG_REGISTRY_REQUIRED"
+    end
+
+    # `ORG_REGISTRY_UNAVAILABLE`: HTTP 503. 503 — the org ops need the router's org directory, which the first cell of a router serves (`LOOM_CELL` set, under the Postgres authority), an org's own cell for its `remove_org_admin`, and…
+    class OrgRegistryUnavailable < Error
+      CODE = "ORG_REGISTRY_UNAVAILABLE"
+    end
+
+    # `ORG_SIGNUP_DISABLED`: Server code
+    class OrgSignupDisabled < Error
+      CODE = "ORG_SIGNUP_DISABLED"
+    end
+
+    # `ORG_SIGNUP_NEEDS_QUOTA`: Server code
+    class OrgSignupNeedsQuota < Error
+      CODE = "ORG_SIGNUP_NEEDS_QUOTA"
+    end
+
+    # `ORG_SUSPENDED`: HTTP 403. 403 — the org a call acts in is not active in this cell's org registry, or with no router in the deployment's own org directory: suspended, or in a state this build does not know…
+    class OrgSuspended < Error
+      CODE = "ORG_SUSPENDED"
+    end
+
     # `ORG_TOO_LONG`: Server code
     class OrgTooLong < Error
       CODE = "ORG_TOO_LONG"
     end
 
-    # `OVERLOADED`: HTTP 503. 503 — too busy, retry: a namespace's document-source lease, definition-promotion or credit-retraction claim, the ClickHouse pool or its streams, ClickHouse's shared memory, the document bucket's…
+    # `OVERLOADED`: HTTP 503. 503 — too busy, retry: a namespace's document-source lease, definition-promotion or credit-retraction claim, the ClickHouse pool or its streams, ClickHouse's shared memory, the process's Postgres…
     class Overloaded < Error
       CODE = "OVERLOADED"
     end
 
-    # `OVERRIDE_NOT_STORED`: HTTP 409. 409 — ClickHouse refused to store the override (a read-only user, for example), so no process changed; the server log has the reason.
+    # `OVERRIDE_NOT_STORED`: HTTP 409. 409 — the store refused the override (a read-only user, for example), so no process changed; the server log has the reason.
     class OverrideNotStored < Error
       CODE = "OVERRIDE_NOT_STORED"
+    end
+
+    # `OWNER_CLAIM_SPENT`: HTTP 409. 409 — an org's owner claim was redeemed, expired or reissued before this redeem spent it (docs/architecture/cells.md, "Owner claims").
+    class OwnerClaimSpent < Error
+      CODE = "OWNER_CLAIM_SPENT"
     end
 
     # `PASSWORD_LOGIN_SSO`: Server code
     class PasswordLoginSso < Error
       CODE = "PASSWORD_LOGIN_SSO"
+    end
+
+    # `PAST_TIME_UNSUPPORTED`: HTTP 422. 422 — a time field (`known_as_of`, `as_of`, `as_of_basis`) the op cannot honour, or one sent with an argument only today's state answers (`lines` or `chars` on a passages answer of `knowledge.get`).
+    class PastTimeUnsupported < Error
+      CODE = "PAST_TIME_UNSUPPORTED"
+    end
+
+    # `PAYLOAD_TOO_LARGE`: HTTP 413. 413 — the request body needs more memory than this server process admits for one body (`limit_bytes`: its body pool less the tenant reserve); no retry would admit it.
+    class PayloadTooLarge < Error
+      CODE = "PAYLOAD_TOO_LARGE"
     end
 
     # `PERSONAL_NAMESPACE`: Server code
@@ -685,9 +1045,14 @@ module ClickHouse
       CODE = "POSTGRES_UNAVAILABLE"
     end
 
-    # `PRECONDITION_FAILED`: HTTP 409. 409 — `if_match_sha256` mismatch, a stale `approved_sha256`, an erasure that landed while a `namespace.restore` ran, or a copy rule saved with another source or past the 100 its namespace holds.
+    # `PRECONDITION_FAILED`: HTTP 409. 409 — `if_match_sha256` mismatch, a stale `approved_sha256`, an erasure during a `namespace.restore`, or a copy rule refused for its source, its ceiling of 100 or its schedule's revision.
     class PreconditionFailed < Error
       CODE = "PRECONDITION_FAILED"
+    end
+
+    # `PRIVATE_UNAVAILABLE`: HTTP 403. 403 — a `memory.set` or `memory.pin` with `private: true` was not saved, in the person's own namespace or anywhere else.
+    class PrivateUnavailable < Error
+      CODE = "PRIVATE_UNAVAILABLE"
     end
 
     # `PROBE_BUSY`: Server code
@@ -710,12 +1075,47 @@ module ClickHouse
       CODE = "PROJECTION_BEHIND"
     end
 
+    # `PROVIDER_REFUSED`: HTTP 503. 503 — a model or embedding provider refused the call as configured: 401 or 403 for the deployment's credentials, 404 for a model it does not serve.
+    class ProviderRefused < Error
+      CODE = "PROVIDER_REFUSED"
+    end
+
+    # `PROVIDER_UNAVAILABLE`: HTTP 503. 503 — a model or embedding provider did not answer after the client's own retries.
+    class ProviderUnavailable < Error
+      CODE = "PROVIDER_UNAVAILABLE"
+    end
+
     # `PUBLICATION_PENDING`: HTTP 503. 503: the write is committed and the delivery worker publishes its rows; it is not to be made again.
     class PublicationPending < Error
       CODE = "PUBLICATION_PENDING"
     end
 
-    # `RATE_LIMITED`: HTTP 429. 429 — the caller is over one of its admission limits (the org's in-flight requests); `retry_after_s` is the hint the SDK's retry layer honours.
+    # `QUESTION_ANSWERED`: HTTP 409. 409 — the question was already answered, or an earlier decision settled it; the answer is the decision `decision_key` in `decision_namespace`.
+    class QuestionAnswered < Error
+      CODE = "QUESTION_ANSWERED"
+    end
+
+    # `QUESTION_DISMISSED`: HTTP 409. 409 — the question was dismissed (its task cancelled, marked won't do or failed), so nothing waits for an answer and none is recorded.
+    class QuestionDismissed < Error
+      CODE = "QUESTION_DISMISSED"
+    end
+
+    # `QUESTION_INBOX_TAKEN`: HTTP 409. 409 — the run namespace's default question inbox (`inbox`) is registered to another namespace.
+    class QuestionInboxTaken < Error
+      CODE = "QUESTION_INBOX_TAKEN"
+    end
+
+    # `QUESTION_LIMIT`: HTTP 409. 409 — the run already holds five open questions (`open_questions` lists their ids and titles).
+    class QuestionLimit < Error
+      CODE = "QUESTION_LIMIT"
+    end
+
+    # `QUOTA_EXCEEDED`: HTTP 409. 409 — the write would take its org past its limit on what it holds, under the Postgres memory authority: `unit` (`memories` or `documents`), `limit`, and the org's `usage` as counted at `measured_at`…
+    class QuotaExceeded < Error
+      CODE = "QUOTA_EXCEEDED"
+    end
+
+    # `RATE_LIMITED`: HTTP 429. 429 — the caller is over one of its admission limits (the org's in-flight requests, memory vector scans, knowledge.grep calls, one caller's identity.members_in checks or cost.summary reads by…
     class RateLimited < Error
       CODE = "RATE_LIMITED"
     end
@@ -745,14 +1145,24 @@ module ClickHouse
       CODE = "REPO_FROM_CONFIG"
     end
 
+    # `REPO_NAMESPACE_SHARED`: Server code
+    class RepoNamespaceShared < Error
+      CODE = "REPO_NAMESPACE_SHARED"
+    end
+
     # `REPO_NOT_INDEXED`: Server code
     class RepoNotIndexed < Error
       CODE = "REPO_NOT_INDEXED"
     end
 
-    # `REPO_QUOTA`: Server code
+    # `REPO_QUOTA`: HTTP 409. 409 — the org holds as many repository indexes as its limit (`limit`): an org's own limit set through `/v1/admin/tenant_quota.set`, else `code_self_service_max_repos`.
     class RepoQuota < Error
       CODE = "REPO_QUOTA"
+    end
+
+    # `REQUEST_DEADLINE`: HTTP 504. 504 — a write the request was about to start was refused: the request ran past its write deadline, 600 s after the check that admitted it.
+    class RequestDeadline < Error
+      CODE = "REQUEST_DEADLINE"
     end
 
     # `REQUEST_INTERRUPTED`: Server code
@@ -775,9 +1185,49 @@ module ClickHouse
       CODE = "RESTRICTED_NOT_OPEN"
     end
 
+    # `RETENTION_APPLIES`: HTTP 422. 422 — a `namespace.register` turns the automatic clean-up on (`clean_up_auto`) in a namespace that removes memories by age (its own `retention_days`, its org's default or `retention_memory_days`)…
+    class RetentionApplies < Error
+      CODE = "RETENTION_APPLIES"
+    end
+
+    # `RETRY_BUDGET_EXHAUSTED`: HTTP 503. 503 — this server's retries to a model or embedding provider are past their share of its first attempts, so no retry was sent.
+    class RetryBudgetExhausted < Error
+      CODE = "RETRY_BUDGET_EXHAUSTED"
+    end
+
     # `ROLE_CEILING`: Server code
     class RoleCeiling < Error
       CODE = "ROLE_CEILING"
+    end
+
+    # `RULE_UNCHECKABLE`: HTTP 422. 422 — a `participant` exclusion rule on a source whose credential cannot read participants: the message names the missing read scope (`missing_scope`).
+    class RuleUncheckable < Error
+      CODE = "RULE_UNCHECKABLE"
+    end
+
+    # `RUN_CHECKS_LIMIT`: HTTP 409. 409 — `run.progress` or `run.complete` reported checks whose new ids would take the run past the distinct check ids it may hold (`limit`); `held` is how many it holds.
+    class RunChecksLimit < Error
+      CODE = "RUN_CHECKS_LIMIT"
+    end
+
+    # `RUN_NOT_ACTIVE`: HTTP 409. 409 — `question.ask` named a run that is closed (`status` says how): only an active run asks a person.
+    class RunNotActive < Error
+      CODE = "RUN_NOT_ACTIVE"
+    end
+
+    # `RUN_NOT_YOURS`: HTTP 409. 409 — the run is another principal's: only the run's own person, or any writer for a service run, may write this.
+    class RunNotYours < Error
+      CODE = "RUN_NOT_YOURS"
+    end
+
+    # `RUN_REQUIRED`: HTTP 422. 422 — No run_id was sent and the X-Loom-Run-Id header names no active run in this namespace: pass run_id.
+    class RunRequired < Error
+      CODE = "RUN_REQUIRED"
+    end
+
+    # `SAME_KEY`: Server code
+    class SameKey < Error
+      CODE = "SAME_KEY"
     end
 
     # `SANDBOX_UNAVAILABLE`: Server code
@@ -805,6 +1255,21 @@ module ClickHouse
       CODE = "SCHEMA_REQUIRES_KEY"
     end
 
+    # `SCOPE_TOO_LARGE`: HTTP 422. 422 — the scope is too large: a search, a coding-agent report, a source's retention preview or a cost summary by group would read past its bound.
+    class ScopeTooLarge < Error
+      CODE = "SCOPE_TOO_LARGE"
+    end
+
+    # `SCOPE_UNKNOWN`: HTTP 422. 422 — a save with `only_for` names no session, nor, for `branch`, a branch and its repository: add the tags `branch:<name>` and `repo:<id>`, or pass `session_id`.
+    class ScopeUnknown < Error
+      CODE = "SCOPE_UNKNOWN"
+    end
+
+    # `SECRET_REFUSED`: HTTP 422. 422 — a document write's text holds a credential-shaped value and the secret policy that applies to it (its source's, else `knowledge_secret_policy_default`) is `refuse`; nothing was stored.
+    class SecretRefused < Error
+      CODE = "SECRET_REFUSED"
+    end
+
     # `SECTION_NOT_FOUND`: Server code
     class SectionNotFound < Error
       CODE = "SECTION_NOT_FOUND"
@@ -813,6 +1278,11 @@ module ClickHouse
     # `SECTION_NOT_STRING`: Server code
     class SectionNotString < Error
       CODE = "SECTION_NOT_STRING"
+    end
+
+    # `SELF_LINK`: HTTP 422. 422 — `memory.link` names one key at both ends of an edge, or as its own successor: a key never links to itself, and nothing was written.
+    class SelfLink < Error
+      CODE = "SELF_LINK"
     end
 
     # `SELF_SERVICE_OFF`: Server code
@@ -835,7 +1305,12 @@ module ClickHouse
       CODE = "SENSITIVE_DEFINITION_REFUSED"
     end
 
-    # `SESSION_PROTECTION_REQUIRED`: HTTP 409. 409 — session-content operations need the client's protection promise.
+    # `SERVER_BUSY`: HTTP 429. 429 — this server process is at one of its in-flight limits (requests, held calls, body bytes, upload bytes or uploads, named in `reason`).
+    class ServerBusy < Error
+      CODE = "SERVER_BUSY"
+    end
+
+    # `SESSION_PROTECTION_REQUIRED`: HTTP 409. 409 — session-content operations need the client's protection promise; a protection proof that could not be read answers 503 `BACKEND_UNAVAILABLE` instead.
     class SessionProtectionRequired < Error
       CODE = "SESSION_PROTECTION_REQUIRED"
     end
@@ -843,6 +1318,11 @@ module ClickHouse
     # `SHARED_CONFLICT`: Server code
     class SharedConflict < Error
       CODE = "SHARED_CONFLICT"
+    end
+
+    # `SHIPMENTS_OFF`: Server code
+    class ShipmentsOff < Error
+      CODE = "SHIPMENTS_OFF"
     end
 
     # `SIGNUP_IN_PROGRESS`: Server code
@@ -905,17 +1385,22 @@ module ClickHouse
       CODE = "SOURCE_NOT_SERVED"
     end
 
+    # `SOURCE_PAUSED`: HTTP 409. 409 — the source is paused, so it takes no sync or refresh request.
+    class SourcePaused < Error
+      CODE = "SOURCE_PAUSED"
+    end
+
     # `SOURCE_QUOTA`: Server code
     class SourceQuota < Error
       CODE = "SOURCE_QUOTA"
     end
 
-    # `SOURCE_REPLACED`: HTTP 409. 409 — the document source was removed and added again as another source during the call (an update's or a rotate's probe, a sync request, a push confirmation); act on the current one.
+    # `SOURCE_REPLACED`: HTTP 409. 409 — the document source was removed and added again as another source during the call (an update's or a rotate's probe, a sync request, a push confirmation, an archive import); act on the current…
     class SourceReplaced < Error
       CODE = "SOURCE_REPLACED"
     end
 
-    # `SOURCE_RETIRING`: HTTP 409. 409 — the retirement of a removed source assigned to a worker subject is still pending, so no source takes its name yet.
+    # `SOURCE_RETIRING`: HTTP 409. 409 — the copies of a source assigned to a worker subject are still being retired.
     class SourceRetiring < Error
       CODE = "SOURCE_RETIRING"
     end
@@ -955,14 +1440,89 @@ module ClickHouse
       CODE = "SUBSTRING_NOT_FOUND"
     end
 
+    # `TASK_ALREADY_CLAIMED`: Server code
+    class TaskAlreadyClaimed < Error
+      CODE = "TASK_ALREADY_CLAIMED"
+    end
+
+    # `TASK_FENCE_STALE`: Server code
+    class TaskFenceStale < Error
+      CODE = "TASK_FENCE_STALE"
+    end
+
+    # `TASK_IN_PROGRESS`: Server code
+    class TaskInProgress < Error
+      CODE = "TASK_IN_PROGRESS"
+    end
+
     # `TASK_NOT_BLOCKABLE`: Server code
     class TaskNotBlockable < Error
       CODE = "TASK_NOT_BLOCKABLE"
     end
 
+    # `TASK_NOT_BLOCKED`: Server code
+    class TaskNotBlocked < Error
+      CODE = "TASK_NOT_BLOCKED"
+    end
+
+    # `TASK_NOT_CLAIMABLE`: Server code
+    class TaskNotClaimable < Error
+      CODE = "TASK_NOT_CLAIMABLE"
+    end
+
     # `TASK_NOT_DEFERRABLE`: Server code
     class TaskNotDeferrable < Error
       CODE = "TASK_NOT_DEFERRABLE"
+    end
+
+    # `TASK_NOT_DEFERRED`: Server code
+    class TaskNotDeferred < Error
+      CODE = "TASK_NOT_DEFERRED"
+    end
+
+    # `TASK_NOT_EDITABLE`: Server code
+    class TaskNotEditable < Error
+      CODE = "TASK_NOT_EDITABLE"
+    end
+
+    # `TASK_NOT_IN_PROGRESS`: Server code
+    class TaskNotInProgress < Error
+      CODE = "TASK_NOT_IN_PROGRESS"
+    end
+
+    # `TASK_NOT_IN_TRIAGE`: Server code
+    class TaskNotInTriage < Error
+      CODE = "TASK_NOT_IN_TRIAGE"
+    end
+
+    # `TASK_NOT_REOPENABLE`: Server code
+    class TaskNotReopenable < Error
+      CODE = "TASK_NOT_REOPENABLE"
+    end
+
+    # `TASK_NOT_YET`: Server code
+    class TaskNotYet < Error
+      CODE = "TASK_NOT_YET"
+    end
+
+    # `TASK_OWNED_ELSEWHERE`: Server code
+    class TaskOwnedElsewhere < Error
+      CODE = "TASK_OWNED_ELSEWHERE"
+    end
+
+    # `TASK_POSTER_DENIED`: Server code
+    class TaskPosterDenied < Error
+      CODE = "TASK_POSTER_DENIED"
+    end
+
+    # `TASK_SELF_ACCEPT`: Server code
+    class TaskSelfAccept < Error
+      CODE = "TASK_SELF_ACCEPT"
+    end
+
+    # `TASK_TERMINAL`: Server code
+    class TaskTerminal < Error
+      CODE = "TASK_TERMINAL"
     end
 
     # `TEAM_RULE_NOT_YOURS`: Server code
@@ -985,6 +1545,11 @@ module ClickHouse
       CODE = "TOKEN_NAME_TAKEN"
     end
 
+    # `TOO_MANY_TOKENS`: HTTP 422. 422 — a `knowledge.search` asks for `match: "all"` with more words in its query than one statement takes a term for: shorten the query, or send `contains` for an exact string.
+    class TooManyTokens < Error
+      CODE = "TOO_MANY_TOKENS"
+    end
+
     # `UNKNOWN_ARGUMENT`: Server code
     class UnknownArgument < Error
       CODE = "UNKNOWN_ARGUMENT"
@@ -1000,17 +1565,32 @@ module ClickHouse
       CODE = "UNKNOWN_FIELD"
     end
 
+    # `UNKNOWN_NAMESPACE`: Server code
+    class UnknownNamespace < Error
+      CODE = "UNKNOWN_NAMESPACE"
+    end
+
+    # `UNKNOWN_OP`: Server code
+    class UnknownOp < Error
+      CODE = "UNKNOWN_OP"
+    end
+
+    # `UNSUPPORTED_FILE`: Server code
+    class UnsupportedFile < Error
+      CODE = "UNSUPPORTED_FILE"
+    end
+
     # `VALIDATION`: Server code
     class Validation < Error
       CODE = "VALIDATION"
     end
 
-    # `VALIDATION_FAILED`: HTTP 422.
+    # `VALIDATION_FAILED`: HTTP 422. 422 — the body fails the op's input model, or the handler refuses a value it was sent, with `detail.reason` where the op names one.
     class ValidationFailed < Error
       CODE = "VALIDATION_FAILED"
     end
 
-    # `VECTOR_INPUT_TOO_LARGE`: HTTP 422. 422 — an entity filter exceeds 64 raw names, or its canonical aliases or summary seeds exceed 256 distinct names.
+    # `VECTOR_INPUT_TOO_LARGE`: HTTP 422. 422 — an entity filter exceeds 64 raw names, or its summary seeds exceed 256 distinct names.
     class VectorInputTooLarge < Error
       CODE = "VECTOR_INPUT_TOO_LARGE"
     end
@@ -1035,22 +1615,32 @@ module ClickHouse
       CODE = "WRONG_CELL"
     end
 
-    # The Error subclass for each server code (206 codes); a code not
-    # listed raises Error itself.
+    # `WRONG_REPOSITORY`: HTTP 403. 403 — the sent files are not of the repository, or not under the paths, that the addressed code namespace indexes.
+    class WrongRepository < Error
+      CODE = "WRONG_REPOSITORY"
+    end
+
+    # The Error subclass for each server code; a code not listed raises Error itself.
     ERROR_CLASSES = {
       "ACTIVITY_UNAVAILABLE" => ActivityUnavailable,
       "ADMINISTRATION_UNPROVISIONED" => AdministrationUnprovisioned,
       "ADMISSION_CONTENDED" => AdmissionContended,
+      "ALREADY_REDIRECTED" => AlreadyRedirected,
       "AMBIGUOUS_KEY" => AmbiguousKey,
       "ANALYSIS_UNAVAILABLE" => AnalysisUnavailable,
+      "ANSWER_ALREADY_STARTED" => AnswerAlreadyStarted,
+      "ARCHIVE_KIND_UNSUPPORTED" => ArchiveKindUnsupported,
+      "ARCHIVE_TOO_LARGE" => ArchiveTooLarge,
       "ASSISTANT_SELF_CALL" => AssistantSelfCall,
       "ASSISTANT_UNAVAILABLE" => AssistantUnavailable,
       "ASSISTANT_UPSTREAM_FAILED" => AssistantUpstreamFailed,
+      "AS_OF_AMBIGUOUS" => AsOfAmbiguous,
       "AUTH_INSUFFICIENT" => AuthInsufficient,
       "AUTH_INVALID" => AuthInvalid,
       "AUTH_UNAVAILABLE" => AuthUnavailable,
       "BACKEND_TIMEOUT" => BackendTimeout,
       "BACKEND_UNAVAILABLE" => BackendUnavailable,
+      "BAD_AUDIENCE" => BadAudience,
       "BAD_BRANCH" => BadBranch,
       "BAD_BRIEF_KEY" => BadBriefKey,
       "BAD_CLASSIFICATION" => BadClassification,
@@ -1067,12 +1657,13 @@ module ClickHouse
       "BAD_MAPPING" => BadMapping,
       "BAD_NAME" => BadName,
       "BAD_NAMESPACE" => BadNamespace,
-      "BAD_ORG" => BadOrg,
       "BAD_PATTERN" => BadPattern,
       "BAD_REPO" => BadRepo,
       "BAD_REQUEST" => BadRequest,
       "BAD_SHA" => BadSha,
       "BAD_TIME" => BadTime,
+      "BATCH_CONFLICT" => BatchConflict,
+      "BATCH_NOT_STARTED" => BatchNotStarted,
       "BLACKLISTED" => Blacklisted,
       "BLACKLIST_PATTERN_INVALID" => BlacklistPatternInvalid,
       "BLOB_GONE" => BlobGone,
@@ -1081,9 +1672,14 @@ module ClickHouse
       "BRIEF_REVISION_MISMATCH" => BriefRevisionMismatch,
       "BRIEF_SELECTOR_REQUIRED" => BriefSelectorRequired,
       "CATEGORY_NOT_FOUND" => CategoryNotFound,
+      "CELL_FULL" => CellFull,
       "CELL_NOT_READY" => CellNotReady,
+      "CHANGE_REQUEST_LIMIT" => ChangeRequestLimit,
       "CHAR_LIMIT_EXCEEDED" => CharLimitExceeded,
+      "CHECKSUM_MISMATCH" => ChecksumMismatch,
+      "CHECKS_REQUIRED" => ChecksRequired,
       "CLAIM_LOST" => ClaimLost,
+      "CLIENT_DISCONNECTED" => ClientDisconnected,
       "CODED_WIDTH_MISMATCH" => CodedWidthMismatch,
       "COLLECTION_NAME_TAKEN" => CollectionNameTaken,
       "CONFIG_DRIFT" => ConfigDrift,
@@ -1100,13 +1696,28 @@ module ClickHouse
       "CREDENTIAL_READONLY_MODE" => CredentialReadonlyMode,
       "CREDENTIAL_REFUSED" => CredentialRefused,
       "CROSS_SITE_REQUEST" => CrossSiteRequest,
+      "CURSOR_FILTERS_CHANGED" => CursorFiltersChanged,
+      "CURSOR_INVALID" => CursorInvalid,
+      "CURSOR_NEEDS_ORDER_RECENT" => CursorNeedsOrderRecent,
+      "CURSOR_ORDER_CHANGED" => CursorOrderChanged,
+      "CURSOR_VERSION_UNKNOWN" => CursorVersionUnknown,
+      "DATE_RANGE_EMPTY" => DateRangeEmpty,
       "DEDUP_PAIR_NOT_FOUND" => DedupPairNotFound,
       "DEFAULT_NAMESPACE_REFUSED" => DefaultNamespaceRefused,
       "DEFINITION_CEILING" => DefinitionCeiling,
       "DEFINITION_NAME_TAKEN" => DefinitionNameTaken,
       "DEFINITION_PROMOTION_REFUSED" => DefinitionPromotionRefused,
+      "DEPENDS_ON_NOT_LINKED" => DependsOnNotLinked,
+      "DESTINATION_NOT_WRITTEN" => DestinationNotWritten,
+      "DIRECTORY_RECONCILING" => DirectoryReconciling,
+      "DOCUMENTS_PLACED" => DocumentsPlaced,
+      "DOMAIN_CLAIMED" => DomainClaimed,
+      "DRAFT_LIMIT" => DraftLimit,
+      "DRAFT_OUTDATED" => DraftOutdated,
       "DUPLICATE_FIELD" => DuplicateField,
+      "EGRESS_REFUSED" => EgressRefused,
       "EMAIL_IN_USE" => EmailInUse,
+      "EMBEDDING_KEY_CONFLICT" => EmbeddingKeyConflict,
       "EMBED_TIMEOUT" => EmbedTimeout,
       "EMPTY_PREDICATE" => EmptyPredicate,
       "ENTRY_LEASE_NOT_HELD" => EntryLeaseNotHeld,
@@ -1117,25 +1728,45 @@ module ClickHouse
       "EXTRACTION_QUEUE_UNAVAILABLE" => ExtractionQueueUnavailable,
       "FORBIDDEN" => Forbidden,
       "GATEWAY_REQUIRED" => GatewayRequired,
+      "GLOSSARY_NEEDS_LEXICAL" => GlossaryNeedsLexical,
+      "GLOSSARY_ORDER_RECENT" => GlossaryOrderRecent,
       "GRANT_BUSY" => GrantBusy,
       "GRANT_WOULD_DOWNGRADE" => GrantWouldDowngrade,
       "HANDLER_HTTP_ERROR" => HandlerHttpError,
       "HIGH_SENSITIVITY_PROMOTION_REFUSED" => HighSensitivityPromotionRefused,
+      "HOLDS_UNREADABLE" => HoldsUnreadable,
       "HOST_REFUSED" => HostRefused,
       "IDEMPOTENT_CONFLICT" => IdempotentConflict,
       "IDEMPOTENT_IN_PROGRESS" => IdempotentInProgress,
       "IDEMPOTENT_TAKEN_OVER" => IdempotentTakenOver,
       "IDENTITY_INCOMPLETE" => IdentityIncomplete,
+      "IDENTITY_INDEX_OFF" => IdentityIndexOff,
+      "IMPORT_IN_PROGRESS" => ImportInProgress,
+      "INBOX_OWNED_ELSEWHERE" => InboxOwnedElsewhere,
+      "INDEXED_ELSEWHERE" => IndexedElsewhere,
+      "INDEXED_HERE" => IndexedHere,
+      "INDEXER_MISMATCH" => IndexerMismatch,
       "INTEGRATION_NOT_CONFIGURED" => IntegrationNotConfigured,
       "INTERNAL_ERROR" => InternalError,
       "INVALID_AGG" => InvalidAgg,
+      "INVALID_COLLECTION" => InvalidCollection,
       "INVALID_EMAIL" => InvalidEmail,
       "INVALID_FORMAT" => InvalidFormat,
       "INVALID_IDENTIFIER" => InvalidIdentifier,
+      "INVALID_LINK_RULES" => InvalidLinkRules,
       "INVALID_SCOPE" => InvalidScope,
       "KEY_HOLDS_FACT" => KeyHoldsFact,
+      "KEY_IN_USE" => KeyInUse,
+      "KEY_TAKEN" => KeyTaken,
+      "KNOWN_AS_OF_IN_FUTURE" => KnownAsOfInFuture,
+      "LEGAL_HOLD" => LegalHold,
+      "LIVE_CARD_LOCKED" => LiveCardLocked,
+      "LLM_DISABLED" => LlmDisabled,
       "LOCKED" => Locked,
+      "MAIL_UNAVAILABLE" => MailUnavailable,
       "MAPPING_FAILED" => MappingFailed,
+      "MEMORY_MOVED" => MemoryMoved,
+      "MIRROR_BEHIND" => MirrorBehind,
       "MISDIRECTED_REQUEST" => MisdirectedRequest,
       "MISSING_IDENTITY_FIELD" => MissingIdentityField,
       "MISSING_REQUIRED_FIELD" => MissingRequiredField,
@@ -1145,7 +1776,10 @@ module ClickHouse
       "MODEL_CALL_REFUSED" => ModelCallRefused,
       "MODEL_CALL_UNATTRIBUTED" => ModelCallUnattributed,
       "MODEL_CHANGE_IN_PROGRESS" => ModelChangeInProgress,
+      "MODEL_ENDPOINT_INSECURE" => ModelEndpointInsecure,
       "MODEL_VALIDATION_FAILED" => ModelValidationFailed,
+      "MODES_CONFLICT" => ModesConflict,
+      "MODE_REQUIRED" => ModeRequired,
       "NAMESPACE_CLAIMED" => NamespaceClaimed,
       "NAMESPACE_HAS_ADMIN" => NamespaceHasAdmin,
       "NAMESPACE_HOLDS_ASSIGNED_SOURCE" => NamespaceHoldsAssignedSource,
@@ -1153,59 +1787,105 @@ module ClickHouse
       "NAMESPACE_NOT_ACCESSIBLE" => NamespaceNotAccessible,
       "NAMESPACE_NOT_FOUND" => NamespaceNotFound,
       "NAMESPACE_TAKEN" => NamespaceTaken,
+      "NOTHING_TO_SET" => NothingToSet,
+      "NOT_A_NAMESPACE" => NotANamespace,
+      "NOT_A_QUESTION_INBOX" => NotAQuestionInbox,
       "NOT_A_REPO" => NotARepo,
       "NOT_A_SOURCE" => NotASource,
       "NOT_A_TRACKER_NAMESPACE" => NotATrackerNamespace,
+      "NOT_A_WORKSTREAM" => NotAWorkstream,
       "NOT_FOUND" => NotFound,
+      "NOT_IN_LEDGER" => NotInLedger,
+      "NOT_PROTECTED" => NotProtected,
       "NO_CELL" => NoCell,
       "NO_FIELDS_PROVIDED" => NoFieldsProvided,
       "NO_OPERATOR_CREDENTIAL" => NoOperatorCredential,
       "NO_ROOT_SECRET" => NoRootSecret,
       "NO_SIGNING_KEY" => NoSigningKey,
       "NO_SUCH_CELL" => NoSuchCell,
+      "ONE_REPO_REQUIRED" => OneRepoRequired,
       "OP_NOT_ON_MCP" => OpNotOnMcp,
+      "ORDER_RECENT_NEEDS_A_WORD" => OrderRecentNeedsAWord,
+      "ORG_DELETE_GRACE" => OrgDeleteGrace,
+      "ORG_EXISTS" => OrgExists,
       "ORG_MISMATCH" => OrgMismatch,
+      "ORG_NAME_RETIRED" => OrgNameRetired,
+      "ORG_NOT_FOUND" => OrgNotFound,
+      "ORG_NOT_PLACED" => OrgNotPlaced,
+      "ORG_NOT_SUSPENDED" => OrgNotSuspended,
+      "ORG_REGISTRY_REQUIRED" => OrgRegistryRequired,
+      "ORG_REGISTRY_UNAVAILABLE" => OrgRegistryUnavailable,
+      "ORG_SIGNUP_DISABLED" => OrgSignupDisabled,
+      "ORG_SIGNUP_NEEDS_QUOTA" => OrgSignupNeedsQuota,
+      "ORG_SUSPENDED" => OrgSuspended,
       "ORG_TOO_LONG" => OrgTooLong,
       "OVERLOADED" => Overloaded,
       "OVERRIDE_NOT_STORED" => OverrideNotStored,
+      "OWNER_CLAIM_SPENT" => OwnerClaimSpent,
       "PASSWORD_LOGIN_SSO" => PasswordLoginSso,
+      "PAST_TIME_UNSUPPORTED" => PastTimeUnsupported,
+      "PAYLOAD_TOO_LARGE" => PayloadTooLarge,
       "PERSONAL_NAMESPACE" => PersonalNamespace,
       "PINNED_CONFLICT" => PinnedConflict,
       "POLICY_FORBIDDEN" => PolicyForbidden,
       "POSTGRES_REFUSED" => PostgresRefused,
       "POSTGRES_UNAVAILABLE" => PostgresUnavailable,
       "PRECONDITION_FAILED" => PreconditionFailed,
+      "PRIVATE_UNAVAILABLE" => PrivateUnavailable,
       "PROBE_BUSY" => ProbeBusy,
       "PROBE_UNREACHABLE" => ProbeUnreachable,
       "PROCESS_STOPPING" => ProcessStopping,
       "PROJECTION_BEHIND" => ProjectionBehind,
+      "PROVIDER_REFUSED" => ProviderRefused,
+      "PROVIDER_UNAVAILABLE" => ProviderUnavailable,
       "PUBLICATION_PENDING" => PublicationPending,
+      "QUESTION_ANSWERED" => QuestionAnswered,
+      "QUESTION_DISMISSED" => QuestionDismissed,
+      "QUESTION_INBOX_TAKEN" => QuestionInboxTaken,
+      "QUESTION_LIMIT" => QuestionLimit,
+      "QUOTA_EXCEEDED" => QuotaExceeded,
       "RATE_LIMITED" => RateLimited,
       "READS_LLM_FREE" => ReadsLlmFree,
       "RECALL_REQUIRES_FILTER" => RecallRequiresFilter,
       "REMOTE_REFUSED" => RemoteRefused,
       "REPO_EXISTS" => RepoExists,
       "REPO_FROM_CONFIG" => RepoFromConfig,
+      "REPO_NAMESPACE_SHARED" => RepoNamespaceShared,
       "REPO_NOT_INDEXED" => RepoNotIndexed,
       "REPO_QUOTA" => RepoQuota,
+      "REQUEST_DEADLINE" => RequestDeadline,
       "REQUEST_INTERRUPTED" => RequestInterrupted,
       "RESERVED_BLOB_KEY" => ReservedBlobKey,
       "RESOURCE_NOT_FOUND" => ResourceNotFound,
       "RESTRICTED_NOT_OPEN" => RestrictedNotOpen,
+      "RETENTION_APPLIES" => RetentionApplies,
+      "RETRY_BUDGET_EXHAUSTED" => RetryBudgetExhausted,
       "ROLE_CEILING" => RoleCeiling,
+      "RULE_UNCHECKABLE" => RuleUncheckable,
+      "RUN_CHECKS_LIMIT" => RunChecksLimit,
+      "RUN_NOT_ACTIVE" => RunNotActive,
+      "RUN_NOT_YOURS" => RunNotYours,
+      "RUN_REQUIRED" => RunRequired,
+      "SAME_KEY" => SameKey,
       "SANDBOX_UNAVAILABLE" => SandboxUnavailable,
       "SCHEMA_ACTIVE" => SchemaActive,
       "SCHEMA_NOT_FOUND" => SchemaNotFound,
       "SCHEMA_PENDING" => SchemaPending,
       "SCHEMA_REQUIRES_KEY" => SchemaRequiresKey,
+      "SCOPE_TOO_LARGE" => ScopeTooLarge,
+      "SCOPE_UNKNOWN" => ScopeUnknown,
+      "SECRET_REFUSED" => SecretRefused,
       "SECTION_NOT_FOUND" => SectionNotFound,
       "SECTION_NOT_STRING" => SectionNotString,
+      "SELF_LINK" => SelfLink,
       "SELF_SERVICE_OFF" => SelfServiceOff,
       "SELF_SIGNUP_DISABLED" => SelfSignupDisabled,
       "SELF_SIGNUP_SSO" => SelfSignupSso,
       "SENSITIVE_DEFINITION_REFUSED" => SensitiveDefinitionRefused,
+      "SERVER_BUSY" => ServerBusy,
       "SESSION_PROTECTION_REQUIRED" => SessionProtectionRequired,
       "SHARED_CONFLICT" => SharedConflict,
+      "SHIPMENTS_OFF" => ShipmentsOff,
       "SIGNUP_IN_PROGRESS" => SignupInProgress,
       "SIGNUP_ORG_FIXED" => SignupOrgFixed,
       "SIGNUP_UNAVAILABLE" => SignupUnavailable,
@@ -1218,6 +1898,7 @@ module ClickHouse
       "SOURCE_METADATA_LOCKED" => SourceMetadataLocked,
       "SOURCE_NOT_FOUND" => SourceNotFound,
       "SOURCE_NOT_SERVED" => SourceNotServed,
+      "SOURCE_PAUSED" => SourcePaused,
       "SOURCE_QUOTA" => SourceQuota,
       "SOURCE_REPLACED" => SourceReplaced,
       "SOURCE_RETIRING" => SourceRetiring,
@@ -1228,15 +1909,34 @@ module ClickHouse
       "SOURCE_WORKER_OWNED" => SourceWorkerOwned,
       "SOURCE_WORKER_SELF_ASSIGNED" => SourceWorkerSelfAssigned,
       "SUBSTRING_NOT_FOUND" => SubstringNotFound,
+      "TASK_ALREADY_CLAIMED" => TaskAlreadyClaimed,
+      "TASK_FENCE_STALE" => TaskFenceStale,
+      "TASK_IN_PROGRESS" => TaskInProgress,
       "TASK_NOT_BLOCKABLE" => TaskNotBlockable,
+      "TASK_NOT_BLOCKED" => TaskNotBlocked,
+      "TASK_NOT_CLAIMABLE" => TaskNotClaimable,
       "TASK_NOT_DEFERRABLE" => TaskNotDeferrable,
+      "TASK_NOT_DEFERRED" => TaskNotDeferred,
+      "TASK_NOT_EDITABLE" => TaskNotEditable,
+      "TASK_NOT_IN_PROGRESS" => TaskNotInProgress,
+      "TASK_NOT_IN_TRIAGE" => TaskNotInTriage,
+      "TASK_NOT_REOPENABLE" => TaskNotReopenable,
+      "TASK_NOT_YET" => TaskNotYet,
+      "TASK_OWNED_ELSEWHERE" => TaskOwnedElsewhere,
+      "TASK_POSTER_DENIED" => TaskPosterDenied,
+      "TASK_SELF_ACCEPT" => TaskSelfAccept,
+      "TASK_TERMINAL" => TaskTerminal,
       "TEAM_RULE_NOT_YOURS" => TeamRuleNotYours,
       "TENANCY_REFUSED" => TenancyRefused,
       "TIMELINE_REQUIRES_FILTER" => TimelineRequiresFilter,
       "TOKEN_NAME_TAKEN" => TokenNameTaken,
+      "TOO_MANY_TOKENS" => TooManyTokens,
       "UNKNOWN_ARGUMENT" => UnknownArgument,
       "UNKNOWN_BRANCH" => UnknownBranch,
       "UNKNOWN_FIELD" => UnknownField,
+      "UNKNOWN_NAMESPACE" => UnknownNamespace,
+      "UNKNOWN_OP" => UnknownOp,
+      "UNSUPPORTED_FILE" => UnsupportedFile,
       "VALIDATION" => Validation,
       "VALIDATION_FAILED" => ValidationFailed,
       "VECTOR_INPUT_TOO_LARGE" => VectorInputTooLarge,
@@ -1244,6 +1944,7 @@ module ClickHouse
       "WORKING_MEMORY_BLOCK_NOT_FOUND" => WorkingMemoryBlockNotFound,
       "WORKING_MEMORY_LIMIT_EXCEEDED" => WorkingMemoryLimitExceeded,
       "WRONG_CELL" => WrongCell,
+      "WRONG_REPOSITORY" => WrongRepository,
     }.freeze
   end
 end

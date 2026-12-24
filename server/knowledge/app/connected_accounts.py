@@ -14,21 +14,22 @@ import math
 import secrets
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, SupportsIndex, TypeVar, cast
 
-from server.auth import aliases, authz, claims, revocation, scim
+from server.auth import aliases, authz, claims, reach, revocation, scim
 from server.auth.context import current_auth
 from server.auth.jwt import AuthInfo
 from server.auth.oauth_store import PENDING_TTL, ClickHouseStore, token_id
-from server.auth.reader_identity import reader_subject, resolve_reader
+from server.auth.reader_identity import resolve_reader, signed_in_subject
+from server.auth.sessions import is_primary_session
 from server.clients._checked_access import CheckedAccess
-from server.clients.connected_oauth import Kind, OAuthClient, OAuthError, Tokens
-from server.core import leases, pg, shielded
+from server.clients.connected_oauth import GRANT_REFUSED, Kind, OAuthClient, OAuthError, Tokens
+from server.core import governance_journal, leases, pg, shielded
 from server.core.ch import get_client, own_write_reads, set_query_tag
 from server.core.errors import AuthInsufficientError, ValidationError
-from server.core.secrets_at_rest import seal, unseal
+from server.core.secrets_at_rest import require_sealable, seal, unseal
 from server.knowledge.domain.connected_accounts import (
     CREDENTIAL_PURPOSE,
     EMAIL_PURPOSE,
@@ -45,6 +46,7 @@ from server.knowledge.domain.sources import MIRRORED_ACCESS, KnowledgeSource, is
 from server.knowledge.store import connected_accounts as store
 from server.knowledge.store import pg_mcp_worker_enrollment as worker_accounts
 from server.knowledge.store import sources as source_store
+from server.memory.app.provenance import writer_actor
 from server.observability import audit, degradations
 from server.operations.base import Role
 from server.settings import settings
@@ -57,6 +59,33 @@ _FENCE_EXPIRY = 2**32 - 1
 
 def unavailable() -> ValidationError:
     return ValidationError("the connected account is unavailable", code="CONNECTION_UNAVAILABLE")
+
+
+# The refusal is about how the caller signed in, not a role it lacks, and a client words it so.
+SIGN_IN_SESSION_REQUIRED = "sign_in_session_required"
+
+
+def _session_refusal(message: str) -> AuthInsufficientError:
+    """A refusal for how the caller signed in. With sign-in off nobody holds a session, and
+    the refusal names the setting instead of a sign-in."""
+    if not settings.auth_actually_required():
+        message = (
+            "connected accounts need sign-in, which is off on this server: an operator turns"
+            " it on with LOOM_AUTH_REQUIRED=true and an identity provider other than"
+            " single-user"
+        )
+    return AuthInsufficientError(message, reason=SIGN_IN_SESSION_REQUIRED)
+
+
+def no_own_session() -> AuthInsufficientError:
+    """The refusal of a caller with no sign-in session of its own: a connection holds a
+    credential to another service, so it is made and used only from a session Loom can end."""
+    return _session_refusal(
+        "connected accounts need your own sign-in session, from single sign-on in the"
+        " dashboard or from `loom login`: a password sign-in to the dashboard is a one-year"
+        " token with no sign-in session to revoke, and a minted or service token or a token"
+        " acting for another account holds none either"
+    )
 
 
 class OwnerUnavailable(ValidationError):
@@ -152,45 +181,30 @@ async def _standing(org: str, subject: str, since: int, keys: tuple[str, ...] = 
         raise OwnerUnavailable()
     if await scim.refuses_subject(subject, org=org, also=tuple(sorted(identity.emails))):
         raise OwnerUnavailable()
-    for at in (await revocation.cutoffs([*spellings, *keys])).values():
+    for at in (await revocation.cutoffs([*spellings, *keys], org=org)).values():
         if revocation.kills(at, since):
             raise OwnerUnavailable()
 
 
 def _primary(auth: AuthInfo | None) -> AuthInfo:
-    if (
-        auth is None
-        or not settings.auth_actually_required()
-        or not auth.session_id
-        or not auth.first_party
-        or auth.is_service_account
-        or auth.impersonated_by
-        or auth.creator
-        or auth.parents
-        or auth.agent_principal
-        or auth.read_user_id
-        or auth.reads_as_creator
-        or auth.issued_at is None
-        or auth.org in ("", "*")
-    ):
-        raise AuthInsufficientError("a primary sign-in session is required")
+    if auth is None or not is_primary_session(auth):
+        raise _session_refusal(
+            "connecting an account needs your own single sign-on session in the dashboard: a"
+            " password sign-in is a one-year token with no sign-in session to revoke, a minted"
+            " or service token or a token acting for another account holds none, and an MCP"
+            " client's sign-in is not first-party"
+        )
     return auth
 
 
 async def own_subject(auth: AuthInfo | None) -> tuple[str, str]:
-    subject = reader_subject(auth)
-    if (
-        auth is None
-        or not subject
-        or auth.org in ("", "*")
-        or auth.issued_at is None
-        or auth.is_service_account
-        or auth.reads_as_creator
-    ):
-        raise AuthInsufficientError("a personal signed-in identity is required")
+    subject = signed_in_subject(auth)
+    # `subject` is '' with no token or issue time: both are tested again to narrow types.
+    if auth is None or auth.issued_at is None or not subject:
+        raise no_own_session()
     if auth.expires_at is not None and auth.expires_at <= time.time():
         raise unavailable()
-    canonical = await aliases.canonical_subject(auth.org, subject)
+    canonical = await reach.login_handle(auth.org, subject)
     await _standing(
         auth.org,
         canonical,
@@ -304,6 +318,7 @@ async def _callback(
     grant = await provider.exchange(code, verifier=verifier or None, deadline=deadline)
     old: ConnectedAccount | None = None
     old_credential = ""
+    revoked = False
     async with account_lease(org, subject, kind):
         await _pending_standing(pending)
         current = await store.get(org, subject, kind)
@@ -316,7 +331,15 @@ async def _callback(
         # First fence the old registration, then all of its source ids, before replacing it.
         old = current
         old_credential = unseal(CREDENTIAL_PURPOSE, current.credential_enc, warn=False) or ""
-        ended = await _stop_locked(current, strict=True)
+        # Google's revoke ends the user's project grant, including a replacement for that
+        # same provider identity. Such a reconnect keeps its grant and drops the old
+        # secret; one under another identity revokes the old credential (below), so the
+        # stop queues its rolling sources' purge.
+        revoked = bool(old_credential) and (current.account_id, current.workspace_id) != (
+            grant.account_id,
+            grant.workspace_id or "",
+        )
+        ended = await _stop_locked(current, strict=True, revoked=revoked)
         account = ConnectedAccount(
             org,
             subject,
@@ -332,12 +355,7 @@ async def _callback(
         )
         await store.put(account)
         await _move_fence(ended.connection_id, account.connection_id)
-    # Google's revoke ends the user's project grant, including a replacement for that
-    # same provider identity. Such a reconnect keeps its grant and drops the old secret.
-    if old is not None and (old.account_id, old.workspace_id) != (
-        account.account_id,
-        account.workspace_id,
-    ):
+    if old is not None and revoked:
         await _revoke(old, credential=old_credential, deadline=deadline)
     await audit.emit(
         "connection.connected",
@@ -348,8 +366,14 @@ async def _callback(
     )
 
 
-async def _stop_locked(account: ConnectedAccount, *, strict: bool = False) -> ConnectedAccount:
-    from server.knowledge.app import source_push
+async def _stop_locked(
+    account: ConnectedAccount, *, strict: bool = False, revoked: bool
+) -> ConnectedAccount:
+    """Stop the account and its sources, each retired restorably, and with `revoked` (a
+    disconnect, a refresh the provider refused, a principal's revocation, a reconnect
+    under another provider identity: not one under the same, nor a refresh that failed
+    otherwise) a rolling source's copies queued for their purge."""
+    from server.knowledge.app import revocation_purge, source_push
     from server.knowledge.app import sources as source_ops
 
     set_query_tag("knowledge.connected_accounts.stop")
@@ -370,43 +394,73 @@ async def _stop_locked(account: ConnectedAccount, *, strict: bool = False) -> Co
         ended = dataclasses.replace(ended, connection_id=previous)
     elif strict and previous != account.connection_id:
         raise unavailable()
-    landed = await claims.swap(get_client(), key, previous, ended.connection_id, _FENCE_EXPIRY)
-    if landed != ended.connection_id:
-        raise unavailable()
-    await store.put(ended)
-    for source in await source_store.connected_sources(account.org, account.subject):
-        if source.kind != account.kind:
-            continue
-        async with source_ops.sources_lease(source.org, source.namespace):
-            current = await source_store.latest_source(source.org, source.namespace, source.name)
-            if (
-                current is None
-                or current.source_id != source.source_id
-                or current.credential_mode != "connected"
-                or is_worker_source(current)
-                or current.owner_subject != account.subject
-                or current.kind != account.kind
-            ):
+    # Recorded once the stop is allowed, before the fence moves and the account row and its
+    # sources stop: a refused record leaves the account as it was.
+    async with _account_removal(ended):
+        landed = await claims.swap(get_client(), key, previous, ended.connection_id, _FENCE_EXPIRY)
+        if landed != ended.connection_id:
+            raise unavailable()
+        await store.put(ended)
+        for source in await source_store.connected_sources(account.org, account.subject):
+            if source.kind != account.kind:
                 continue
-            pending = await source_ops._queue_retirement(current)
-            await source_push.retire(current)
-            await source_store.insert_source(
-                dataclasses.replace(
-                    current,
-                    active=False,
-                    credential_enc="",
-                    secret_enc="",
-                    pending_delete=pending or current.pending_delete,
+            async with source_ops.sources_lease(source.org, source.namespace):
+                current = await source_store.latest_source(
+                    source.org, source.namespace, source.name
                 )
-            )
-    # Disconnect retains only a canonical-owner marker. Historical provider identity
-    # and secrets are physically removed, with a census independent of user_id scopes.
-    ended = dataclasses.replace(ended, connected_at=None)
-    await _erase_locked(ended, keep_marker=True)
+                if (
+                    current is None
+                    or current.source_id != source.source_id
+                    or current.credential_mode != "connected"
+                    or is_worker_source(current)
+                    or current.owner_subject != account.subject
+                    or current.kind != account.kind
+                ):
+                    continue
+                pending = await source_ops._queue_retirement(current)
+                # A rolling source's copies are purged for good within the bound. A row
+                # already stopped learned of its revocation when it stopped, and a
+                # connected source is never active again: a later stop queues nothing.
+                if revoked and current.active:
+                    await revocation_purge.queue(
+                        current,
+                        cause="credential_revoked",
+                        learned_at=ended.disconnected_at or datetime.now(UTC),
+                    )
+                await source_push.retire(current)
+                await source_store.insert_source(
+                    dataclasses.replace(
+                        current,
+                        active=False,
+                        credential_enc="",
+                        secret_enc="",
+                        pending_delete=pending or current.pending_delete,
+                    )
+                )
+        # Disconnect retains only a canonical-owner marker. Historical provider identity
+        # and secrets are physically removed, with a census independent of user_id scopes.
+        ended = dataclasses.replace(ended, connected_at=None)
+        await _erase_locked(ended, keep_marker=True)
     return ended
 
 
+def _account_removal(account: ConnectedAccount) -> AbstractAsyncContextManager[list[str]]:
+    """The removal of the account's secrets and provider identity: a restore past its
+    record takes them out again."""
+    return governance_journal.removal(
+        "connected_account.remove",
+        org=account.org,
+        namespace="",
+        body={"kind": account.kind, "connection_id": account.connection_id},
+        actor=writer_actor(),
+        filed_on="org",
+    )
+
+
 async def _erase_locked(account: ConnectedAccount, *, keep_marker: bool) -> None:
+    """Erase a stopped account's rows. A stop keeps its marker row (`keep_marker`) and
+    erases inside its own removal; an owner's erasure records one once the account is
+    found stopped."""
     from server.erasure.app.connected_accounts import require_erased, require_sources_erased
     from server.knowledge.app import sources as source_ops
 
@@ -418,25 +472,28 @@ async def _erase_locked(account: ConnectedAccount, *, keep_marker: bool) -> None
         != account.connection_id
     ):
         raise unavailable()
-    if not keep_marker:
-        # Native rows only: the owner's worker rows are erased by `_erase_worker_owners`.
-        for namespace in await source_store.connected_owner_namespaces(
-            account.org, account.subject, account.kind
-        ):
-            async with source_ops.sources_lease(account.org, namespace):
-                await source_store.erase_connected_owner(
-                    account.org, namespace, account.subject, account.kind
-                )
-                await require_sources_erased(account.org, namespace, account.subject, account.kind)
-    await store.erase(account.org, [account.subject], kind=account.kind)
-    if keep_marker:
-        await store.put(account)
-    await require_erased(
-        account.org,
-        account.subject,
-        account.kind,
-        keep_connection=account.connection_id if keep_marker else None,
-    )
+    async with contextlib.nullcontext() if keep_marker else _account_removal(account):
+        if not keep_marker:
+            # Native rows only: the owner's worker rows are erased by `_erase_worker_owners`.
+            for namespace in await source_store.connected_owner_namespaces(
+                account.org, account.subject, account.kind
+            ):
+                async with source_ops.sources_lease(account.org, namespace):
+                    await source_store.erase_connected_owner(
+                        account.org, namespace, account.subject, account.kind
+                    )
+                    await require_sources_erased(
+                        account.org, namespace, account.subject, account.kind
+                    )
+        await store.erase(account.org, [account.subject], kind=account.kind)
+        if keep_marker:
+            await store.put(account)
+        await require_erased(
+            account.org,
+            account.subject,
+            account.kind,
+            keep_connection=account.connection_id if keep_marker else None,
+        )
 
 
 async def _revoke(
@@ -473,7 +530,7 @@ async def disconnect(org: str, subject: str, kind: str) -> None:
                 account = ConnectedAccount(org, subject, kind, _next_connection())
                 await _move_fence(None, account.connection_id)
             credential = unseal(CREDENTIAL_PURPOSE, account.credential_enc, warn=False) or ""
-            await _stop_locked(account)
+            await _stop_locked(account, revoked=True)
     await _revoke(account, credential=credential)
     await audit.emit(
         "connection.disconnected",
@@ -531,7 +588,7 @@ async def stop_subjects(
                 if current is not None:
                     if respect_cutoff:
                         tied = await aliases.verified_spellings(current.org, current.subject)
-                        cutoffs = await revocation.cutoffs(tied)
+                        cutoffs = await revocation.cutoffs(tied, org=current.org)
                         since = int(current.connected_at.timestamp()) if current.connected_at else 0
                         if not any(revocation.kills(row, since) for row in cutoffs.values()):
                             continue
@@ -540,7 +597,7 @@ async def stop_subjects(
                         if revoke
                         else ""
                     )
-                    await _stop_locked(current)
+                    await _stop_locked(current, revoked=True)
                     ended.append((current, credential))
     if revoke:
         # All local owners and sources are fenced before the first slow provider call.
@@ -551,9 +608,11 @@ async def stop_subjects(
         stopped_accounts = [account for account, _ in ended]
         # The worker rows go first, in their own window. When they fail the native
         # erasure still runs, but their error is the one answered.
+        loop = asyncio.get_running_loop()
+        window = loop.time() + settings.knowledge_connected_stop_timeout_s
         try:
-            async with asyncio.timeout(settings.knowledge_connected_stop_timeout_s):
-                await _erase_worker_owners(subjects, org, found, spellings)
+            async with asyncio.timeout_at(window):
+                await _erase_worker_owners(subjects, org, found, spellings, window)
         except BaseException:
             with contextlib.suppress(Exception):
                 await _erase_stopped_owners(stopped_accounts)
@@ -603,19 +662,33 @@ async def _alias_tied(
     return tied
 
 
+async def worker_erasure_cutoff(spellings: list[str], *, org: str) -> tuple[bool, int | None]:
+    """Whether an owner of `org` under these spellings is revoked, and the `before` an
+    erasure of its source worker rows runs with: None when a revocation is outright, which
+    ends every row, else the latest cutoff (unix seconds), which ends the rows written
+    before it. An unrevoked owner keeps every row. The org's own SCIM revocations count."""
+    cutoffs = list((await revocation.cutoffs(spellings, org=org)).values())
+    if not cutoffs:
+        return False, None
+    return True, None if None in cutoffs else max(c for c in cutoffs if c is not None)
+
+
 async def _erase_worker_owners(
     subjects: list[str],
     org: str | None,
     accounts: list[ConnectedAccount],
     spellings: dict[tuple[str, str], list[str]],
+    until: float,
 ) -> None:
     """Delete the source worker rows of each connected-account owner in `accounts`, each
     owner named by one of `subjects`, and each owner a verified alias ties to one of
     them in its own org, by the reactivation cutoff rule: a row written (a worker
     source registered) at or after the owner's revocation cutoff is kept, and an
-    unrevoked owner's are all kept. Each owner's Postgres worker accounts, challenges
-    and reader links go first, then its worker source rows: a registration needs a
-    current worker account, so none lands behind the delete."""
+    unrevoked owner's are all kept. Each owner's accounts are revoked at their workers
+    first (`revoke_for_owner`, which stops asking before `until`, the loop time the
+    caller's window ends), then its Postgres worker accounts, challenges and reader
+    links go, then its worker source rows: a registration needs a current worker
+    account, so none lands behind the delete."""
     owners = {(account.org, account.subject) for account in accounts}
     if pg.enabled():  # the worker tables live only under the Postgres authority
         owners.update(await worker_accounts.owners(subjects, org=org))
@@ -625,17 +698,40 @@ async def _erase_worker_owners(
     for owner_org, owner in sorted(owners):
         if (owner_org, owner) not in spellings:
             spellings[owner_org, owner] = await aliases.verified_spellings(owner_org, owner)
-        cutoffs = list((await revocation.cutoffs(spellings[owner_org, owner])).values())
-        if not cutoffs:
+        revoked, before = await worker_erasure_cutoff(spellings[owner_org, owner], org=owner_org)
+        if not revoked:
             continue
-        # An outright revocation ends every row; cutoffs end rows written before the latest.
-        before = None if None in cutoffs else max(c for c in cutoffs if c is not None)
-        if pg.enabled():
-            await worker_accounts.erase_subject(owner_org, owner, before=before)
-        await _erase_worker_sources(owner_org, owner, before)
+        # Recorded once the owner is found revoked, before a worker is asked and a row
+        # goes: a refused record leaves the owner's rows as they were.
+        async with worker_owner_removal(owner_org, owner, before):
+            if pg.enabled():
+                # The workers delete the owner's tokens first: an unconfirmed one raises,
+                # and the retry erases the owner's remaining rows, sources and copies.
+                from server.knowledge.app.mcp_worker_credentials import revoke_for_owner
+
+                await revoke_for_owner(owner_org, owner, before=before, until=until)
+                await worker_accounts.erase_subject(owner_org, owner, before=before)
+            await erase_worker_sources(owner_org, owner, before)
 
 
-async def _erase_worker_sources(org: str, owner: str, before: int | None) -> None:
+def worker_owner_removal(
+    org: str, owner: str, before: int | None
+) -> AbstractAsyncContextManager[list[str]]:
+    """The removal of an owner's source worker accounts, enrollment challenges, reader
+    links and worker source rows written before the cutoff `before` (None: every one). Its
+    record names the owner and the cutoff, which is what the deletes take, so a restore
+    past it takes the same rows out again."""
+    return governance_journal.removal(
+        "source_worker.owner_delete",
+        org=org,
+        namespace="",
+        body={"owner": owner, "before": before},
+        actor=writer_actor(),
+        filed_on="org",
+    )
+
+
+async def erase_worker_sources(org: str, owner: str, before: int | None) -> None:
     """Delete the owner's worker source rows, active or not, in every namespace, each
     under its namespace's source lease after their copies are queued for retirement, then
     verify none is left anywhere."""
@@ -695,7 +791,9 @@ async def team_owner_standing(src: KnowledgeSource) -> bool:
     return role is not None and role >= Role.WRITER
 
 
-async def _source_standing(source: KnowledgeSource, account: ConnectedAccount) -> None:
+async def _source_standing(source: KnowledgeSource, account: ConnectedAccount) -> KnowledgeSource:
+    """Refuse unless `account` still stands behind `source` as it was read; answer the
+    source's row as it is now, which holds `source`'s items and config."""
     from server.knowledge.app import sources as source_ops
 
     if (
@@ -748,11 +846,13 @@ async def _source_standing(source: KnowledgeSource, account: ConnectedAccount) -
     await source_ops._require_source_namespace(source.org, source.namespace)
     await source_ops._require_no_erasure(source.org, source.namespace)
     await _require_source_fence(account)
+    return current
 
 
 @asynccontextmanager
-async def publication_guard(source: KnowledgeSource) -> AsyncIterator[None]:
-    """Fence a durable publication against disconnect and source replacement.
+async def publication_guard(source: KnowledgeSource) -> AsyncIterator[KnowledgeSource]:
+    """Fence a durable publication against disconnect and source replacement, yielding
+    the source's row as it is now.
 
     Provider and model waits precede this guard; only the bounded store commit holds
     both leases, in the same account-before-namespace order as local retirement.
@@ -764,8 +864,7 @@ async def publication_guard(source: KnowledgeSource) -> AsyncIterator[None]:
             account = await store.get(source.org, source.owner_subject, source.kind)
             if account is None:
                 raise unavailable()
-            await _source_standing(source, account)
-            yield
+            yield await _source_standing(source, account)
 
 
 async def _draft_standing(source: KnowledgeSource, account: ConnectedAccount) -> None:
@@ -826,6 +925,9 @@ async def token_for(
             credential = unseal(CREDENTIAL_PURPOSE, account.credential_enc, warn=False)
             if not credential:
                 raise unavailable()
+            # The provider rotates the refresh token: its successor must be sealable before
+            # the old one is spent, or the account would stop with nothing kept.
+            require_sealable()
             reservation = secrets.token_hex(16)
             await store.put(refreshing(account, refresh_id=reservation))
         if request_guard is not None:
@@ -855,11 +957,15 @@ async def token_for(
             except ValueError:
                 raise unavailable() from None
             await store.put(updated)
-    except BaseException:  # A lost rotating response cannot leave a reusable old secret.
+    except BaseException as e:  # A lost rotating response cannot leave a reusable old secret.
         if account is not None and reservation:
+            # Only the provider's refusal of the grant revokes it: a timeout, a provider
+            # fault, a cancel or a failure of Loom's own after the request stops the
+            # account, as the old refresh token may be spent, but the grant still stands.
+            refused = isinstance(e, OAuthError) and str(e) == GRANT_REFUSED
             try:
                 await shielded.shielded(
-                    _abort_refresh(account, reservation, dispatched=dispatched),
+                    _abort_refresh(account, reservation, dispatched=dispatched, refused=refused),
                     name="connected refresh cleanup",
                 )
             except Exception:  # noqa: BLE001 — keep the original failure; its reservation refuses reuse
@@ -896,7 +1002,12 @@ async def checked_for(
     )
 
 
-async def _abort_refresh(account: ConnectedAccount, reservation: str, *, dispatched: bool) -> None:
+async def _abort_refresh(
+    account: ConnectedAccount, reservation: str, *, dispatched: bool, refused: bool
+) -> None:
+    """End a refresh that did not complete: a dispatched one stops the account, a
+    rolling source's copies queued for their purge only when the provider `refused` the
+    grant; an unsent one releases its reservation."""
     async with asyncio.timeout(settings.knowledge_connected_stop_timeout_s):
         async with account_lease(account.org, account.subject, account.kind):
             current = await store.get(account.org, account.subject, account.kind)
@@ -906,7 +1017,7 @@ async def _abort_refresh(account: ConnectedAccount, reservation: str, *, dispatc
                 and current.refresh_id == reservation
             ):
                 if dispatched:
-                    await _stop_locked(current)
+                    await _stop_locked(current, revoked=refused)
                 else:
                     # No provider request could have consumed the old refresh token.
                     await store.put(dataclasses.replace(current, refresh_id=""))
@@ -1088,31 +1199,35 @@ async def available(account: ConnectedAccount) -> bool:
 async def reseal_registry(
     column: str, purpose: str, *, dry_run: bool, ch: Any
 ) -> tuple[int, list[str]]:
-    """Re-read under the same writer lease so resealing cannot revive a stopped secret."""
+    """Re-read under the same writer lease so resealing cannot revive a stopped secret. An
+    account the page holds under the sealing root needs nothing and takes no lease."""
     from server.core.ch import set_query_tag
-    from server.core.secrets_at_rest import resealed
+    from server.core.secrets_at_rest import resealed, under_target
 
     if (column, purpose) not in {
         ("credential_enc", CREDENTIAL_PURPOSE),
         ("account_email_enc", EMAIL_PURPOSE),
     }:
         raise ValueError("unknown connected account secret")
+
+    def secret(account: ConnectedAccount) -> str:
+        return account.credential_enc if column == "credential_enc" else account.account_email_enc
+
     set_query_tag("knowledge.connected_accounts.reseal")
     after, count, missing = ("", "", ""), 0, []
     while rows := await store.page(after, ch=ch):
         for account in rows:
             after = account.org, account.subject, account.kind
+            seen = secret(account)
+            if not seen or under_target(purpose, seen):
+                continue
             async with account_lease(*after, ch=ch):
                 current = await store.get(*after, ch=ch)
                 if current is None:
                     continue
                 if not await _fence_current(current, ch=ch):
                     continue
-                raw = (
-                    current.credential_enc
-                    if column == "credential_enc"
-                    else current.account_email_enc
-                )
+                raw = secret(current)
                 if not raw:
                     continue
                 if not unseal(purpose, raw, warn=False):

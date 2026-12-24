@@ -99,7 +99,7 @@ def app(router: Any, observed: _CH, monkeypatch: pytest.MonkeyPatch) -> FastAPI:
     )
     monkeypatch.setattr(health, "_calibration_block", lambda *_a: {})
     monkeypatch.setattr(health, "_ratelimit_block", lambda: {})
-    monkeypatch.setattr(health, "_deployment_config_block", lambda: {})
+    monkeypatch.setattr(health, "_deployment_config_block", lambda _admin: {})
     monkeypatch.setattr(pg, "enabled", lambda: False)
     monkeypatch.setattr(schema_status, "schema_status", AsyncMock(return_value={}))
     monkeypatch.setattr(
@@ -410,6 +410,33 @@ def test_ordinary_health_does_not_read_scope_or_rates(app: FastAPI, observed: _C
 
 
 @pytest.mark.asyncio
+async def test_the_observation_draws_one_slot_and_no_orgs_bucket(
+    observed: _CH, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when the observation shares a bucket with calls that name a namespace or an
+    org, or draws the bucket of any org: it draws one slot of its own, which names no
+    caller and no org and holds the `insights.query` class's twenty, and no org's
+    bucket."""
+    from server.memory.app import capacity
+
+    monkeypatch.setattr(settings, "web_workers", 1)
+    monkeypatch.setattr(settings, "ratelimit_shared", "off")
+    limiter = ratelimit.Limiter(clock=lambda: 0.0)
+    monkeypatch.setattr(ratelimit, "get_limiter", lambda: limiter)
+    for name in ("a", "b", "c"):
+        assert all(limiter.check(name, "insights.query", org="*").allowed for _ in range(20))
+    # The bucket of the org those calls named is empty.
+    assert not limiter.check("d", "insights.query", org="*").allowed
+    answers = [(await capacity.observe())["write_requests"] for _ in range(21)]
+    assert [answer["status"] for answer in answers] == ["known"] * 20 + ["unknown"]
+    assert answers[20]["reason"] == "observation refused"
+    # The only org bucket is the one the named calls above filled, and the only slot is
+    # the observation's: no org it is charged in, its kind, no org claim, no subject.
+    assert set(limiter._org_buckets) == {("*", "insights.query")}
+    assert list(limiter._slot_buckets) == [("", "capacity", "", "", "insights.query")]
+
+
+@pytest.mark.asyncio
 async def test_expensive_observation_is_immediate_busy_and_recovers_after_cancellation(
     app: FastAPI,
     observed: _CH,
@@ -643,6 +670,7 @@ def test_every_writer_memory_operation_is_a_counted_write() -> None:
     assert set(bulk) == capacity.BULK_WRITES and not set(single) & set(bulk)
     # One request of each can write many rows (touch: up to 1000 keys).
     assert {"memory.touch", "memory.apply", "memory.consolidate"} <= set(bulk)
+    assert "memory.consolidate_apply" in bulk  # one request retires each cluster's members
     # Every bulk name is a live write-class operation, so a renamed one cannot fall out.
     for name in capacity.BULK_WRITES:
         assert not OPERATIONS_BY_NAME[name].read_only, name

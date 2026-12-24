@@ -4,6 +4,9 @@ one config entry per supported client, built from the token and the server's MCP
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
+
+from server.code.domain.units import LARGE_REPLY_TOOLS
 
 # stdio-only clients need the `mcp-remote` npx shim to reach a remote HTTP MCP server;
 # the rest speak remote MCP natively (URL + headers, with `type: "http"` for
@@ -54,6 +57,14 @@ CONFIG_PATHS = {
         "linux": "~/.codeium/windsurf/mcp_config.json",
         "win32": "%USERPROFILE%\\.codeium\\windsurf\\mcp_config.json",
     },
+    # Windsurf is now Devin Desktop; its user MCP file is ~/.config/devin/mcp_config.json
+    # (docs.devin.ai/desktop/cascade/mcp, scope "User"). The Devin CLI reads the same file.
+    # The Windows location is inferred from the CLI's %APPDATA%\devin config directory.
+    "devin": {
+        "darwin": "~/.config/devin/mcp_config.json",
+        "linux": "~/.config/devin/mcp_config.json",
+        "win32": "%APPDATA%\\devin\\mcp_config.json",
+    },
     "zed": {
         "darwin": "~/.config/zed/settings.json",
         "linux": "~/.config/zed/settings.json",
@@ -97,6 +108,39 @@ def config_path_keys(client: str) -> tuple[str, ...]:
     return _NESTED_CONFIG_KEYS.get(client) or (_CONFIG_KEYS.get(client, "mcpServers"),)
 
 
+# Codex reads the bearer for a streamable-HTTP server from the environment variable its
+# entry names (`bearer_token_env_var`), so the token never sits in config.toml.
+# LOOM_API_KEY is the name the hooks already read.
+CODEX_TOKEN_ENV = "LOOM_API_KEY"
+
+# Codex cuts an MCP tool's output to the model's default budget unless the tool's
+# table sets `output_token_limit`; the tools whose replies run to `mcp_reply_max_chars`
+# (about 17,000 estimated tokens at its default) get room for a whole reply. The config
+# is written on the client, which does not know the server's setting: the setting's
+# description names this limit.
+CODEX_OUTPUT_TOKEN_LIMIT = 25_000  # not a setting: it follows mcp_reply_max_chars's default
+
+
+def codex_tool_limits() -> dict[str, dict[str, int]]:
+    """The `tools` table of Codex's `loom` server entry, as data."""
+    return {tool: {"output_token_limit": CODEX_OUTPUT_TOKEN_LIMIT} for tool in LARGE_REPLY_TOOLS}
+
+
+def codex_tool_tables(name: str, tools: Iterable[str] = LARGE_REPLY_TOOLS) -> str:
+    """The `[mcp_servers.<name>.tools.<tool>]` tables, each after a blank line."""
+    return "".join(
+        f"\n[mcp_servers.{name}.tools.{tool}]\noutput_token_limit = {CODEX_OUTPUT_TOKEN_LIMIT}\n"
+        for tool in tools
+    )
+
+
+def codex_config_toml(*, name: str, url: str) -> str:
+    """Codex's entry for `url` as config.toml text, for a hand edit; the bearer comes
+    from CODEX_TOKEN_ENV, so the token never sits in the file."""
+    server = f'[mcp_servers.{name}]\nurl = "{url}"\nbearer_token_env_var = "{CODEX_TOKEN_ENV}"\n'
+    return server + codex_tool_tables(name)
+
+
 def _coding_url(mcp_url: str) -> str:
     # The dashboard's withToolset, kept alike for the fixture: a URL that already names a
     # toolset keeps it; otherwise toolset=coding is appended.
@@ -115,8 +159,7 @@ def mcp_entry(client: str, url: str, minted: str) -> dict[str, object]:
         # What `opencode mcp add --url … --header …` writes: a remote server and its header.
         return {"type": "remote", "url": url, "headers": {"Authorization": f"Bearer {minted}"}}
     if client == "codex":
-        # Codex reads the bearer from an env var; the token never sits in config.toml.
-        return {"url": url, "bearer_token_env_var": "LOOM_API_KEY"}
+        return {"url": url, "bearer_token_env_var": CODEX_TOKEN_ENV, "tools": codex_tool_limits()}
     if client in _STDIO_VIA_NPX:
         header = f"Authorization: Bearer {minted}"
         return {
@@ -131,15 +174,15 @@ def mcp_entry(client: str, url: str, minted: str) -> dict[str, object]:
 
 def client_config(client: str, mcp_url: str, minted: str) -> dict[str, object]:
     """One MCP client's setup for a token: the config-file key and entry (coding agents
-    on the `coding` toolset), the file's own text when it is not JSON, the one-line
-    registration command, the variables to export before the client starts, and the
-    file's path per platform."""
+    on the `coding` toolset, or on the toolset `mcp_url` names), the file's own text when
+    it is not JSON, the one-line registration command, the variables to export before the
+    client starts, and the file's path per platform."""
     url = _coding_url(mcp_url) if client in CODING_CLIENTS else mcp_url
     toml, command, env = "", "", {}
     if client == "codex":
-        toml = f'[mcp_servers.loom]\nurl = "{url}"\nbearer_token_env_var = "LOOM_API_KEY"\n'
-        command = f'codex mcp add loom --url "{url}" --bearer-token-env-var LOOM_API_KEY'
-        env = {"LOOM_API_KEY": minted}
+        toml = codex_config_toml(name="loom", url=url)
+        command = f'codex mcp add loom --url "{url}" --bearer-token-env-var {CODEX_TOKEN_ENV}'
+        env = {CODEX_TOKEN_ENV: minted}
     elif client == "claude-code":
         # User scope, kept in ~/.claude.json; the dashboard prints the same line.
         header = f"Authorization: Bearer {minted}"

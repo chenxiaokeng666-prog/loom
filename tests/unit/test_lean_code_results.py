@@ -7,6 +7,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pytest
+
 import server.transport.lean_results as lr
 from server.code.api.models_read import CodeReadInput
 from server.code.app.read import _request_ranges
@@ -453,6 +455,35 @@ def test_edit_context_keeps_source_when_shared_row_would_exceed_an_original_row(
     assert result["definitions"][1]["examples"] == [short]
 
 
+@pytest.mark.parametrize(("repeats", "shared"), [(6, False), (48, True)])
+def test_edit_context_shares_non_ascii_source_only_when_the_text_block_shrinks(
+    repeats: int, shared: bool
+) -> None:
+    # The text block writes these characters as themselves: escaped, two copies of the
+    # short source would outweigh one shared row, which written as itself is longer.
+    context = {
+        "commit": "a" * 40,
+        "start_line": 1,
+        "end_line": 1,
+        "text": "配送の遅延を確認する" * repeats,
+    }
+    example = {"path": "tests/test_use.py", "line": 1, "caller": "test_use", "context": context}
+    payload = {
+        "definitions": [
+            {"symbol": "entry", "path": "src/entry.py", "examples": [example]},
+            {"symbol": "impl", "path": "src/impl.py", "examples": [example]},
+        ],
+        "edit_targets": [{"name": "entry"}, {"name": "impl"}],
+    }
+
+    result = lr.mcp_op_result("code.edit_context", payload, {}, None)
+    unshared = lr.mcp_op_result("code.symbol", payload, {}, None)
+
+    assert ("test_sources" in result) is shared
+    text, unshared_text = lr.tool_text(None, result), lr.tool_text(None, unshared)
+    assert len(text) < len(unshared_text) if shared else text == unshared_text
+
+
 def test_grep_excerpts_offer_a_batch_for_unread_declarations(monkeypatch) -> None:
     long = {
         "path": "src/a.py",
@@ -686,6 +717,28 @@ def test_grep_offers_one_read_for_exact_and_related_source() -> None:
     assert result["related"]["pattern"] == "request.context"
     assert len(result["related"]["matches"]) == 2
     assert "next" not in result["related"]
+
+
+def test_grep_writes_non_ascii_paths_in_its_read_call_as_themselves() -> None:
+    hit = {
+        "path": "src/über.py",
+        "line": 6,
+        "scope": "handler",
+        "scope_start_line": 3,
+        "scope_end_line": 11,
+    }
+    hidden = {**hit, "path": "src/a\u202e.py"}
+    result = lr.mcp_op_result(
+        "code.grep",
+        {"matches": [hit], "related": {"pattern": "handler", "matches": [hidden]}},
+        {"include_body": False, "context_lines": 0},
+        None,
+        toolset="coding",
+    )
+
+    call = result["next"].partition(" with ")[2]
+    assert call == '{"ranges":["src/über.py:3-11","src/a\\u202e.py:3-11"]}'
+    assert json.loads(call) == {"ranges": ["src/über.py:3-11", "src/a\u202e.py:3-11"]}
 
 
 def test_grep_offers_a_read_for_mixed_locations_without_excerpts() -> None:
@@ -1243,3 +1296,11 @@ def test_a_long_body_is_preserved_and_late_hits_keep_only_where_they_are() -> No
     hits = [{"path": f"p{i}.cpp", "description": f"d{i}"} for i in range(5)]
     got = lean_code("code.search", {"results": hits})["results"]
     assert [h.get("description") for h in got] == ["d0", "d1", "d2", None, None]
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_the_review_brief_keeps_complete_over_mcp(complete: bool) -> None:
+    from server.code.api.models_review import CodeReviewBriefOutput
+
+    brief = CodeReviewBriefOutput(source="precomputed", complete=complete).model_dump()
+    assert lr.mcp_op_result("code.review_brief", brief, {}, None)["complete"] is complete

@@ -55,6 +55,17 @@ ALLOWED = {
 
 OPS = {op.name: op for op in so.ALL_OPERATIONS}
 
+# (client, method) -> the arguments a call needs when the method refuses a call that names
+# none of a set: `catch_up`, whose every parameter is optional, names exactly one of path,
+# prefix or symbol, and `request_speaker_from_preview` refuses a preview that names the
+# person by no identifier.
+CHOSEN = {
+    ("CodeClient", "catch_up"): {"path": "x"},
+    ("ErasureClient", "request_speaker_from_preview"): {
+        "preview": {"request": {"identifiers": {"emails": ["x"]}}}
+    },
+}
+
 
 class _Recorder:
     def __init__(self) -> None:
@@ -111,7 +122,7 @@ def _drift() -> set[tuple[str, str, Any, Any]]:
                 params = list(inspect.signature(fn).parameters.values())[1:]
                 required = {
                     p.name: _value_for(p) for p in params if p.default is inspect.Parameter.empty
-                }
+                } | CHOSEN.get((cls.__name__, name), {})
                 rec = _Recorder()
                 client = cls(SimpleNamespace(org="o", namespace="ns", agent="bot", transport=rec))
                 await fn(client, **required)

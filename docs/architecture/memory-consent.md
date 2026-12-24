@@ -1,10 +1,25 @@
 # Memory consent and derived text
 
 A deletion contracts memory and records content refusal before its tombstone commits.
-`memory.delete`, a successful `memory.delete_version`, natural-language forgetting and
-`memory.clear` keep canonical JSON hashes and normalized literal fingerprints in
-`memory_refusals`. Refusal records contain no deleted plaintext and have no TTL. Ordinary
-revision, supersession, expiry and an internal move do not express permanent refusal.
+`memory.delete`, a successful `memory.delete_version` without `withdraw_version`,
+natural-language forgetting and `memory.clear` keep canonical JSON hashes and normalized
+literal fingerprints in `memory_refusals`. Refusal records contain no deleted plaintext
+and have no TTL. Ordinary revision, supersession, expiry and an internal move do not
+express permanent refusal. Nor does a withdrawal, a `memory.delete_version` with
+`withdraw_version`: a caller that removes its own copy of a source decides nothing about
+the text, so the call writes the tombstone, the check, the retirement of derived rows and
+the removal record of any delete and records no refusal. The same text is then an
+ordinary write, `memory.restore` brings the version back inside its window, and a refusal
+recorded before stays.
+Nor does the decision cascade
+([decision lineage](decision-lineage.md#the-cascade)): a mined decision it retires
+because its document left every read is a writer tombstone with no content refusal, so a
+document restored or uploaded again is mined again, and a decision it purges after a
+privacy removal of its document records none either. A person's mark of a decision as
+wrong (`decision.review` `reject`) records no content refusal: it rejects the row and
+refuses the quote's edges, so the extractor does not mine that decision again from that
+quote, while the same text written by anyone, or mined from another quote, is admitted.
+Withdrawing the mark reopens the row and its edges.
 
 A point deletion applies to the same user in its namespace, across agents and sessions.
 A user erasure applies across the organization, including namespaces created later.
@@ -27,29 +42,132 @@ anchor matched. The hashing therefore grows with the write and the anchors it ma
 not with how many values its scope deleted: one run per token for each short length
 deleted, one for the anchors, and one full-length hash per anchor match. A long literal
 without the mark is looked for at every position. Each run is hashed from one encoding of
-the string, and the work bound counts hash calls, a long run as several. The policy reads
-still scan the scope's literal rows, so their cost grows with the values the scope
-deleted.
+the string, and the work bound counts hash calls, a long run as several. With ClickHouse
+alone the policy reads scan the scope's literal rows, so their cost grows with the values
+the scope deleted. Under Postgres a write's check runs inside the commit's locks and uses
+the lookups of the batched reads of the past, below, for its one key. Its policy read
+finds which of its scopes hold a row, with their lengths, and the unfinished erasures; a
+write whose scopes hold none sends nothing more. Otherwise one statement looks up the
+write's hashes and its anchors together, only in the scopes that hold a row, and a second
+looks up the full-length hashes where an anchor matched.
 
-ClickHouse writers share admission leases with deletion and erasure. A successful delete
-records refusal under the exact head's write fence. Every publisher takes one admission
-stripe of its organization, namespace and user. Erasure drains every stripe of its scope
-before capture, and a user erasure every organization stripe as well; it drains admitted
-sends before deleting content. Postgres stores policy beside canonical memory. Native
-writers share the organization policy lock before namespace, user, generation and head
-locks. Erasure takes its scope's lock exclusively; a user erasure also takes the
-organization lock exclusively, and a namespace erasure shares it, including when it spans
-several namespaces.
+Under Postgres a long literal stored without its mark also has a hint row: the literal's
+own row with kind `unmarked`. Builds before the mark recorded long literals without one,
+and an import can copy such a row; neither can add the mark, which needs the deleted text.
+A Postgres migration writes the hints for the rows already stored, and every Postgres
+writer of `memory_refusals` adds one beside each unmarked long literal it inserts
+(`hint_unmarked` in `server/memory/store/refusals.py`). A hint carries only the literal's
+key and digest and refuses nothing on its own; it records which long lengths of a scope
+must be looked for at every position. An instance export leaves hints out, since the
+importer writes its own. A hint can outlive its literal's unmarked state, when the mark
+is stored later, and then only widens that scope's scan by one length.
+
+Under Postgres a read of the past by key, a list page, a search at a time and a read of
+named versions check the refusal scopes of all the keys they serve in one batch on one
+connection (`refused_values_many` in `server/memory/store/refusals.py`); `memory.history`
+and shared copies still probe one group of keys at a time. The batch first reads which of
+those scopes hold a row, and looks fingerprints up only in them. Each lookup is an index
+equality. A user's own scopes are read through the primary key. A deletion of a user
+everywhere and a namespace's scope record each captured row under that row's own user, so
+they are read through `memory_refusals_by_fingerprint`, keyed by scope, kind, length and
+digest without the user. Anchors are read through `memory_refusals_by_anchor`, which holds
+the anchor rows alone, keyed by scope, digest, user and length, since a lookup knows an
+anchor's digest but bounds its length only from above. Each literal length of a scope
+costs one index descent: every length up to eight tokens, and a longer one only where a
+hint says the scope holds such a literal without its mark. The batch's reads therefore
+grow with the distinct lengths and the fingerprints it looks up, not with how many values
+a scope deleted. With ClickHouse alone a read of the past folds the sizes of its scopes
+into the erasure ledger read ([reads of the past](../features/memory/past-time-reads.md)).
+
+ClickHouse writers and deletions share admission fences. Every scope (organization,
+namespace, user id) has 32 admission stripes and a gate. A publisher takes one stripe of
+each scope its rows are in, any stripe that is free, and none while a deletion holds the
+scope's gate; its row count does not change what it takes. Under Postgres a delivery's send
+takes none: its delivery lease bounds it, and the erasure waits that lease out. A verified
+session digest's send takes none either: the transaction that checks it commits delivery
+rows of its own, whose lease the erasure waits out before capturing the digests. Nor does a
+content send (evidence, chunks, a user correction, a change request, a search document no
+delivery owes): it commits a content delivery row before its checked transaction and deletes
+it once its send answered, and an erasure waits until that row is gone or past its lease and
+the insert bound. A deletion takes the gate of each scope it covers, then every stripe of it,
+in one order shared by all deletions, holding what it has while it waits for the rest: a
+successful delete covers its user's scope, or its namespace's when the user id is `'-'`, the
+default shared across namespaces, records refusal under the exact head's write fence, and
+takes one free stripe of each other scope its rows are in; an erasure covers its scope, and a
+user erasure the organization's too. A deletion and a fenced publisher of one scope therefore
+always share a stripe, so one waits for the other. Two publishers wait for each other only
+on a shared key fence, or when every stripe of a scope is held. Each pass of a deletion's
+wait ends once its gate has used half its work time, so the deletion's own work keeps the
+other half; it then releases what it holds and takes again, until the 60 s write limit.
+While a deletion holds a scope's gate, writes of that scope wait for it, usually for one
+write in flight plus the deletion's own work, at most the 60 s write limit, after which a
+write answers 503 `BACKEND_UNAVAILABLE`; a gate whose holder died is ignored about a minute
+after it was last renewed. A deletion that meets a stripe another write left to expire waits
+for it as for a write in flight until the stripe has gone unrenewed past its holder's block
+deadline, about a minute at the defaults. From then it releases what it holds, so writes are
+not held back meanwhile, and takes everything again once the stripe expires. When that is
+past its wait, a forget answers 503 `BACKEND_UNAVAILABLE` with `retry_after_s`, the seconds
+until that stripe expires (1 to 60), and an erasure step fails without spending one of the
+saga's attempts. A stripe already expired it takes over at once. No code path takes these
+fences while it holds them, since a deletion holding the gate would wait on the outer block
+while refusing the inner one; such a take raises an internal error before any key is taken.
+Work the block starts and does not wait for, such as an after-write, is outside the block
+and takes fences of its own. With ClickHouse alone an erasure drains before its first
+capture, so it waits out admitted sends before deleting content. Under Postgres no send
+takes these fences: each sends under a delivery lease, a content or digest delivery row or a
+shared head's held job, and a deferred extraction request is a job, so an erasure has
+nothing to drain ([content deliveries](storage-authority.md#content-deliveries)). Postgres
+stores policy beside canonical memory. Native writers try their namespaces' locks and their
+users' erasure locks together, then take their user locks, then generation and head locks. A
+namespace erasure takes its namespaces' locks exclusively. A user erasure page takes its
+user's erasure lock exclusively, reads its cut, then takes the locks of the cut's
+namespaces, so the page's locks hold back only its user's writes and those namespaces'
+writes; the erasure's open ledger row still blocks the intake it may reach (below). Erasure
+pages order among themselves on the organization lock, which writers do not take: a user
+erasure holds it exclusively, and a namespace erasure shares it, including when it spans
+several namespaces. Under Postgres, once the erasure has waited out the publishers of the
+deliveries it removed and the content sends in flight, its next step is the one capture of
+the scope's memory rows, search documents, session digests, evidence and chunks, so whatever
+those sends landed is refused too.
+
+Why the fences hold: a deletion holds every stripe of each scope it covers, and a fenced
+write holds at least one stripe of each scope it is in, so the two hold a common key, and a
+strict insert of the key lets only one holder have it. A write whose turn came first has
+landed, stopped or left its stripe to expire before the deletion records its refusal or
+captures; a write whose turn came after reads that refusal or the open erasure at its
+policy read. Which stripe of a scope a write holds does not matter, since a deletion takes
+all of them; so a forget takes any free stripe of the scopes it does not cover whole. A
+deletion takes its gates first and its names in one sorted order, and the one free stripe
+a forget takes of a scope it does not cover whole ignores that scope's gate, so a deletion
+holding its own gates never waits on another's in a cycle. The gate carries no safety: one that is missing, stale or ignored never
+admits a send a stripe would refuse. A publisher ignores a gate idle past its holder's
+block deadline: a live deletion's pass ends at half its work time and its block within the
+rest, so such a gate's holder died. A publisher refused for a gate waits with growing,
+jittered pauses up to 1 s, since the gate frees every waiting writer at once; one refused
+for a scope with every stripe held does the same, since that scope is saturated and polling
+would only lengthen every holder's hold. One refused for a held key fence polls every
+0.1 s, since the key admits one waiter when it frees and a long pause would hand it to a
+newcomer. The number of stripes is a protocol constant that every build shares: a deletion
+of a build with fewer stripes would miss a write on a stripe beyond them.
 
 An unfinished erasure blocks the new intake it may reach until it completes or is
 abandoned. A namespace erasure blocks writes to its own namespaces. A user erasure
 blocks every namespace of the organization: its refusals also bind the writers of
-derived copies, which its capture finds only as it runs. The policy read leaves out
-erasures of other single namespaces; a scope it cannot parse, or a full page of 100 of
-the remaining unfinished erasures, blocks the organization too. A failed policy read
-refuses intake. Raw evidence, deferred extraction, canonical writes, embeddings and
-shared promotion use the same policy. A delayed projection rechecks its source under
-admission before publishing.
+derived copies, which its capture finds only as it runs. A session erasure blocks only
+intake of its own session's rows. The policy read leaves out erasures of other single
+namespaces and other namespaces' sessions; a scope it cannot parse, or a full page of 100
+of the remaining unfinished erasures, blocks the organization too. The policy read
+filters the organization and scope in `PREWHERE`, before `FINAL`, so a write reads its
+organization's ledger rows and only the `org` column of the others. A user erasure's
+`kinds.recompute` step writes past that erasure and the erasures of users other than the
+user of the rows it writes: it sets again the status of other writers' hypotheses that
+the erased user's experiments assessed, each value unchanged and still checked against
+the policy, so no two user erasures wait on each other. Another erasure that may reach
+those rows holds the step back: once every namespace ran, the step fails and the saga
+runs it again without counting the attempt. A failed policy read refuses
+intake. Raw evidence, deferred extraction, canonical writes, embeddings and shared
+promotion use the same policy. A delayed projection rechecks its source under admission
+before publishing.
 
 Erasure captures ClickHouse revision history under either storage authority. A native
 revision whose payload was cleared still supplies its typed identity for raw dependent
@@ -75,10 +193,10 @@ owed for another pass. Receipts match the complete identity and published versio
 a newer metadata copy settles its original revision's delivery. Copy follow-ups confirm
 the exact document in ClickHouse before settling debt.
 
-Each native publication batch finishes its canonical send before sending its vectors.
-Both sends acquire the same consent fences; ordering them prevents competing partial
-claims from blocking the batch. Audit publication runs alongside them. A failed canonical
-send still permits the independently checked vector send and preserves each target's debt.
+Each native publication batch sends its vectors alongside its canonical send, and after it
+only when one of its entries has a stub document, which is sent only once its row has
+landed. Audit publication runs alongside them. A failed canonical send still permits the
+independently checked vector send and preserves each target's debt.
 
 Shared canonical retirement holds admission through its final send. It checks the
 promoted source identities against erasure policy and requires the shared head to remain
@@ -86,9 +204,13 @@ present. Missing heads, erased content and unproven legacy sources are removed b
 retirement version without inserting plaintext or a marker. Definition promotion and
 demotion acquire the namespace claim before borrowing a source connection.
 
-Deferred extraction checks caller data in current and prior messages, names, instructions,
-schema enums and pipeline arguments. Standard protocol fields do not become refusal
-patterns. Enqueue, claim and every payload-carrying transition share this admission.
+A capture, inline or deferred, checks the caller data that `refusals.transcript_content`
+reads before it extracts or queues anything: the content, name and any non-standard role
+of current and prior messages, session values, tags, served keys, changed files,
+instructions, schema names and enums, pipeline arguments, the observation date and the
+record key. A capture with one match is refused whole with 422 and the reason
+`forgotten`. Standard protocol fields do not become refusal patterns. Enqueue, claim and
+every payload-carrying transition share this admission.
 A transition also requires its exact source revision and payload hash to remain present.
 A refused job ends through a control-only update bound to that same source; its transcript
 is never copied into the terminal update. A missing source cannot be recreated.
@@ -99,24 +221,56 @@ writer deleted. The write fence refuses a whole batch that holds one such value,
 queued capture would repeat that refusal on every attempt. A deletion is a decision, not
 a failure: the extraction skips that fact, reports it in `refused` with the verdict
 `forgotten`, and writes the other facts, so the capture ends `done` with no attempt spent.
-The check costs one policy read per extraction write, and one more per fact only when the
-batch matches. A value too large to verify and an unfinished erasure that may reach the
-write still fail it. The fence remains the authority: a deletion that lands between this
-check and the insert refuses the batch once, and the next replay skips the fact.
+Loom checks each user's facts together. If a deletion matches the user's only fact,
+that check identifies it. If the user has several facts and any match,
+`refusals.refused_rows` identifies them in one batch using the same matcher as a read
+of the past. Large sets of fingerprints can take several statements. A value too
+large to verify and an unfinished erasure that may reach the write still fail it. The
+fence remains the authority: a deletion that lands between this check and the insert
+refuses the batch once, and the next replay skips the fact.
+`memory.import_evidence` makes the same check on the raw chunks and session digests of a
+call, before it embeds them: an import sends the same evidence on every run. A chunk is
+checked by its content and source URL, a digest by its summary text and key facts, as
+the insert checks them. One that holds a deleted value gets no vector, no row and no
+link, is counted in `skipped` and is named: a chunk in `forgotten_chunks` as
+`session_id:chunk_index`, a digest in `forgotten_digests` as its `session_id`. The
+others are written. The
+server's log line names the same ids and no text. An unfinished erasure that may reach
+the call fails it, whether or not its digests have the source proof the insert asks
+for, and so does a deletion that lands between this check and the insert.
 `memory.set`, `memory.bulk_set` and `memory.import` state their values themselves and
-answer 422 with the reason `forgotten`.
+answer 422 with the reason `forgotten`. Their dry runs insert no row, so no commit checks
+one: a dry run of `memory.set` and of `memory.import` asks `refusals.check_rows` about the
+rows it would insert, after every other check it makes. That is the fence's check on
+ClickHouse and the commit's under Postgres, on a transaction that holds the rows' refusal
+locks, so a dry run answers the write's 422, or its 503 while an unfinished erasure may
+reach the value. It takes no fence: the write checks again.
 
 An owed `memory.delete_version` check carries a hash of the exact checked state.
 Recovery compares that hash before writing a missing tombstone. A numeric version
-collision cannot turn a different fact into the target of permanent refusal.
+collision cannot turn a different fact into the target of permanent refusal. The check
+also carries the call's choice (`refuse_value`: a column of `loom.delete_version_checks`,
+a boolean in the Postgres job's payload), so the tombstone recovery writes for a
+withdrawal records no refusal. A check without the choice is finished as a refusing
+delete: a missing value fails toward the stronger promise. A retry that asks for the
+other choice than its key's open check answers `found=false` and leaves that check to
+finish as it was recorded: a check is looked up and closed by its choice, and under the
+Postgres authority a withdrawal's job is named by it, so no removal closes the job of
+the other choice. The tombstone names its choice too
+(`memory.delete_version:<v>` or `memory.withdraw_version:<v>`), and a check counts only
+its own choice's tombstone as its delete's: a delete that finds a withdrawal's tombstone
+over its version, and none of its own, answers `found=false` and never reports a refusal
+that was not recorded ([lifecycle](memory-architecture.md#lifecycle)).
 
 Vector maintenance reports only acknowledged replacements. A legacy vector without a
 source hash stays held when its complete source cannot be proved; `--delete-old` keeps
-that organization's old vectors. Run `memory.reindex` with `force=true` to rebuild such
-vectors from the complete authoritative values.
+that organization's old vectors. Run `memory.reindex` with `force=true`, passing each
+call's `next_cursor` back until it is null, to rebuild such vectors from the complete
+authoritative values.
 
 Permanent refusal also applies to `memory.restore` and snapshot restoration. Automatic
-retirement can still be undone when the content has not been refused. Keeping the
+retirement, and a withdrawal by `memory.delete_version`, can still be undone when the
+content has not been refused. Keeping the
 historical row for inspection does not grant permission to publish it again.
 
 ## Session digests
@@ -164,3 +318,11 @@ introduced have no reconstructed consent record. Operators needing a historical 
 must establish the intended refusals from their deletion records before resuming intake.
 Rolling back restores the earlier admission behavior. Audit records use their separate
 retention policy and do not inherit namespace deletion windows.
+
+A withdrawal is served only once every live replica runs
+`368_delete_check_refuse_value.sql`; until then `memory.delete_version` answers a call
+with `withdraw_version` 503 `rollout_incomplete`, and a plain delete is served as before.
+A build without the column does not read a check's choice, so its recovery of a
+withdrawal's check would record a refusal, which nothing lifts. A build without the field
+refuses the call with 422 `UNKNOWN_ARGUMENT` and writes nothing
+([rolling-upgrade rule 716](rolling-upgrades.md#the-rules)).

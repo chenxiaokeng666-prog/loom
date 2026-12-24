@@ -13,6 +13,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from server.tasks.api.models_task import SEQ_MAX
 from server.tasks.app import watch_routes as w
 
 
@@ -154,12 +155,27 @@ def test_cursor_prefers_last_event_id_and_clamps_the_bounds() -> None:
     from starlette.requests import Request
 
     def req(headers: dict[str, str]) -> Request:
-        raw = [(k.lower().encode(), v.encode()) for k, v in headers.items()]
+        # latin-1, as the server reads a header's bytes
+        raw = [(k.lower().encode(), v.encode("latin-1")) for k, v in headers.items()]
         return Request({"type": "http", "headers": raw, "method": "GET", "path": "/"})
 
     assert w._cursor_from(req({"Last-Event-ID": "77"}), 5) == 77
+    assert w._cursor_from(req({"Last-Event-ID": "0077"}), 5) == 77
+    assert w._cursor_from(req({"Last-Event-ID": "000"}), 5) == 0
     assert w._cursor_from(req({"Last-Event-ID": "nope"}), 5) == 5
+    # Digits `int` refuses are no sequence number.
+    assert w._cursor_from(req({"Last-Event-ID": "\u00b2"}), 5) == 5
     assert w._cursor_from(req({}), -3) == 0
+    # A cursor past `SEQ_MAX`, the largest seq a store holds, is `SEQ_MAX`, from the
+    # header at any length or from the query parameter: no event is after either.
+    assert w._cursor_from(req({"Last-Event-ID": str(SEQ_MAX)}), 5) == SEQ_MAX
+    assert w._cursor_from(req({"Last-Event-ID": "0" * 30 + str(SEQ_MAX)}), 5) == SEQ_MAX
+    assert w._cursor_from(req({"Last-Event-ID": "9" * 19}), 5) == SEQ_MAX
+    assert w._cursor_from(req({"Last-Event-ID": "9" * 20}), 5) == SEQ_MAX
+    assert w._cursor_from(req({"Last-Event-ID": "9" * 5000}), 5) == SEQ_MAX
+    assert w._cursor_from(req({}), SEQ_MAX) == SEQ_MAX
+    assert w._cursor_from(req({}), SEQ_MAX + 1) == SEQ_MAX
+    assert w._cursor_from(req({}), int("9" * 20)) == SEQ_MAX
     assert w._clamp(0, low=1, high=60) == 1
     assert w._clamp(9_999, low=1, high=w.MAX_MAX_SECONDS) == 600
 
@@ -224,16 +240,19 @@ async def test_a_present_bearer_is_honoured_even_when_auth_is_off(
     does the route — the refusal is a plain 404/403 before any frame."""
     from types import SimpleNamespace
 
+    from server.auth.jwt import AuthInfo
+    from server.operations.base import Role
     from server.tasks.app import common as th
     from server.tasks.store import repo as repo
 
     monkeypatch.setattr(w, "settings", SimpleNamespace(auth_actually_required=lambda: False))
-    principal = SimpleNamespace(
-        org="acme",
+    # A real principal: the route checks the subject it acts for, as the op gate does.
+    principal = AuthInfo(
         subject="eve",
+        org="acme",
+        namespaces=("elsewhere",),
+        roles=(Role.WRITER,),
         is_service_account=False,
-        gateway=False,
-        has_role=lambda role: False,
     )
     monkeypatch.setattr(
         "server.auth.bearer.authenticate_token", AsyncMock(side_effect=lambda tok: principal)
