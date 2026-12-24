@@ -583,6 +583,7 @@ async def _describe_reset(args: argparse.Namespace) -> int:
     The description prefix is the only marker: `code_chunks` records no model.
     Only the served embedding model's label is reset, so the fresh vector is
     that model's; other labels keep their rows."""
+    from server.code.app.index.embed_text import clip_for_embedding
     from server.code.domain.extract.context_text import build_context_text, with_description
     from server.code.store.index import CodeRepo
     from server.core.ch import get_client
@@ -631,7 +632,9 @@ async def _describe_reset(args: argparse.Namespace) -> int:
             if old_ctx
             else build_context_text(path=path, scope=scope, content=str(r.get("content") or ""))
         )
-        vec = await embedder.embed(ctx)
+        # As ingest embeds a chunk's context text: a document, cut as code is.
+        (clipped,) = await clip_for_embedding([ctx], embedder)
+        (vec,) = await embedder.embed_many([clipped])
         row = CodeRepo.moved_of(
             "code_chunks",
             r,
